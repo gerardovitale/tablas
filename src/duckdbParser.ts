@@ -44,7 +44,7 @@ import {
   type CompareOp,
   type FilterOutcome,
 } from './filter';
-import { RESULT_GONE_REASON, type QueryOutcome } from './queryMessage';
+import { QUERY_CANCELLED_MESSAGE, RESULT_GONE_REASON, type QueryOutcome } from './queryMessage';
 import { quoteIdentifierIfNeeded } from './sqlNames';
 import {
   clampMaxRows,
@@ -155,6 +155,26 @@ export function emptyParsedTable(): ParsedTable {
 const NEWER_STORAGE_PATTERN = /created with an? newer version of DuckDB/i;
 
 /**
+ * The `ParseError.code` of an open that failed because the file is from a newer DuckDB
+ * than the bundled one: unlike a half-written file, trying again cannot help.
+ */
+export const DUCKDB_NEWER_FORMAT_CODE = 'NewerFormat';
+
+/** The code for a `DuckDBInstance.create` failure message (see `DUCKDB_NEWER_FORMAT_CODE`). */
+export function duckdbOpenErrorCode(message: string): string {
+  return NEWER_STORAGE_PATTERN.test(message) ? DUCKDB_NEWER_FORMAT_CODE : 'OpenFailed';
+}
+
+/**
+ * Whether a failed refresh is worth trying again a moment later: anything (a half-written,
+ * empty or unreadable file, a view whose files a build has not written yet) except a file
+ * from a newer DuckDB, which stays unreadable however often it is read.
+ */
+export function isRetryableReloadFailure(outcome: MultiTableParseOutcome): boolean {
+  return !outcome.success && !outcome.errors.some((error) => error.code === DUCKDB_NEWER_FORMAT_CODE);
+}
+
+/**
  * Turns a `DuckDBInstance.create` failure message into what the user sees.
  * A newer-storage-version failure gets an actionable hint naming the bundled
  * engine version, with DuckDB's own text kept underneath; anything else is
@@ -241,7 +261,7 @@ export async function openDuckdbDatabase(
     removeTemp();
     const raw = err instanceof Error ? err.message : String(err);
     const message = describeDuckdbOpenError(raw, version());
-    return { error: { type: 'DuckdbError', code: 'OpenFailed', message } };
+    return { error: { type: 'DuckdbError', code: duckdbOpenErrorCode(raw), message } };
   }
 
   try {
@@ -983,12 +1003,20 @@ export function suggestQuery(handle: DuckdbHandle, tableName: string): string {
  * with DuckDB's own message. `shouldRun` is asked once the request reaches the
  * front of the queue; `false` means a newer request overtook it, and nothing
  * runs (`undefined` is returned).
+ *
+ * `signal` cancels the run: before its turn it never starts; while it holds the
+ * connection, `interrupt()` stops DuckDB (only then, so the interrupt cannot hit
+ * another request's query). DuckDB drops an interrupt that arrives between two
+ * statements when the next one starts, so the steps also check the signal
+ * themselves. Once the rows are read, saving them as the result table is not
+ * interrupted (it would leave neither the old result nor the new one). A
+ * cancelled run answers `{ error: QUERY_CANCELLED_MESSAGE, cancelled: true }`.
  */
 export function duckdbRunQuery(
   handle: DuckdbHandle,
   sql: string,
   maxRowsInput: number,
-  options: { shouldRun?: () => boolean; resultSeq?: number } = {}
+  options: { shouldRun?: () => boolean; resultSeq?: number; signal?: AbortSignal } = {}
 ): Promise<QueryOutcome | undefined> {
   // Comments and semicolons alone are no query either (DuckDB answers them with
   // "Error in native callback"). Only used for this check, so a `--` inside a
@@ -1001,9 +1029,14 @@ export function duckdbRunQuery(
       error: `The query is too long (${sql.length.toLocaleString()} characters; the limit is ${queryLimits.maxSqlLength.toLocaleString()}).`,
     });
   }
+  const { signal } = options;
+  const cancelled: QueryOutcome = { error: QUERY_CANCELLED_MESSAGE, cancelled: true };
   return runExclusive(handle, async (): Promise<QueryOutcome | undefined> => {
     if (options.shouldRun && !options.shouldRun()) {
       return undefined;
+    }
+    if (signal?.aborted) {
+      return cancelled;
     }
     const started = Date.now();
     let timedOut = false;
@@ -1011,10 +1044,15 @@ export function duckdbRunQuery(
       timedOut = true;
       handle.connection.interrupt();
     }, queryLimits.duckdbTimeoutMs);
+    const onAbort = (): void => handle.connection.interrupt();
+    signal?.addEventListener('abort', onAbort);
     let stream: DuckDBResult | undefined;
     try {
       const statements = await handle.connection.extractStatements(sql);
       for (let i = 0; i < statements.count; i++) {
+        if (signal?.aborted) {
+          return cancelled;
+        }
         const prepared = await statements.prepare(i);
         const { statementType } = prepared;
         try {
@@ -1035,6 +1073,9 @@ export function duckdbRunQuery(
       const rowCap = Math.max(queryLimits.maxResultRows, maxRows);
       let cap = rowCap;
       let rowBytes = 0;
+      if (signal?.aborted) {
+        return cancelled;
+      }
       stream = await handle.connection.stream(sql);
       const headers = stream.columnNames();
       const types = stream.columnTypes();
@@ -1043,6 +1084,9 @@ export function duckdbRunQuery(
       let total = 0;
       if (headers.length > 0) {
         while (total <= cap) {
+          if (signal?.aborted) {
+            return cancelled;
+          }
           const chunk = await stream.fetchChunk();
           if (!chunk || chunk.rowCount === 0) {
             break;
@@ -1056,6 +1100,11 @@ export function duckdbRunQuery(
       // The stream must be closed before anything else runs on the connection (see the finally).
       stream.closeSync();
       stream = undefined;
+      // The last point a cancel stops the run; past it the result is saved whole (see the doc).
+      signal?.removeEventListener('abort', onAbort);
+      if (signal?.aborted) {
+        return cancelled;
+      }
       const capped = total > cap;
       if (capped) {
         chunks = trimChunksTo(chunks, total, cap);
@@ -1088,6 +1137,9 @@ export function duckdbRunQuery(
         ...(table !== undefined && { result: table.seq, materializedRows: total, ...(capped && { capped: true }) }),
       };
     } catch (err) {
+      if (signal?.aborted) {
+        return cancelled;
+      }
       if (timedOut) {
         return { error: `The query was stopped after ${queryLimits.duckdbTimeoutMs / 1000} s (the limit for queries run from Tablas).` };
       }
@@ -1095,6 +1147,7 @@ export function duckdbRunQuery(
       return { error: raw.replace(/^Failed to extract statements: /, '') };
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       try {
         stream?.closeSync();
       } catch {

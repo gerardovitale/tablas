@@ -8,12 +8,15 @@ import { statsHooks, statsLimits, STATS_TIMED_OUT_REASON } from '../../src/colum
 import {
   currentResultSeq,
   describeDuckdbOpenError,
+  DUCKDB_NEWER_FORMAT_CODE,
   duckdbDropResult,
+  duckdbOpenErrorCode,
   duckdbResultFilter,
   duckdbResultStats,
   duckdbRunQuery,
   duckdbTableFilter,
   duckdbTableStats,
+  isRetryableReloadFailure,
   listDuckdbTables,
   openDuckdbDatabase,
   parseDuckdb,
@@ -34,6 +37,7 @@ import {
   resolveFilters,
   type ColumnFilterSpec,
 } from '../../src/filter';
+import { QUERY_CANCELLED_MESSAGE } from '../../src/queryMessage';
 import { FILTER_CASES, idsOf } from './filterCases';
 
 // Use process.cwd() (always the project root) to locate fixtures regardless
@@ -547,6 +551,15 @@ describe('describeDuckdbOpenError', () => {
   it('leaves unrelated open errors unchanged', () => {
     const msg = 'IO Error: The file is not a valid DuckDB database file!';
     assert.strictEqual(describeDuckdbOpenError(msg, 'v2.0.0'), msg);
+  });
+
+  it('gives a newer-storage failure its own code, so a refresh does not retry it', () => {
+    assert.strictEqual(duckdbOpenErrorCode(newerStorage), DUCKDB_NEWER_FORMAT_CODE);
+    assert.strictEqual(duckdbOpenErrorCode('IO Error: The file is not a valid DuckDB database file!'), 'OpenFailed');
+    const failure = (code: string) => ({ success: false as const, errors: [{ type: 'DuckdbError', code, message: 'x' }] });
+    assert.strictEqual(isRetryableReloadFailure(failure('OpenFailed')), true);
+    assert.strictEqual(isRetryableReloadFailure(failure('ReloadFailed')), true);
+    assert.strictEqual(isRetryableReloadFailure(failure(DUCKDB_NEWER_FORMAT_CODE)), false);
   });
 });
 
@@ -1785,5 +1798,61 @@ describe('a query result kept as a table', () => {
     } finally {
       queryLimits.duckdbTimeoutMs = original;
     }
+  });
+
+  describe('cancelling', () => {
+    const SLOW = 'SELECT count(*) FROM range(100000000000) a, range(1000) b';
+    const cancelledOutcome = { error: QUERY_CANCELLED_MESSAGE, cancelled: true };
+
+    it('stops a running query at once, and the connection keeps working', async () => {
+      await withResultHandle('multi-table.duckdb', async (handle) => {
+        const controller = new AbortController();
+        const started = Date.now();
+        const running = duckdbRunQuery(handle, SLOW, 10, { resultSeq: 1, signal: controller.signal });
+        setTimeout(() => controller.abort(), 50);
+        assert.deepStrictEqual(await running, cancelledOutcome);
+        assert.ok(Date.now() - started < 5000, 'well before the 30 s limit');
+        assert.ok('data' in ((await runAs(handle, 2, 'SELECT 1')) ?? {}));
+      });
+    });
+
+    it('never starts a run cancelled while it waited its turn', async () => {
+      await withResultHandle('multi-table.duckdb', async (handle) => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        const busy = runExclusive(handle, () => gate); // e.g. a statistics scan ahead of the query
+        const controller = new AbortController();
+        const queued = duckdbRunQuery(handle, SLOW, 10, { signal: controller.signal });
+        controller.abort();
+        release();
+        await busy;
+        const started = Date.now();
+        // Had it started, nothing would stop it before the 30 s limit: the abort already happened.
+        assert.deepStrictEqual(await queued, cancelledOutcome);
+        assert.ok(Date.now() - started < 1000);
+        assert.ok('data' in ((await runAs(handle, 2, 'SELECT 1')) ?? {}));
+      });
+    });
+
+    it('keeps the previous result when the run that would replace it is cancelled', async () => {
+      await withResultHandle('multi-table.duckdb', async (handle) => {
+        dataOf(await runAs(handle, 1, 'SELECT id FROM customers'));
+        const controller = new AbortController();
+        controller.abort();
+        const outcome = await duckdbRunQuery(handle, 'SELECT id FROM orders', 10, { resultSeq: 2, signal: controller.signal });
+        assert.deepStrictEqual(outcome, cancelledOutcome);
+        assert.strictEqual(currentResultSeq(handle), 1);
+        assert.strictEqual((await duckdbResultStats(handle, 1))?.columns.length, 1);
+      });
+    });
+
+    it('leaves a later request alone when the cancel lands after the run ended', async () => {
+      await withResultHandle('multi-table.duckdb', async (handle) => {
+        const controller = new AbortController();
+        dataOf(await duckdbRunQuery(handle, 'SELECT 1 AS one', 10, { resultSeq: 1, signal: controller.signal }));
+        controller.abort(); // too late: nothing is listening any more
+        dataOf(await runAs(handle, 2, 'SELECT count(*) FROM range(1000000)'));
+      });
+    });
   });
 });

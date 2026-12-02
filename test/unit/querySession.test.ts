@@ -163,6 +163,82 @@ describe('QuerySession', () => {
     });
   });
 
+  describe('cancelling', () => {
+    const SLOW = 'select count(*) from range(100000000000) a, range(1000) b';
+
+    it('stops the run in flight, and the next query runs', async () => {
+      const s = session();
+      try {
+        await s.runQuery(run(1, 'select 1'), 10); // the engine is open
+        const running = s.runQuery(run(2, SLOW), 10);
+        setTimeout(() => s.cancelQuery(2), 50);
+        const payload = await running;
+        assert.strictEqual(payload?.cancelled, true);
+        assert.strictEqual(payload?.seq, 2);
+        assert.deepStrictEqual((await s.runQuery(run(3, 'select 3 as x'), 10))?.data?.rows, [['3']]);
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('leaves a run alone when the cancel names another one', async () => {
+      const s = session();
+      try {
+        const running = s.runQuery(run(4, 'select 4 as x'), 10);
+        s.cancelQuery(3);
+        assert.deepStrictEqual((await running)?.data?.rows, [['4']]);
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('stops a run cancelled while the engine was still opening', async () => {
+      let open!: () => void;
+      const gate = new Promise<void>((resolve) => { open = resolve; });
+      const s = new QuerySession(async () => {
+        await gate; // e.g. a file that is not local, being copied first
+        return openFileSqlEngine({ format: 'csv', fileName: 'filter.csv', fsPath: csv });
+      });
+      try {
+        const pending = s.runQuery(run(1, SLOW), 10);
+        s.cancelQuery(1);
+        open();
+        const started = Date.now();
+        assert.strictEqual((await pending)?.cancelled, true);
+        assert.ok(Date.now() - started < 1000, 'the query never started');
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('cancels the run in flight when a newer one arrives, so the newer does not wait for it', async () => {
+      const s = session();
+      try {
+        await s.runQuery(run(1, 'select 1'), 10);
+        const slow = s.runQuery(run(2, SLOW), 10);
+        await new Promise((resolve) => setTimeout(resolve, 50)); // the slow one is running
+        const started = Date.now();
+        const next = await s.runQuery(run(3, 'select 3 as x'), 10);
+        assert.deepStrictEqual(next?.data?.rows, [['3']]);
+        assert.ok(Date.now() - started < 5000, 'well before the slow query\'s 30 s limit');
+        assert.strictEqual((await slow)?.cancelled, true);
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('stops a running query when the session is disposed', async () => {
+      const s = session();
+      await s.runQuery(run(1, 'select 1'), 10);
+      const running = s.runQuery(run(2, SLOW), 10);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const started = Date.now();
+      s.dispose();
+      await running;
+      assert.ok(Date.now() - started < 5000);
+    });
+  });
+
   it('never opens an engine after it was disposed', async () => {
     let opened = 0;
     const s = session(() => opened++);

@@ -10,6 +10,7 @@ import {
   duckdbTableFilter,
   duckdbTableStats,
   emptyParsedTable,
+  isRetryableReloadFailure,
   listDuckdbTables,
   openDuckdbDatabase,
   readSelectedTable,
@@ -29,15 +30,17 @@ import {
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
 import {
+  isCancelQueryMessage,
   isCloseResultMessage,
   isRunQueryMessage,
   queryDataMessage,
   queryPayload,
+  QUERY_UNAVAILABLE_MESSAGE,
   type QueryPayload,
   type RunQueryMessage,
 } from './queryMessage';
 import type { MultiTableData, MultiTableParseOutcome } from './tableData';
-import { ReloadScheduler } from './reloadScheduler';
+import { ReloadRunner, ReloadScheduler, retryReload } from './reloadScheduler';
 import { columnDescriptionsFor, findTableRef, type TableTarget } from './dbt';
 import { sqlThemeMessage } from './sqlTheme';
 import { loadSqlColors, SQL_THEME_SETTINGS } from './sqlThemeHost';
@@ -53,6 +56,16 @@ const RELOAD_MAX_WAIT_MS = 30_000;
 /** `workspaceState` key of the table last shown for a file. */
 function lastTableKey(uri: vscode.Uri): string {
   return `tablas.lastTable:${uri.toString()}`;
+}
+
+/** The file's size and modification time, to tell whether it changed between two looks; `undefined` if it cannot be looked at. */
+async function fileStamp(uri: vscode.Uri): Promise<string | undefined> {
+  try {
+    const stat = await vscode.workspace.fs.stat(uri);
+    return `${stat.size}:${stat.mtime}`;
+  } catch {
+    return undefined;
+  }
 }
 
 /** How `revealTable` went: shown, or why not (see its doc). */
@@ -73,6 +86,8 @@ class DuckdbDocument implements vscode.CustomDocument {
   filterSeq = 0;
   /** Same for `run-query`: a query still queued behind a newer one never runs. */
   querySeq = 0;
+  /** The run in flight (or waiting its turn) and how to stop it (see `handleCancelQuery`). */
+  queryRun?: { seq: number; controller: AbortController };
   /**
    * Counts table switches. One that finishes after a newer one started is
    * superseded and publishes nothing: the host's idea of the shown table
@@ -95,6 +110,8 @@ class DuckdbDocument implements vscode.CustomDocument {
   }
   dispose(): void {
     this.disposed = true;
+    // Not left running until its time limit on a connection that is closing.
+    this.queryRun?.controller.abort();
     this.handle?.close();
   }
 }
@@ -251,49 +268,32 @@ export class DuckdbEditorProvider
         // webview went away between the check and the call
       }
     };
-    let reloading = false;
-    let reloadQueued = false;
     let initialLoading: Promise<MultiTableParseOutcome> | undefined;
-    // Re-reads the file now and posts the result. One at a time: a request that
-    // lands mid-reload is remembered and runs once more afterwards.
-    const runReload = async (): Promise<void> => {
-      if (panelDisposed) {
-        return;
-      }
-      // A change that lands during the first load is not lost: it re-reads once
-      // that load has been posted.
-      if (initialLoading) {
-        await initialLoading.then(undefined, () => undefined);
-      }
-      if (panelDisposed || (!document.handle && !document.initialLoadDone)) {
-        return;
-      }
-      if (reloading) {
-        reloadQueued = true;
-        return;
-      }
-      reloading = true;
-      try {
-        do {
-          reloadQueued = false;
-          post({ type: 'reload-status', state: 'refreshing' });
-          const outcome = await this.handleReload(document);
-          if (panelDisposed || outcome === undefined) {
-            break;
-          }
-          if (outcome.success) {
-            post({ type: 'duckdb-data', payload: outcome });
-            this._onDidPostDuckdbData.fire(outcome);
-          } else {
-            // Keep what is on screen; just say why it is not up to date.
-            const reason = outcome.errors.map((e) => e.message).join('\n');
-            post({ type: 'reload-status', state: 'failed', message: reason });
-          }
-        } while (reloadQueued && !panelDisposed);
-      } finally {
-        reloading = false;
-      }
-    };
+    // Re-reads the file and posts the result, one at a time (see `ReloadRunner`): a request
+    // that lands mid-reload runs once more afterwards and cuts the running one's retries short.
+    const reloader = new ReloadRunner<MultiTableParseOutcome>({
+      ready: async () => {
+        // A change that lands during the first load is not lost: it re-reads once that load has
+        // been posted. Before the first load was attempted there is nothing to re-read.
+        if (initialLoading) {
+          await initialLoading.then(undefined, () => undefined);
+        }
+        return !panelDisposed && (document.handle !== undefined || document.initialLoadDone);
+      },
+      reload: (signal) => this.reloadWithRetry(document, signal),
+      onStart: () => post({ type: 'reload-status', state: 'refreshing' }),
+      publish: (outcome) => {
+        if (outcome.success) {
+          post({ type: 'duckdb-data', payload: outcome });
+          this._onDidPostDuckdbData.fire(outcome);
+        } else {
+          // Keep what is on screen; just say why it is not up to date.
+          const reason = outcome.errors.map((e) => e.message).join('\n');
+          post({ type: 'reload-status', state: 'failed', message: reason });
+        }
+      },
+    });
+    const runReload = (): Promise<void> => reloader.run();
     const key = document.uri.toString();
     this.refreshers.set(key, runReload);
 
@@ -399,6 +399,7 @@ export class DuckdbEditorProvider
     ];
     webviewPanel.onDidDispose(() => {
       panelDisposed = true;
+      reloader.dispose();
       scheduler?.dispose();
       watcher?.dispose();
       themeSubscriptions.forEach((subscription) => subscription.dispose());
@@ -454,6 +455,8 @@ export class DuckdbEditorProvider
         if (payload) {
           post(queryDataMessage(payload));
         }
+      } else if (isCancelQueryMessage(message)) {
+        this.handleCancelQuery(document, message.seq);
       } else if (isCloseResultMessage(message)) {
         await this.handleCloseResult(document, message.seq);
       }
@@ -501,7 +504,8 @@ export class DuckdbEditorProvider
       const searchDir = document.uri.scheme === 'file' ? path.dirname(document.uri.fsPath) : undefined;
       const opened = await openDuckdbDatabase(bytes, { searchDir, fileName: path.posix.basename(document.uri.path) });
       if ('error' in opened) {
-        return { success: false, errors: [opened.error] };
+        // Refreshable: the file may be half-written by a build that is still running.
+        return { success: false, errors: [opened.error], capabilities: { refresh: true } };
       }
 
       let data: MultiTableData;
@@ -549,6 +553,7 @@ export class DuckdbEditorProvider
       return {
         success: false,
         errors: [{ type: 'IOError', code: 'ReadFailed', message }],
+        capabilities: { refresh: true },
       };
     } finally {
       document.initialLoadDone = true;
@@ -683,6 +688,36 @@ export class DuckdbEditorProvider
   }
 
   /**
+   * `handleReload`, tried again a moment later (`reloadRetry`) when it failed while the file was
+   * changing under it: a read that caught a writer mid-way. A failure on a file that did not
+   * change meanwhile (a view whose source files are gone, a corrupt file) is final, since reading
+   * it again would give the same answer at the cost of another full read and copy; so is a file
+   * from a newer DuckDB. An aborted `signal` (a newer refresh is waiting, or the panel closed)
+   * gives up quietly and ends a wait at once. Public so an integration test can call it.
+   */
+  public reloadWithRetry(document: DuckdbDocument, signal?: AbortSignal): Promise<MultiTableParseOutcome | undefined> {
+    let before: string | undefined;
+    return retryReload(
+      async () => {
+        before = await fileStamp(document.uri);
+        return this.handleReload(document);
+      },
+      {
+        failed: (outcome) => !outcome.success,
+        retryable: async (outcome) => {
+          if (!isRetryableReloadFailure(outcome)) {
+            return false;
+          }
+          const after = await fileStamp(document.uri);
+          // Not known (the file is missing, or cannot be looked at): a retry fails cheaply if it still is.
+          return before === undefined || after === undefined || after !== before;
+        },
+        signal,
+      }
+    );
+  }
+
+  /**
    * Re-queries the already-open database for a different table. Exposed as
    * a directly-callable, public method (rather than folded straight into
    * the message listener) specifically so a unit test can exercise the
@@ -703,7 +738,9 @@ export class DuckdbEditorProvider
       return undefined;
     }
     const seq = ++document.selectSeq;
-    // A table pick leaves the query result (if one was still held): its table is dead weight.
+    // A table pick ends the query result: a run still going would only make the pick wait behind it.
+    document.queryRun?.controller.abort();
+    // ...and the result (if one was still held): its table is dead weight.
     void duckdbDropCurrentResult(document.handle);
     try {
       // One handle for the list and the read: the table list of one database must not be
@@ -731,9 +768,11 @@ export class DuckdbEditorProvider
       return { success: true, data: this.publish(document, data), errors: [] };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      // The page that shows this has no picker; a refresh is the way back to the tables.
       return {
         success: false,
         errors: [{ type: 'DuckdbError', code: 'ReadFailed', message }],
+        capabilities: { refresh: true },
       };
     }
   }
@@ -776,23 +815,49 @@ export class DuckdbEditorProvider
   /**
    * Runs the SQL the user typed in the query box against the already-open
    * database (reads only, capped at `tablas.maxRows` rows; see `duckdbRunQuery`)
-   * and answers with the rows or the error text. Returns `undefined` (nothing
-   * to post) when the database is not open or a newer request overtook this one
-   * while it waited in the connection's queue. The text is not kept anywhere: the box
+   * and answers with the rows or the error text. Every request gets an answer
+   * (an error when the database is not open, or anything unexpected went wrong),
+   * so the box never waits forever, except one that a newer request overtook while
+   * it waited in the connection's queue: that one returns `undefined` (nothing to
+   * post; the newer one is answered). A newer run cancels this one if it is still
+   * going (its answer would be dropped anyway). The text is not kept anywhere: the box
    * opens on a suggestion each time, and the query is never run unless the user asks,
    * except that a refresh re-runs the last query the webview itself sent.
    * Public so an integration test can call it without a real webview.
    */
   public async handleRunQuery(document: DuckdbDocument, message: RunQueryMessage): Promise<QueryPayload | undefined> {
     if (!document.handle) {
-      return undefined;
+      return queryPayload(message, { error: QUERY_UNAVAILABLE_MESSAGE });
     }
     document.querySeq = message.seq;
-    const outcome = await duckdbRunQuery(document.handle, message.sql, getMaxRowsSetting(), {
-      shouldRun: () => document.querySeq === message.seq,
-      resultSeq: message.seq,
-    });
-    return outcome === undefined ? undefined : queryPayload(message, outcome);
+    document.queryRun?.controller.abort();
+    const run = { seq: message.seq, controller: new AbortController() };
+    document.queryRun = run;
+    try {
+      const outcome = await duckdbRunQuery(document.handle, message.sql, getMaxRowsSetting(), {
+        shouldRun: () => document.querySeq === message.seq,
+        resultSeq: message.seq,
+        signal: run.controller.signal,
+      });
+      return outcome === undefined ? undefined : queryPayload(message, outcome);
+    } catch (err) {
+      return queryPayload(message, { error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      if (document.queryRun === run) {
+        document.queryRun = undefined;
+      }
+    }
+  }
+
+  /**
+   * Stops the run `seq` if it is the one in flight (or still waiting its turn); anything
+   * else is left alone. Answers nothing itself: the run answers `cancelled`, which the
+   * webview has already moved past. Public so an integration test can call it.
+   */
+  public handleCancelQuery(document: DuckdbDocument, seq: number): void {
+    if (document.queryRun?.seq === seq) {
+      document.queryRun.controller.abort();
+    }
   }
 
   /**

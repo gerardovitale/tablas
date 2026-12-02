@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { ReloadScheduler } from '../../src/reloadScheduler';
+import { ReloadRunner, ReloadScheduler, reloadRetry, retryReload } from '../../src/reloadScheduler';
 
 /** A manual clock: timers fire only when the test advances time. */
 function makeHarness(options: { busy?: () => boolean } = {}) {
@@ -134,5 +134,207 @@ describe('ReloadScheduler', () => {
     fire?.();
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepStrictEqual(log, ['reload']);
+  });
+});
+
+describe('retryReload', () => {
+  type Outcome = { ok: boolean; retryable?: boolean; n: number };
+
+  /** An attempt that answers with `results` in turn, and a sleep that only records the wait. */
+  function harness(results: Array<Outcome | undefined>, signal?: AbortSignal) {
+    const slept: number[] = [];
+    let attempts = 0;
+    const run = () =>
+      retryReload<Outcome>(async () => results[attempts++], {
+        failed: (o) => !o.ok,
+        retryable: (o) => o.retryable !== false,
+        signal,
+        delaysMs: [1000, 3000],
+        sleep: async (ms) => {
+          slept.push(ms);
+        },
+      });
+    return { run, slept, attempts: () => attempts };
+  }
+
+  it('does not wait when the first attempt works', async () => {
+    const h = harness([{ ok: true, n: 1 }]);
+    assert.deepStrictEqual(await h.run(), { ok: true, n: 1 });
+    assert.deepStrictEqual(h.slept, []);
+  });
+
+  it('tries again after a failure and returns the success, so no failure is shown', async () => {
+    const h = harness([{ ok: false, n: 1 }, { ok: true, n: 2 }]);
+    assert.deepStrictEqual(await h.run(), { ok: true, n: 2 });
+    assert.deepStrictEqual(h.slept, [1000]);
+  });
+
+  it('gives up after the last delay with the last failure', async () => {
+    const h = harness([{ ok: false, n: 1 }, { ok: false, n: 2 }, { ok: false, n: 3 }, { ok: true, n: 4 }]);
+    assert.deepStrictEqual(await h.run(), { ok: false, n: 3 });
+    assert.deepStrictEqual(h.slept, [1000, 3000]);
+    assert.strictEqual(h.attempts(), 3);
+  });
+
+  it('does not retry a failure that cannot pass', async () => {
+    const h = harness([{ ok: false, retryable: false, n: 1 }, { ok: true, n: 2 }]);
+    assert.deepStrictEqual(await h.run(), { ok: false, retryable: false, n: 1 });
+    assert.strictEqual(h.attempts(), 1);
+  });
+
+  it('waits for an asynchronous verdict (the provider looks at the file again)', async () => {
+    let attempts = 0;
+    const outcome = await retryReload<Outcome>(async () => ({ ok: ++attempts > 1, n: attempts }), {
+      failed: (o) => !o.ok,
+      retryable: async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        return true;
+      },
+      delaysMs: [0],
+      sleep: async () => undefined,
+    });
+    assert.deepStrictEqual(outcome, { ok: true, n: 2 });
+  });
+
+  it('gives up quietly once the signal is aborted, before or after a wait', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const before = harness([{ ok: false, n: 1 }, { ok: true, n: 2 }], controller.signal);
+    assert.strictEqual(await before.run(), undefined);
+    assert.deepStrictEqual(before.slept, []);
+
+    const during = new AbortController();
+    let attempts = 0;
+    const outcome = await retryReload<Outcome>(async () => ({ ok: ++attempts > 1, n: attempts }), {
+      failed: (o) => !o.ok,
+      retryable: () => true,
+      signal: during.signal,
+      delaysMs: [1000],
+      sleep: async () => {
+        during.abort(); // e.g. a newer refresh arrived during the wait
+      },
+    });
+    assert.strictEqual(outcome, undefined);
+    assert.strictEqual(attempts, 1);
+  });
+
+  it('passes on an attempt that had nothing to do', async () => {
+    const h = harness([undefined, { ok: true, n: 2 }]);
+    assert.strictEqual(await h.run(), undefined);
+    assert.strictEqual(h.attempts(), 1);
+  });
+
+  it('waits on real timers by default', async () => {
+    const original = reloadRetry.delaysMs;
+    reloadRetry.delaysMs = [1];
+    try {
+      let attempts = 0;
+      const outcome = await retryReload(async () => ({ ok: ++attempts > 1 }), {
+        failed: (o) => !o.ok,
+        retryable: () => true,
+      });
+      assert.deepStrictEqual(outcome, { ok: true });
+      assert.strictEqual(attempts, 2);
+    } finally {
+      reloadRetry.delaysMs = original;
+    }
+  });
+
+  it('ends a real wait at once when the signal is aborted', async () => {
+    const controller = new AbortController();
+    const started = Date.now();
+    const running = retryReload(async () => ({ ok: false }), {
+      failed: (o) => !o.ok,
+      retryable: () => true,
+      signal: controller.signal,
+      delaysMs: [60_000],
+    });
+    setTimeout(() => controller.abort(), 10);
+    assert.strictEqual(await running, undefined);
+    assert.ok(Date.now() - started < 1000, 'not the full minute');
+  });
+});
+
+describe('ReloadRunner', () => {
+  /** A runner whose re-reads wait until the test releases them, recording what happens. */
+  function harness(options: { ready?: () => boolean } = {}) {
+    const log: string[] = [];
+    const signals: AbortSignal[] = [];
+    const releases: Array<(outcome: string | undefined) => void> = [];
+    const runner = new ReloadRunner<string>({
+      ready: async () => options.ready?.() ?? true,
+      reload: (signal) => {
+        signals.push(signal);
+        log.push('reload');
+        return new Promise((resolve) => releases.push(resolve));
+      },
+      onStart: () => log.push('start'),
+      publish: (outcome) => log.push(`publish ${outcome}`),
+    });
+    /** Lets the oldest waiting re-read finish with `outcome`, then lets the runner move on. */
+    async function release(outcome: string | undefined): Promise<void> {
+      await settle();
+      releases.shift()?.(outcome);
+      await settle();
+    }
+    return { runner, log, signals, release };
+  }
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  it('runs a re-read and publishes what it produced', async () => {
+    const { runner, log, release } = harness();
+    const done = runner.run();
+    await release('a');
+    await done;
+    assert.deepStrictEqual(log, ['start', 'reload', 'publish a']);
+  });
+
+  it('collapses requests that arrive during a re-read into one more, and aborts the running one', async () => {
+    const { runner, log, signals, release } = harness();
+    const first = runner.run();
+    await settle();
+    await Promise.all([runner.run(), runner.run(), runner.run()]);
+    assert.strictEqual(signals[0].aborted, true, 'its retry waits end at once');
+    await release('old');
+    await release('new');
+    await first;
+    assert.deepStrictEqual(log, ['start', 'reload', 'publish old', 'start', 'reload', 'publish new']);
+    assert.strictEqual(signals[1].aborted, false);
+  });
+
+  it('publishes nothing for a re-read that had nothing to show, and still runs the waiting one', async () => {
+    const { runner, log, release } = harness();
+    const first = runner.run();
+    await settle();
+    await runner.run();
+    await release(undefined);
+    await release('b');
+    await first;
+    assert.deepStrictEqual(log, ['start', 'reload', 'start', 'reload', 'publish b']);
+  });
+
+  it('does nothing until there is something to re-read', async () => {
+    let ready = false;
+    const { runner, log, release } = harness({ ready: () => ready });
+    await runner.run();
+    assert.deepStrictEqual(log, []);
+    ready = true;
+    const done = runner.run();
+    await release('c');
+    await done;
+    assert.deepStrictEqual(log, ['start', 'reload', 'publish c']);
+  });
+
+  it('stops on dispose: the running re-read is aborted, nothing is published, nothing more runs', async () => {
+    const { runner, log, signals, release } = harness();
+    const first = runner.run();
+    await settle();
+    await runner.run(); // queued
+    runner.dispose();
+    assert.strictEqual(signals[0].aborted, true);
+    await release('late');
+    await first;
+    await runner.run();
+    assert.deepStrictEqual(log, ['start', 'reload']);
   });
 });

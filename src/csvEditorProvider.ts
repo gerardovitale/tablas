@@ -17,6 +17,7 @@ import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsM
 import { createFileQuerySession, queryInfoFor } from './fileSqlHost';
 import type { QuerySession } from './querySession';
 import {
+  isCancelQueryMessage,
   isCloseResultMessage,
   isRunQueryMessage,
   queryDataMessage,
@@ -149,6 +150,8 @@ export class CsvEditorProvider
         if (payload) {
           await webview.postMessage(queryDataMessage(payload));
         }
+      } else if (isCancelQueryMessage(message)) {
+        this.handleCancelQuery(document, message.seq);
       } else if (isCloseResultMessage(message)) {
         await this.handleCloseResult(document, message.seq);
       }
@@ -233,6 +236,11 @@ export class CsvEditorProvider
    */
   public async handleRunQuery(document: CsvDocument, message: RunQueryMessage): Promise<QueryPayload | undefined> {
     return this.sqlSession(document).runQuery(message, getMaxRowsSetting());
+  }
+
+  /** Stops the run `seq` if it is still going; no engine is opened just to cancel. Public for integration tests. */
+  public handleCancelQuery(document: CsvDocument, seq: number): void {
+    document.sql?.cancelQuery(seq);
   }
 
   /** The webview stopped showing the result made by run `seq`: drop its table. */

@@ -340,6 +340,24 @@ describe('CsvEditorProvider Integration', () => {
       }
     });
 
+    it('stops a running query on cancel, and a cancel before any query opens nothing', async () => {
+      const { provider, document } = providerAndDocument('filter.csv');
+      try {
+        provider.handleCancelQuery(document, 1);
+        assert.strictEqual(document.sql, undefined, 'no engine just to cancel');
+        const running = provider.handleRunQuery(document, {
+          type: 'run-query',
+          seq: 2,
+          sql: 'select count(*) from range(100000000000) a, range(1000) b',
+        });
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        provider.handleCancelQuery(document, 2);
+        assert.strictEqual((await running)?.cancelled, true);
+      } finally {
+        document.dispose();
+      }
+    });
+
     it('answers with an error, not a crash, for a file DuckDB cannot read', async () => {
       const { provider, document } = providerAndDocument('does-not-exist.csv');
       try {

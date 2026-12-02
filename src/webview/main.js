@@ -1781,6 +1781,12 @@
   // the result on screen and what a refresh re-runs must survive that. The box lives in a collapsible
   // panel above the grid; a result *replaces the grid* (with a chip to go back), it is not a separate view.
   const MAX_QUERY_LENGTH = 100000; // mirrors queryLimits.maxSqlLength in src/duckdbParser.ts
+  /**
+   * After this long without an answer the status says the run is still going (the host's own budget
+   * is 30 s per query, but a query can wait behind a statistics scan or a filter first). Nothing is
+   * given up: the answer is still applied when it comes, and Cancel stops waiting at any time.
+   */
+  const QUERY_STALL_NOTICE_MS = 40000;
   const query = {
     /** The panel (editor + Run) is open. */
     panelOpen: false,
@@ -1822,6 +1828,11 @@
     /** @type {HTMLElement | undefined} */ statusEl: undefined,
     /** @type {HTMLElement | undefined} */ messageEl: undefined,
     /** @type {HTMLElement | undefined} */ toggleButton: undefined,
+    /** Shown only while a run is in flight. @type {HTMLButtonElement | undefined} */ cancelButton: undefined,
+    /** Fires when a run has had no answer for `QUERY_STALL_NOTICE_MS`. @type {number | undefined} */
+    stallTimer: undefined,
+    /** The run in flight has had no answer for that long: the status says so. */
+    stalled: false,
     /** Where the table or the result is drawn. @type {HTMLElement | undefined} */
     area: undefined,
     /** Draws the current payload's table into `area`; filters/scroll to restore are passed in. @type {((restoring: ReturnType<typeof captureReloadState>) => void) | undefined} */
@@ -2179,6 +2190,64 @@
   }
 
   /**
+   * The toolbar's ↻ button and its status line ("Updated 14:32 · rows …", "Refreshing…"), for a
+   * source whose host can re-read it. Sets `reloadStatusEl`.
+   * @param {HTMLElement} toolbar
+   * @param {import('../../src/tableData').MultiTableData | undefined} data the payload, whose `reload` is summarized
+   * @returns {HTMLElement} the button
+   */
+  function appendRefreshControls(toolbar, data) {
+    const refresh = el('button', {
+      type: 'button',
+      class: 'toolbar-button refresh-button',
+      'aria-label': 'Refresh from disk',
+      title: 'Re-read the file from disk (also happens automatically when it changes)',
+    });
+    refresh.textContent = '↻';
+    refresh.addEventListener('click', () => { vscode.postMessage({ type: 'refresh' }); });
+    toolbar.appendChild(refresh);
+    reloadStatusEl = el('span', { class: 'reload-status', role: 'status' });
+    if (data && data.reload) {
+      setReloadStatus(reloadSummary(data), false);
+    }
+    toolbar.appendChild(reloadStatusEl);
+    return refresh;
+  }
+
+  /**
+   * A multi-table payload with nothing to show: the source failed to load, or has no tables.
+   * A source whose host can re-read it keeps its ↻ (and the refresh status line), so a file a
+   * build is still writing can be loaded without reopening the tab.
+   * @param {import('../../src/tableData').MultiTableParseOutcome} outcome
+   * @param {boolean} refreshHadFocus
+   */
+  function renderNoTables(outcome, refreshHadFocus) {
+    // No table, no box: nothing of a query or of the old table's filters is relevant any more.
+    forgetQueryResult();
+    releaseCurrentView();
+    query.panel = undefined;
+    query.input = undefined;
+    query.cancelButton = undefined;
+    const capabilities = outcome.success ? outcome.data.capabilities : outcome.capabilities;
+    const app = document.getElementById('app');
+    if (app && capabilities && capabilities.refresh) {
+      const toolbar = el('div', { class: 'table-toolbar' });
+      const refresh = appendRefreshControls(toolbar, outcome.success ? outcome.data : undefined);
+      app.appendChild(toolbar);
+      if (refreshHadFocus) { refresh.focus(); }
+    }
+    if (!outcome.success) {
+      // No pick to protect any more: whatever the host shows next (a refresh) is what the user sees.
+      requestedTable = undefined;
+      appendMessage('Failed to parse file:\n' + outcome.errors.map((e) => e.message).join('\n'), true);
+    } else {
+      // Generic wording -- this function is shared by every multi-table
+      // source (SQLite tables/views, XLSX sheets), not just databases.
+      appendMessage('No tables found in this file.', false);
+    }
+  }
+
+  /**
    * @param {import('../../src/tableData').MultiTableParseOutcome} outcome
    */
   function renderMultiTableOutcome(outcome) {
@@ -2220,16 +2289,11 @@
     const pickerHadFocus = !!active && active.closest('.table-selector') !== null;
     const refreshHadFocus = !!active && active.classList.contains('refresh-button');
     const sqlButtonHadFocus = !!active && active.classList.contains('sql-toggle');
+    const cancelHadFocus = !!active && active.classList.contains('query-cancel');
     clearApp();
-    if (!outcome.success) {
-      const msgs = outcome.errors.map((e) => e.message).join('\n');
-      showMessage('Failed to parse file:\n' + msgs, true);
-      return;
-    }
-    if (outcome.data.tables.length === 0) {
-      // Generic wording -- this function is shared by every multi-table
-      // source (SQLite tables/views, XLSX sheets), not just databases.
-      showMessage('No tables found in this file.', false);
+    reloadStatusEl = undefined;
+    if (!outcome.success || outcome.data.tables.length === 0) {
+      renderNoTables(outcome, refreshHadFocus);
       return;
     }
     const app = document.getElementById('app');
@@ -2252,25 +2316,10 @@
       sqlButton = renderSqlToggle();
       toolbar.appendChild(sqlButton);
     }
-    reloadStatusEl = undefined;
     /** @type {HTMLElement | undefined} */
     let refreshButton;
     if (outcome.data.capabilities && outcome.data.capabilities.refresh) {
-      const refresh = el('button', {
-        type: 'button',
-        class: 'toolbar-button refresh-button',
-        'aria-label': 'Refresh from disk',
-        title: 'Re-read the file from disk (also happens automatically when it changes)',
-      });
-      refresh.textContent = '↻';
-      refresh.addEventListener('click', () => { vscode.postMessage({ type: 'refresh' }); });
-      toolbar.appendChild(refresh);
-      refreshButton = refresh;
-      reloadStatusEl = el('span', { class: 'reload-status', role: 'status' });
-      if (outcome.data.reload) {
-        setReloadStatus(reloadSummary(outcome.data), false);
-      }
-      toolbar.appendChild(reloadStatusEl);
+      refreshButton = appendRefreshControls(toolbar, outcome.data);
     }
     app.appendChild(toolbar);
     // The reload a click on the refresh button causes replaces that button; focus
@@ -2282,7 +2331,7 @@
     }
     if (sqlButtonHadFocus && sqlButton) { sqlButton.focus(); }
 
-    if (canQuery) { app.appendChild(renderQueryPanel()); } else { query.panel = undefined; query.input = undefined; }
+    if (canQuery) { app.appendChild(renderQueryPanel()); } else { query.panel = undefined; query.input = undefined; query.cancelButton = undefined; }
     const area = keptArea || el('div', { class: 'table-area' });
     app.appendChild(area);
     query.area = area;
@@ -2312,7 +2361,8 @@
     }
     // After the panel exists: the box's focus, caret and scroll come back.
     if (carriedBox) { restoreQueryUiState(carriedBox); }
-    if (query.running) { setQueryStatus('Running…', false); }
+    paintRunState();
+    if (cancelHadFocus && query.running && query.cancelButton) { query.cancelButton.focus(); }
   }
 
   // ── SQL highlighting ──────────────────────────────────────────────────
@@ -2496,15 +2546,20 @@
 
   /**
    * Nothing of the last query is relevant any more (the table changed under it, or the host
-   * can no longer query): no result, nothing to re-run, nothing in flight.
+   * can no longer query): no result, nothing to re-run, nothing in flight. A run still going is
+   * cancelled, so it stops holding the connection that the next table, statistics and filters use.
    */
   function forgetQueryResult() {
-    if (query.running) { query.seqCounter++; } // the answer of the run in flight is no longer wanted
+    if (query.running) {
+      if (query.runSeq !== undefined) { vscode.postMessage({ type: 'cancel-query', seq: query.runSeq }); }
+      query.seqCounter++; // the answer of the run in flight is no longer wanted
+    }
     query.result = undefined;
     query.runSql = undefined;
     query.pendingSql = undefined;
     query.runSeq = undefined;
     query.running = false;
+    clearStallTimer();
     query.message = undefined;
     query.rerun = false;
     query.refreshRun = false;
@@ -2592,7 +2647,14 @@
       }
     });
     run.addEventListener('click', () => runQuery(input.value));
+    // Only while a run is in flight: stops it (the host interrupts DuckDB) and stops waiting for it.
+    const cancel = /** @type {HTMLButtonElement} */ (el('button', { type: 'button', class: 'query-cancel' }));
+    cancel.textContent = 'Cancel';
+    cancel.title = 'Stop the running query';
+    cancel.hidden = !query.running;
+    cancel.addEventListener('click', cancelRun);
     bar.appendChild(run);
+    bar.appendChild(cancel);
     bar.appendChild(hint);
     bar.appendChild(status);
     const editor = el('div', { class: 'query-editor' });
@@ -2614,6 +2676,7 @@
     query.panel = panel;
     query.statusEl = status;
     query.messageEl = message;
+    query.cancelButton = cancel;
     paintQueryMessage();
     return panel;
   }
@@ -2648,8 +2711,72 @@
     query.rerun = false;
     query.refreshRun = !!(options && options.refresh);
     query.runSeq = ++query.seqCounter;
-    setQueryStatus('Running…', false);
+    armStallTimer();
+    paintRunState();
     vscode.postMessage({ type: 'run-query', seq: query.runSeq, sql });
+  }
+
+  /**
+   * Shows whether a run is in flight: the Cancel button, and "Running…" (or, after a long wait,
+   * that no answer came yet). The status once a run ends is set by whoever ended it. If Cancel
+   * had focus when the run ended, focus goes back to the box rather than being lost with it.
+   */
+  function paintRunState() {
+    const cancel = query.cancelButton;
+    if (cancel) {
+      const hadFocus = document.activeElement === cancel;
+      cancel.hidden = !query.running;
+      if (hadFocus && !query.running && query.input) { query.input.focus(); }
+    }
+    if (query.running) {
+      setQueryStatus(
+        query.stalled ? `Still running — no answer after ${QUERY_STALL_NOTICE_MS / 1000} s` : 'Running…',
+        false
+      );
+    }
+  }
+
+  function armStallTimer() {
+    clearStallTimer();
+    const seq = query.runSeq;
+    query.stallTimer = window.setTimeout(() => {
+      query.stallTimer = undefined;
+      if (query.running && query.runSeq === seq) {
+        query.stalled = true;
+        paintRunState();
+      }
+    }, QUERY_STALL_NOTICE_MS);
+  }
+
+  function clearStallTimer() {
+    if (query.stallTimer !== undefined) {
+      window.clearTimeout(query.stallTimer);
+      query.stallTimer = undefined;
+    }
+    query.stalled = false;
+  }
+
+  /**
+   * The Cancel button: tells the host to stop the run and stops waiting for it right away (a host
+   * that never answers cannot keep the box busy). What is on screen, the table or the previous
+   * result, stays as it is. The run's own result table is closed too: a run whose rows were already
+   * read when the cancel arrived still finishes on the host, and its table would otherwise stay.
+   */
+  function cancelRun() {
+    if (!query.running) { return; }
+    if (query.runSeq !== undefined) {
+      vscode.postMessage({ type: 'cancel-query', seq: query.runSeq });
+      vscode.postMessage({ type: 'close-result', seq: query.runSeq });
+    }
+    query.seqCounter++; // its answer, if one still comes, is not applied
+    query.running = false;
+    query.runSeq = undefined;
+    query.pendingSql = undefined;
+    query.rerun = false;
+    query.refreshRun = false;
+    clearStallTimer();
+    setQueryStatus('Cancelled', false);
+    paintRunState();
   }
 
   /** The `Result of query ✕` strip above a result: ✕ goes back to the table. */
@@ -2694,7 +2821,7 @@
   /**
    * Back to the table: drops the result (and tells the host, which drops the table it kept for it,
    * and the one a run still in flight will make) and redraws the table with the filters and scroll
-   * it had. A run still in flight is forgotten, so its answer cannot bring the result back.
+   * it had. A run still in flight is cancelled and forgotten, so its answer cannot bring the result back.
    */
   function closeResult() {
     const shown = query.result;
@@ -2705,6 +2832,7 @@
     forgetQueryResult();
     query.seqCounter++;
     setQueryStatus('', false);
+    paintRunState();
     paintQueryMessage();
     // With only a run in flight the table is still on screen: nothing to redraw (it would reset its filters).
     const area = query.area;
@@ -2720,9 +2848,17 @@
     if (!payload || payload.seq !== query.seqCounter || !query.running) { return; }
     query.running = false;
     query.runSeq = undefined;
+    clearStallTimer();
     // A refresh's re-run puts back what the user had done to the result (read now, from the live view).
     const restore = query.refreshRun && query.result && currentView && currentView.isResult ? captureReloadState() : undefined;
     query.refreshRun = false;
+    if (payload.cancelled === true) {
+      // The host stopped it (e.g. the tab is closing): not a failure, and nothing to re-run.
+      query.rerun = false;
+      setQueryStatus('Cancelled', false);
+      paintRunState();
+      return;
+    }
     if (typeof payload.error === 'string') {
       query.message = { text: payload.error, isError: true };
       setQueryStatus('Failed', true);
@@ -2761,7 +2897,7 @@
     // A refresh landed while this ran: the data changed under it, so run it again.
     const again = query.rerun;
     query.rerun = false;
-    if (again && query.runSql !== undefined) { runQuery(query.runSql, { refresh: true }); }
+    if (again && query.runSql !== undefined) { runQuery(query.runSql, { refresh: true }); } else { paintRunState(); }
   }
 
   /** @param {string} text @param {boolean} isError @param {string=} title */

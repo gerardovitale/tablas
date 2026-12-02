@@ -8,11 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - SQL for Parquet and CSV files: the **SQL** panel now appears on `.parquet` and `.csv` files too. The file is a view named after it (`sales_2024.parquet` is `select * from sales_2024`; a name with dashes, dots, spaces or a leading digit is quoted, and the starting query already is). The result gets type badges, profiles and filters like any table. A local file is read in place, so large files cost nothing until you query them. For CSV, DuckDB detects column types itself, so a value can print differently from the table (a note says so).
+- A **Cancel** button beside Run while a query runs. It stops the query in DuckDB at once (instead of at the 30 s limit) and keeps the table or the previous result on screen. Running another query, picking another table, closing the result with ✕ or closing the tab also stop a query that is still running, so they no longer wait behind it.
 
 ### Changed
 - The starting query of the SQL box for a DuckDB file writes plain names without quotes (`select * from orders limit 5`), quoting only when needed.
 - The SQL box no longer has its own Table | SQL mode. A collapsible **SQL** panel sits above the table (button in the toolbar, next to the table picker, which stays visible). Running a query replaces the grid with the result under a `Result of query ✕` chip; ✕ returns to the table with its filters and scroll as you left them. An error shows under the box and keeps the previous result; a refresh re-runs the query and keeps the result's filters and scroll.
 - A DuckDB SQL result is now a real table: it gets column type badges, profile strips and the per-column filter boxes, like any table. A result is kept as a temporary table (the file is untouched) of at most its first 100,000 rows; when the query returned more, the note says statistics and filters cover those rows.
+- A DuckDB refresh that fails while the file is still changing (it caught a build mid-write) is tried twice more, after 1 s and 3 s, before "Refresh failed" shows. A failure on a file that did not change (a view whose files are gone, a corrupt file, a file from a newer DuckDB) is shown at once, without reading the file again.
+
+### Fixed
+- A DuckDB file that is empty, has no tables yet or could not be opened (for example while `dbt` is still creating it) now keeps the ↻ refresh button and shows why a refresh failed, so it can be loaded without closing and reopening the tab, also with `tablas.autoRefresh` off or where file changes are not noticed (some network and WSL folders). A failed table switch no longer leaves the panel without a way back.
+- The SQL box can no longer say "Running…" for ever: every query gets an answer (an error when the file is not open), and after 40 s without one the status says the query is still running, with Cancel to stop waiting.
 
 ## [0.1.0] - 2026-11-21
 

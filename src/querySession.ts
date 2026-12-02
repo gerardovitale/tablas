@@ -10,7 +10,13 @@ import {
 import type { FileSqlError } from './fileSqlEngine';
 import { filterPayload, planFilter, reportFilterFailure, FILTER_FAILED_REASON } from './filter';
 import type { FilterMessage, FilterPayload } from './filterMessage';
-import { queryPayload, RESULT_GONE_REASON, type QueryPayload, type RunQueryMessage } from './queryMessage';
+import {
+  queryPayload,
+  QUERY_CANCELLED_MESSAGE,
+  RESULT_GONE_REASON,
+  type QueryPayload,
+  type RunQueryMessage,
+} from './queryMessage';
 import type { StatsPayload } from './statsMessage';
 
 /**
@@ -25,6 +31,8 @@ export class QuerySession {
   /** `seq` of the newest `run-query` / `filter`; an older one still queued behind it never runs. */
   private querySeq = 0;
   private filterSeq = 0;
+  /** The run in flight (or waiting for the engine or its turn) and how to stop it. */
+  private run: { seq: number; controller: AbortController } | undefined;
   private disposed = false;
 
   /** `open` creates the engine (see `openFileSqlEngine`); it is called at most once per success. */
@@ -62,23 +70,47 @@ export class QuerySession {
 
   /**
    * Runs the query text (reads only; see `duckdbRunQuery`), opening the engine first if this is the
-   * first one. `undefined` = nothing to post (a newer request overtook this one, or the session
-   * was disposed).
+   * first one. A newer run cancels this one if it is still going (its answer would be dropped).
+   * `undefined` = nothing to post (a newer request overtook this one, or the session was disposed);
+   * anything else that goes wrong is answered as an error, so the box never waits forever.
    */
   public async runQuery(message: RunQueryMessage, maxRows: number): Promise<QueryPayload | undefined> {
     this.querySeq = message.seq;
-    const opened = await this.opened();
-    if (this.disposed || this.querySeq !== message.seq) {
-      return undefined;
+    this.run?.controller.abort();
+    const run = { seq: message.seq, controller: new AbortController() };
+    this.run = run;
+    try {
+      const opened = await this.opened();
+      if (this.disposed || this.querySeq !== message.seq) {
+        return undefined;
+      }
+      if (run.controller.signal.aborted) {
+        // Cancelled while the engine was opening (a non-local file is copied first).
+        return queryPayload(message, { error: QUERY_CANCELLED_MESSAGE, cancelled: true });
+      }
+      if ('error' in opened) {
+        return queryPayload(message, { error: opened.error });
+      }
+      const outcome = await duckdbRunQuery(opened, message.sql, maxRows, {
+        shouldRun: () => !this.disposed && this.querySeq === message.seq,
+        resultSeq: message.seq,
+        signal: run.controller.signal,
+      });
+      return outcome === undefined ? undefined : queryPayload(message, outcome);
+    } catch (err) {
+      return queryPayload(message, { error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      if (this.run === run) {
+        this.run = undefined;
+      }
     }
-    if ('error' in opened) {
-      return queryPayload(message, { error: opened.error });
+  }
+
+  /** Stops the run `seq` if it is the one in flight (or still waiting); anything else is left alone. */
+  public cancelQuery(seq: number): void {
+    if (this.run?.seq === seq) {
+      this.run.controller.abort();
     }
-    const outcome = await duckdbRunQuery(opened, message.sql, maxRows, {
-      shouldRun: () => !this.disposed && this.querySeq === message.seq,
-      resultSeq: message.seq,
-    });
-    return outcome === undefined ? undefined : queryPayload(message, outcome);
   }
 
   /** Statistics of a result kept as a table; `stats` undefined if it is gone or failed. */
@@ -130,6 +162,8 @@ export class QuerySession {
   /** Closes the engine (after what is queued on it finished) and deletes its temp folder. */
   public dispose(): void {
     this.disposed = true;
+    // A running query is stopped rather than waited for until its time limit.
+    this.run?.controller.abort();
     const engine = this.engine;
     this.engine = undefined;
     void engine?.then((opened) => {

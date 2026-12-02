@@ -10,6 +10,8 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { openDuckdbDatabase, queryLimits, runExclusive } from '../../src/duckdbParser';
 import { idsOf } from '../unit/filterCases';
 import { FILTER_UNKNOWN_TABLE_REASON } from '../../src/filter';
+import { QUERY_CANCELLED_MESSAGE, QUERY_UNAVAILABLE_MESSAGE } from '../../src/queryMessage';
+import { reloadRetry } from '../../src/reloadScheduler';
 
 const fixturesDir = path.join(process.cwd(), 'test', 'fixtures');
 
@@ -586,7 +588,7 @@ describe('DuckdbEditorProvider Integration', () => {
       }
     });
 
-    it('drops a request that a newer one overtook, and does nothing before the database is open', async () => {
+    it('drops a request that a newer one overtook, and answers an error before the database is open', async () => {
       const { provider, document } = await open('multi-table.duckdb');
       try {
         const first = provider.handleRunQuery(document, { type: 'run-query', seq: 1, sql: 'SELECT 1' });
@@ -596,9 +598,64 @@ describe('DuckdbEditorProvider Integration', () => {
       } finally {
         document.dispose();
       }
+      // Not silence: the box would say "Running…" for ever.
       const closed = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
       const unopened = closed.openCustomDocument(fixtureUri('multi-table.duckdb'));
-      assert.strictEqual(await closed.handleRunQuery(unopened, { type: 'run-query', seq: 1, sql: 'SELECT 1' }), undefined);
+      assert.deepStrictEqual(await closed.handleRunQuery(unopened, { type: 'run-query', seq: 1, sql: 'SELECT 1' }), {
+        seq: 1,
+        error: QUERY_UNAVAILABLE_MESSAGE,
+      });
+    });
+
+    describe('cancelling', () => {
+      const SLOW = 'SELECT count(*) FROM range(100000000000) a, range(1000) b';
+      const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      it('stops the run named by the cancel, and leaves another run alone', async () => {
+        const { provider, document } = await open('multi-table.duckdb');
+        try {
+          const running = provider.handleRunQuery(document, { type: 'run-query', seq: 3, sql: SLOW });
+          await sleep(50);
+          provider.handleCancelQuery(document, 2); // not this run
+          provider.handleCancelQuery(document, 3);
+          assert.deepStrictEqual(await running, { seq: 3, error: QUERY_CANCELLED_MESSAGE, cancelled: true });
+          assert.strictEqual(document.queryRun, undefined);
+          const next = await provider.handleRunQuery(document, { type: 'run-query', seq: 4, sql: 'SELECT 4 AS x' });
+          assert.deepStrictEqual(next?.data?.rows, [['4']]);
+        } finally {
+          document.dispose();
+        }
+      });
+
+      it('a table pick stops a running query instead of waiting behind it', async () => {
+        const { provider, document } = await open('multi-table.duckdb');
+        try {
+          const running = provider.handleRunQuery(document, { type: 'run-query', seq: 1, sql: SLOW });
+          await sleep(50);
+          const started = Date.now();
+          const picked = await provider.handleSelectTable(document, 'orders');
+          assert.ok(Date.now() - started < 5000, 'well before the query\'s 30 s limit');
+          assert.strictEqual(picked?.success && picked.data.selectedTable, 'orders');
+          assert.strictEqual((await running)?.cancelled, true);
+        } finally {
+          document.dispose();
+        }
+      });
+
+      it('a newer run stops the one still running', async () => {
+        const { provider, document } = await open('multi-table.duckdb');
+        try {
+          const slow = provider.handleRunQuery(document, { type: 'run-query', seq: 1, sql: SLOW });
+          await sleep(50);
+          const started = Date.now();
+          const next = await provider.handleRunQuery(document, { type: 'run-query', seq: 2, sql: 'SELECT 2 AS two' });
+          assert.ok(Date.now() - started < 5000);
+          assert.deepStrictEqual(next?.data?.rows, [['2']]);
+          assert.strictEqual((await slow)?.cancelled, true);
+        } finally {
+          document.dispose();
+        }
+      });
     });
 
     it('offers a suggestion for the shown table and stores no query text', async () => {
@@ -865,6 +922,94 @@ describe('DuckdbEditorProvider Integration', () => {
       assert.strictEqual(await provider.handleReload(document), undefined);
     });
 
+    describe('reloadWithRetry (a read that caught the file mid-write is tried again)', () => {
+      let originalDelays: readonly number[];
+      beforeEach(() => {
+        originalDelays = reloadRetry.delaysMs;
+        reloadRetry.delaysMs = [10, 10];
+      });
+      afterEach(() => {
+        reloadRetry.delaysMs = originalDelays;
+      });
+
+      /** Counts `handleReload` calls and runs `after` once each one has read the file. */
+      function countAttempts(provider: DuckdbEditorProvider, after: (attempt: number) => void = () => undefined) {
+        const original = provider.handleReload.bind(provider);
+        let attempts = 0;
+        provider.handleReload = async (doc) => {
+          const outcome = await original(doc);
+          after(++attempts);
+          return outcome;
+        };
+        return () => attempts;
+      }
+
+      it('tries again when the file changed while it was read, and shows the success', async () => {
+        copyFixture('multi-table.duckdb');
+        const { provider, document } = await openTarget();
+        try {
+          fs.copyFileSync(path.join(fixturesDir, 'corrupt.duckdb'), target); // the writer is mid-way
+          const attempts = countAttempts(provider, (n) => {
+            if (n === 1) {
+              copyFixture('simple.duckdb'); // ...and finishes
+            }
+          });
+          const outcome = await provider.reloadWithRetry(document);
+          assert.strictEqual(outcome?.success, true);
+          assert.strictEqual(attempts(), 2);
+        } finally {
+          document.dispose();
+        }
+      });
+
+      it('does not read again a file that did not change: the failure is final', async () => {
+        copyFixture('multi-table.duckdb');
+        const { provider, document } = await openTarget();
+        try {
+          fs.copyFileSync(path.join(fixturesDir, 'corrupt.duckdb'), target);
+          const attempts = countAttempts(provider);
+          const outcome = await provider.reloadWithRetry(document);
+          assert.strictEqual(outcome?.success, false);
+          assert.strictEqual(attempts(), 1, 'no second full read and copy of an unchanged file');
+        } finally {
+          document.dispose();
+        }
+      });
+
+      it('gives up at once, without a failure, when a newer refresh aborts the wait', async () => {
+        reloadRetry.delaysMs = [60_000];
+        copyFixture('multi-table.duckdb');
+        const { provider, document } = await openTarget();
+        try {
+          fs.copyFileSync(path.join(fixturesDir, 'corrupt.duckdb'), target);
+          countAttempts(provider, () => fs.appendFileSync(target, 'x')); // still being written
+          const controller = new AbortController();
+          const started = Date.now();
+          const running = provider.reloadWithRetry(document, controller.signal);
+          setTimeout(() => controller.abort(), 200);
+          assert.strictEqual(await running, undefined);
+          assert.ok(Date.now() - started < 10_000, 'not the full minute');
+        } finally {
+          document.dispose();
+        }
+      });
+    });
+
+    it('offers a refresh when the first load cannot open the file, or finds it empty', async () => {
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      fs.copyFileSync(path.join(fixturesDir, 'corrupt.duckdb'), target);
+      const corruptDoc = provider.openCustomDocument(vscode.Uri.file(target));
+      const corrupt = await provider.loadInitial(corruptDoc);
+      assert.strictEqual(corrupt.success, false);
+      assert.deepStrictEqual(corrupt.success === false && corrupt.capabilities, { refresh: true });
+
+      fs.writeFileSync(target, new Uint8Array(0));
+      const emptyDoc = provider.openCustomDocument(vscode.Uri.file(target));
+      const empty = await provider.loadInitial(emptyDoc);
+      assert.strictEqual(empty.success, true);
+      assert.deepStrictEqual(empty.success && empty.data.capabilities, { refresh: true, query: false });
+    });
+
     it('does the first load when it had failed, e.g. a warehouse opened while dbt was still creating it', async () => {
       fs.writeFileSync(target, new Uint8Array(0));
       const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
@@ -973,7 +1118,14 @@ describe('DuckdbEditorProvider Integration', () => {
     it('does not leak a handle when the document is disposed while reloading', async () => {
       copyFixture('multi-table.duckdb');
       const { provider, document } = await openTarget();
-      const tempCopies = () => new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('tablas-db-')));
+      // Only copies of this test's file: the copy keeps the source's name, and a real panel in this
+      // window (another test's) can open a temp copy of its own file at any moment.
+      const tempCopies = () =>
+        new Set(
+          fs
+            .readdirSync(os.tmpdir())
+            .filter((f) => f.startsWith('tablas-db-') && fs.existsSync(path.join(os.tmpdir(), f, path.basename(target))))
+        );
       const before = tempCopies();
       const pending = provider.handleReload(document);
       document.dispose();

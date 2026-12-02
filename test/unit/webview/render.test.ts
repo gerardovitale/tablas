@@ -42,6 +42,22 @@ interface WebviewGlobals {
 const webviewGlobal = global as unknown as WebviewGlobals;
 
 /**
+ * Every page `loadWebview` made. Each test's pages are closed after it (`closeWebviews`), which
+ * clears their timers: a debounce or the SQL box's 40 s "still running" notice must not fire into
+ * a later test once the globals it reads are gone.
+ */
+const openDoms: JSDOM[] = [];
+
+function closeWebviews(): void {
+  for (const dom of openDoms.splice(0)) {
+    dom.window.close();
+  }
+  webviewGlobal.window = undefined;
+  webviewGlobal.document = undefined;
+  webviewGlobal.acquireVsCodeApi = undefined;
+}
+
+/**
  * `initialState` seeds `vscode.getState()`; every `setState` call is recorded
  * and reflected back through `getState`, like the real webview state store.
  */
@@ -69,6 +85,7 @@ function loadWebview(
   savedStates: unknown[];
 } {
   const dom = new JSDOM('<!DOCTYPE html><body><div id="app"></div></body>');
+  openDoms.push(dom);
   const postedMessages: unknown[] = [];
   const savedStates: unknown[] = [];
   let state: unknown = initialState;
@@ -173,11 +190,7 @@ function pickTable(app: HTMLElement, name: string): void {
 }
 
 describe('webview main.js rendering', () => {
-  afterEach(() => {
-    webviewGlobal.window = undefined;
-    webviewGlobal.document = undefined;
-    webviewGlobal.acquireVsCodeApi = undefined;
-  });
+  afterEach(closeWebviews);
 
   it('posts a ready message on load', () => {
     const { postedMessages } = loadWebview();
@@ -660,6 +673,92 @@ describe('webview main.js rendering', () => {
       assert.strictEqual(dom.window.document.querySelectorAll('#csv-table tbody tr').length, 3);
     });
 
+    describe('when the file has nothing to show yet', () => {
+      const emptyFile = (extra: Partial<MultiTableData> = {}): MultiTableParseOutcome => ({
+        success: true,
+        errors: [],
+        data: {
+          tables: [],
+          selectedTable: '',
+          data: { headers: [], rows: [], rowCount: 0, columnCount: 0 },
+          capabilities: { refresh: true, query: false },
+          ...extra,
+        },
+      });
+      const failedOpen = (capabilities?: { refresh?: boolean }): MultiTableParseOutcome => ({
+        success: false,
+        errors: [{ type: 'DuckdbError', code: 'OpenFailed', message: 'not a DuckDB file' }],
+        ...(capabilities && { capabilities }),
+      });
+      const refreshButton = (dom: JSDOM) =>
+        dom.window.document.querySelector<HTMLButtonElement>('button.refresh-button');
+
+      it('keeps the refresh button for an empty file, without a picker or a SQL button', () => {
+        const { dom, postedMessages } = loadWebview();
+        sendDuckdbData(dom, emptyFile());
+        const app = dom.window.document.getElementById('app')!;
+        assert.match(app.textContent ?? '', /no tables found/i);
+        assert.strictEqual(pickerTrigger(app), null);
+        assert.strictEqual(app.querySelector('.sql-toggle'), null);
+        refreshButton(dom)!.click();
+        assert.ok(postedMessages.some((m) => (m as { type: string }).type === 'refresh'));
+      });
+
+      it('keeps the refresh button when the file could not be opened', () => {
+        const { dom, postedMessages } = loadWebview();
+        sendDuckdbData(dom, failedOpen({ refresh: true }));
+        const app = dom.window.document.getElementById('app')!;
+        assert.match(app.querySelector('.message.error')?.textContent ?? '', /not a DuckDB file/);
+        refreshButton(dom)!.click();
+        assert.ok(postedMessages.some((m) => (m as { type: string }).type === 'refresh'));
+      });
+
+      it('shows a failed refresh in that state, where it used to go unseen', () => {
+        const { dom } = loadWebview();
+        sendDuckdbData(dom, emptyFile());
+        sendStatus(dom, { state: 'failed', message: 'The file is empty right now (it may still be being written).' });
+        assert.strictEqual(status(dom)?.textContent, 'Refresh failed: The file is empty right now (it may still be being written).');
+        assert.ok(status(dom)?.classList.contains('error'));
+      });
+
+      it('says when a refresh found the file still without tables', () => {
+        const { dom } = loadWebview();
+        sendDuckdbData(dom, emptyFile());
+        sendDuckdbData(dom, emptyFile({ reload: { at: '2026-11-19T10:00:00.000Z' } }));
+        assert.match(status(dom)?.textContent ?? '', /^Updated /);
+      });
+
+      it('shows the tables once a refresh finds them, and keeps focus on the refresh button', () => {
+        const { dom } = loadWebview();
+        sendDuckdbData(dom, failedOpen({ refresh: true }));
+        refreshButton(dom)!.focus();
+        sendDuckdbData(dom, payload(threeRows, { reload: { at: '2026-11-19T10:00:00.000Z' } }));
+        const app = dom.window.document.getElementById('app')!;
+        assert.strictEqual(pickerCurrent(app), 'a');
+        assert.strictEqual(app.querySelectorAll('#csv-table tbody tr').length, 3);
+        assert.strictEqual(dom.window.document.activeElement, refreshButton(dom));
+      });
+
+      it('accepts the next table after a failed pick, instead of waiting for the failed one', () => {
+        const { dom } = loadWebview();
+        sendDuckdbData(dom, payload(threeRows));
+        const app = dom.window.document.getElementById('app')!;
+        pickTable(dom, 'b');
+        sendDuckdbData(dom, failedOpen({ refresh: true }));
+        // The refresh after it shows the table the host has: there is no pick to wait for any more.
+        sendDuckdbData(dom, payload(fiveRows, { reload: { at: '2026-11-19T10:00:00.000Z' } }));
+        assert.strictEqual(pickerCurrent(app), 'a');
+        assert.strictEqual(app.querySelectorAll('#csv-table tbody tr').length, 5);
+      });
+
+      it('has no toolbar when the host cannot refresh (SQLite, Excel)', () => {
+        const { dom } = loadWebview();
+        sendDuckdbData(dom, failedOpen());
+        assert.strictEqual(dom.window.document.querySelector('.table-toolbar'), null);
+        assert.ok(dom.window.document.querySelector('.message.error'));
+      });
+    });
+
     it('keeps the filter text and asks the host to filter the new data', () => {
       const { dom, postedMessages } = loadWebview();
       sendDuckdbData(dom, payload(threeRows));
@@ -1133,6 +1232,168 @@ describe('webview main.js rendering', () => {
         assert.strictEqual(queryStatus(dom), 'Running…');
         sendQueryData(dom, resultOk(second.seq, { rows: [['new']], rowCount: 1 }));
         assert.strictEqual(cellText(dom), 'new');
+      });
+    });
+
+    describe('cancelling a run', () => {
+      const cancelButton = (dom: JSDOM) => doc(dom).querySelector<HTMLButtonElement>('.query-cancel')!;
+
+      it('shows Cancel only while a run is in flight', () => {
+        const { dom, postedMessages } = inPanel();
+        assert.strictEqual(cancelButton(dom).hidden, true);
+        runButton(dom).click();
+        assert.strictEqual(cancelButton(dom).hidden, false);
+        sendQueryData(dom, resultOk(runQueries(postedMessages)[0].seq));
+        assert.strictEqual(cancelButton(dom).hidden, true);
+      });
+
+      it('tells the host which run to stop, and stops waiting for it at once', () => {
+        const { dom, postedMessages } = inPanel();
+        runButton(dom).click();
+        const { seq } = runQueries(postedMessages)[0];
+        cancelButton(dom).click();
+        assert.deepStrictEqual(sentOf(postedMessages, 'cancel-query'), [{ type: 'cancel-query', seq }]);
+        // A run that finished anyway must not leave its table on the host.
+        assert.deepStrictEqual(sentOf(postedMessages, 'close-result'), [{ type: 'close-result', seq }]);
+        assert.strictEqual(queryStatus(dom), 'Cancelled');
+        assert.strictEqual(cancelButton(dom).hidden, true);
+        // The answer that still comes (the rows, or the host's "cancelled") is not applied.
+        sendQueryData(dom, resultOk(seq, { rows: [['late']], rowCount: 1 }));
+        assert.strictEqual(chip(dom), null);
+        assert.strictEqual(cellText(dom), '1', 'the table stays');
+        assert.strictEqual(queryStatus(dom), 'Cancelled');
+      });
+
+      it('keeps the result that was on screen, and runs the next query normally', () => {
+        const { dom, postedMessages, seq: shown } = withResult({ rows: [['shown']], rowCount: 1 });
+        type(dom, 'select 2');
+        runButton(dom).click();
+        const cancelled = runQueries(postedMessages).at(-1)!.seq;
+        cancelButton(dom).click();
+        assert.ok(chip(dom), 'the previous result stays');
+        assert.strictEqual(cellText(dom), 'shown');
+        const closed = sentOf(postedMessages, 'close-result').map((m) => m.seq);
+        assert.deepStrictEqual(closed, [cancelled], 'only the cancelled run is closed; the shown result is still wanted');
+        assert.ok(!closed.includes(shown));
+
+        runButton(dom).click();
+        const next = runQueries(postedMessages).at(-1)!;
+        sendQueryData(dom, resultOk(next.seq, { rows: [['next']], rowCount: 1 }));
+        assert.strictEqual(cellText(dom), 'next');
+      });
+
+      it('returns focus to the box when the button it was on goes away', () => {
+        const { dom } = inPanel();
+        runButton(dom).click();
+        cancelButton(dom).focus();
+        cancelButton(dom).click();
+        assert.strictEqual(doc(dom).activeElement, queryInput(dom));
+      });
+
+      it('shows a cancellation by the host as cancelled, not as a failure', () => {
+        const { dom, postedMessages } = inPanel();
+        runButton(dom).click();
+        const { seq } = runQueries(postedMessages)[0];
+        sendQueryData(dom, { seq, error: 'The query was cancelled.', cancelled: true });
+        assert.strictEqual(queryStatus(dom), 'Cancelled');
+        assert.strictEqual(doc(dom).querySelector('.query-status')!.classList.contains('error'), false);
+        assert.strictEqual(queryMessage(dom).hidden, true);
+        assert.strictEqual(cancelButton(dom).hidden, true);
+      });
+
+      it('cancels the run when the result is closed with ✕ while it runs', () => {
+        const { dom, postedMessages, seq: shown } = withResult();
+        type(dom, 'select 2');
+        runButton(dom).click();
+        const run = runQueries(postedMessages).at(-1)!.seq;
+        closeChip(dom).click();
+        assert.deepStrictEqual(sentOf(postedMessages, 'cancel-query'), [{ type: 'cancel-query', seq: run }]);
+        assert.deepStrictEqual(sentOf(postedMessages, 'close-result').map((m) => m.seq), [shown, run]);
+        assert.strictEqual(cancelButton(dom).hidden, true);
+      });
+
+      it('cancels the run when another table is shown', () => {
+        const { dom, postedMessages } = inPanel();
+        runButton(dom).click();
+        const { seq } = runQueries(postedMessages)[0];
+        pickTable(dom, 'b');
+        sendDuckdbData(dom, warehouse({}, 'b'));
+        assert.deepStrictEqual(sentOf(postedMessages, 'cancel-query'), [{ type: 'cancel-query', seq }]);
+        assert.strictEqual(cancelButton(dom).hidden, true);
+      });
+
+      it('keeps Cancel (and its focus) through a refresh while the run goes on', () => {
+        const { dom } = withResult();
+        runButton(dom).click();
+        cancelButton(dom).focus();
+        sendDuckdbData(dom, warehouse(reloadMeta));
+        assert.strictEqual(cancelButton(dom).hidden, false);
+        assert.strictEqual(doc(dom).activeElement, cancelButton(dom));
+        assert.strictEqual(queryStatus(dom), 'Running…');
+      });
+    });
+
+    describe('a run that gets no answer', () => {
+      /** The page with the panel open and the webview's timers under the test's control. */
+      function withTimers() {
+        const loaded = inPanel();
+        const timers = new Map<number, () => void>();
+        let nextId = 1;
+        const win = loaded.dom.window as unknown as {
+          setTimeout: (fn: () => void, ms?: number) => number;
+          clearTimeout: (id: number) => void;
+        };
+        const delays = new Map<number, number | undefined>();
+        win.setTimeout = (fn, ms) => {
+          timers.set(nextId, fn);
+          delays.set(nextId, ms);
+          return nextId++;
+        };
+        win.clearTimeout = (id) => {
+          timers.delete(id);
+        };
+        const fire = () => {
+          const pending = Array.from(timers.values());
+          timers.clear();
+          pending.forEach((fn) => fn());
+        };
+        return { ...loaded, fire, pending: () => timers.size, delays: () => Array.from(delays.values()) };
+      }
+
+      it('says it is still running after a long wait, without giving up on the answer', () => {
+        const { dom, postedMessages, fire, delays } = withTimers();
+        runButton(dom).click();
+        assert.ok(delays().includes(40000));
+        fire();
+        assert.strictEqual(queryStatus(dom), 'Still running — no answer after 40 s');
+        assert.strictEqual(doc(dom).querySelector<HTMLButtonElement>('.query-cancel')!.hidden, false);
+        // A late answer is still applied.
+        sendQueryData(dom, resultOk(runQueries(postedMessages)[0].seq));
+        assert.ok(chip(dom));
+        assert.strictEqual(queryStatus(dom), '3 rows · 42 ms');
+      });
+
+      it('stops the notice timer when the answer comes, or the run is cancelled', () => {
+        const answered = withTimers();
+        runButton(answered.dom).click();
+        sendQueryData(answered.dom, resultOk(runQueries(answered.postedMessages)[0].seq));
+        assert.strictEqual(answered.pending(), 0);
+
+        const cancelled = withTimers();
+        runButton(cancelled.dom).click();
+        doc(cancelled.dom).querySelector<HTMLButtonElement>('.query-cancel')!.click();
+        assert.strictEqual(cancelled.pending(), 0);
+        assert.strictEqual(queryStatus(cancelled.dom), 'Cancelled');
+      });
+
+      it('restarts the wait for a newer run', () => {
+        const { dom, fire, pending } = withTimers();
+        runButton(dom).click();
+        type(dom, 'select 2');
+        runButton(dom).click(); // replaces the first run's timer with its own
+        assert.strictEqual(pending(), 1);
+        fire();
+        assert.strictEqual(queryStatus(dom), 'Still running — no answer after 40 s');
       });
     });
 
@@ -2091,11 +2352,7 @@ describe('webview main.js rendering', () => {
 });
 
 describe('webview main.js statistics', () => {
-  afterEach(() => {
-    webviewGlobal.window = undefined;
-    webviewGlobal.document = undefined;
-    webviewGlobal.acquireVsCodeApi = undefined;
-  });
+  afterEach(closeWebviews);
 
   const twoColumnStats: TableStats = {
     columns: [
@@ -2962,11 +3219,7 @@ describe('webview main.js statistics', () => {
 });
 
 describe('webview main.js column filtering', () => {
-  afterEach(() => {
-    webviewGlobal.window = undefined;
-    webviewGlobal.document = undefined;
-    webviewGlobal.acquireVsCodeApi = undefined;
-  });
+  afterEach(closeWebviews);
 
   const peopleStats: TableStats = {
     columns: [

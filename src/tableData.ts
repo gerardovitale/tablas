@@ -184,9 +184,13 @@ export interface SourceCapabilities {
   query?: boolean;
 }
 
+/**
+ * A failure may still say what the host can do (`capabilities`): a DuckDB file that
+ * could not be opened yet (a build still writing it) can be refreshed from the error page.
+ */
 export type MultiTableParseOutcome =
   | { success: true; data: MultiTableData; errors: ParseError[] }
-  | { success: false; errors: ParseError[] };
+  | { success: false; errors: ParseError[]; capabilities?: SourceCapabilities };
 
 /**
  * Normalizes a caller-supplied `maxRows` into a safe integer >= 1, or

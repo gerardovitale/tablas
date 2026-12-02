@@ -24,6 +24,8 @@ Acceptance:
 - On Windows and/or Linux (a machine, VM, dev container or Codespace), install **Tablas** from the Marketplace (or `code --install-extension gerardovitale.tablas`) and open a `.duckdb` file and a `.csv`. Note the VS Code version used, and confirm it is 1.90 or newer.
 - If a platform fails, fix it and publish 0.1.1 for all targets (a published target cannot be replaced).
 
+Progress: 2026-12-01, Windows with WSL2 (a WSL window, so the **linux-x64** build: `gerardovitale.tablas-0.1.0-linux-x64`, VS Code server 1.148.0): CSV, Parquet and DuckDB files open. Still to try: a native Windows window (win32-x64).
+
 ## Column filtering follow-ups
 
 These come from the code review of the column-filtering work. The feature itself is shipped (see `CLAUDE.md`, "Column filtering"); everything below is a gap in it.
@@ -93,11 +95,7 @@ Acceptance:
 
 ### R-2 · Every refresh re-reads the whole file, even when it did not change · P3 · S
 
-A `.wal`-only event, the 30 s cap, or the manual button re-reads and re-copies the full database (multi-GB warehouses cost a multi-GB read, a synchronous temp write and two temp copies at once), and the re-render closes an open stats card or picker. Acceptance: skip the swap and the re-render when size and mtime of the main file match the last load; consider a size guard for auto-refresh.
-
-### R-3 · A refresh that lands on a half-written file is not retried · P2 · S
-
-A torn read fails once with "Refresh failed" and waits for the next file event. Acceptance: retry once or twice after a short delay before reporting the failure.
+A `.wal`-only event, the 30 s cap, or the manual button re-reads and re-copies the full database (multi-GB warehouses cost a multi-GB read, a synchronous temp write and two temp copies at once), and the re-render closes an open stats card or picker. A failed refresh is retried (1 s, 3 s; `reloadWithRetry`) only when the file changed while it was read, so an unchanged broken file is read once. Acceptance: skip the swap and the re-render when size and mtime of the main file match the last load; consider a size guard for auto-refresh.
 
 ### R-4 · `loadInitial` overwrites `document.handle` without closing the old one · P3 · S · pre-existing
 
@@ -108,10 +106,6 @@ If VS Code re-resolves the same document with a new panel (not verified that it 
 ### Q-9 · A reload while a result is on screen still reads and posts the hidden table · P3 · M
 
 The host does `COUNT(*)`, a `maxRows` read and the dbt descriptions for the selected table on every reload even while the webview shows a query result in its place (the table is kept in `query.drawTable` only so `✕` can redraw it). Skipping it needs the host to know a result is showing (`currentResultSeq(old handle)`), to post the payload with `data` empty and a `deferred` flag, and the webview to `select-table` for the table when `✕` is clicked (restoring `savedTableState` on that reply). Measure first: it is small next to re-copying the file (R-2).
-
-### Q-1 · A running query cannot be cancelled by the user · P2 · S
-
-A slow query blocks the connection's queue (stats, filters and table switches wait behind it) until it ends or hits the 30 s limit. A Cancel button would send `{type:'cancel-query'}` and call `interrupt()`, but `interrupt()` is connection-wide: it must only fire while *that query* is the one running, so track which request holds the connection.
 
 ### Q-2 · No way to export or reuse a query result · P3 · M
 
@@ -127,10 +121,6 @@ Plan (next session can start here):
 - **Context (webview, inside `main.js`):** after `FROM`/`JOIN`/`INTO` → tables; after `schema.` → that schema's tables; after `alias.`/`table.` → columns (resolve aliases from `FROM x [AS] a` with a light scan); otherwise columns of the statement's tables + keywords + functions (a function inserts `name(`). Prefix match then fuzzy, case-insensitive, keywords inserted upper-case.
 - **Popup:** reuse the table picker's listbox pattern (`renderTableSelector`, `appendHighlighted`): `role=listbox`, `aria-activedescendant` on the textarea, positioned at the caret by measuring a mirror span in `.query-highlight`. Ctrl+Space opens, typing filters, ↑/↓/Tab/Enter accept, Esc closes; Enter without a popup stays a newline, Cmd+Enter still runs.
 - **Tests:** completion context (FROM/JOIN/`alias.`/`schema.`), popup keyboard, catalog guards, catalog SQL against `schemas.duckdb`. Delete this item when it ships.
-
-### Q-4 · A query with unsent edits and a stuck "Running…" · P2 · S
-
-If the host never answers (for example `document.handle` is missing), the status stays "Running…". Add a timeout in the webview or an explicit "not available" reply.
 
 ### Q-5 · Table ids can collide when a `main` table name contains a dot · P3 · S
 
@@ -162,13 +152,9 @@ Acceptance: for Dark+, Light+, One Dark Pro and a high-contrast theme, a sample 
 
 The statement splitter/classifier in the SQL path strips comments with a regex that backtracks on a `/*` that never closes: a 100k-character paste blocks the extension host for about 0.8 s per Run. Acceptance: replace it with a single forward scan (like `tokenizeSql` in the webview), with a test on a 100k `/*` input that finishes in milliseconds.
 
-### Q-11 · An empty or half-written DuckDB file has no refresh button · P2 · S
-
-If the first load finds no tables (empty file, or a build still writing), the panel shows "No tables found" without the toolbar, so the user must close and reopen the tab. The file watcher usually recovers it, but not with `tablas.autoRefresh` off. Acceptance: render the toolbar (`capabilities.refresh`) on the empty and failed first-load states too.
-
 ### Q-18 · The old result's table is dropped before the webview shows the new one · P3 · S
 
-`materializeResult` drops the previous result's table once the new one exists, but the webview keeps drawing the old result until the reply lands (same for the pick path: `duckdbDropCurrentResult` runs before the picked table's payload arrives). A filter or stats request for the old result in that window answers "no longer available; run the query again". Transient, but wrong to tell the user. Acceptance: the webview holds requests for a result while a replacing run is in flight, or the host keeps the old table until the webview closes it or the new reply is posted.
+`materializeResult` drops the previous result's table once the new one exists, but the webview keeps drawing the old result until the reply lands (same for the pick path: `duckdbDropCurrentResult` runs before the picked table's payload arrives). A filter or stats request for the old result in that window answers "no longer available; run the query again". Transient, but wrong to tell the user. Cancel has the same window: a run whose rows were already read when Cancel arrived still saves its result, which drops the previous one's table while the webview keeps showing the previous result (the webview also sends `close-result` for the cancelled run, so its own table does not linger). Acceptance: the webview holds requests for a result while a replacing run is in flight, or the host keeps the old table until the webview closes it or the new reply is posted.
 
 ### Q-16 follow-ups: SQL for SQLite and XLSX · P3 · M
 
@@ -329,7 +315,7 @@ Column sort and in-table find were promoted to T-1 and T-2.
 
 1. **Column resize and freeze**: drag the header edge, persist widths per file, freeze the first column.
 2. **Value viewer**: a side panel for long or JSON cells (cells clip at 400px today).
-3. **Test gap**: `runReload` coalescing, `selectTable`, the watcher path filter and `refreshActive` are closures inside `resolveCustomEditor` (excluded from coverage, untested). Extract them into a small testable class (for example `DuckdbPanelController`).
+3. **Test gap**: `selectTable`, the watcher path filter and `refreshActive` are closures inside `resolveCustomEditor` (excluded from coverage, untested). Extract them into a small testable class (for example `DuckdbPanelController`), as was done for the reload coalescing (`ReloadRunner`).
 
 ## Roadmap items (not started)
 

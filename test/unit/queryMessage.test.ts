@@ -1,9 +1,11 @@
 import * as assert from 'assert';
 import {
+  isCancelQueryMessage,
   isCloseResultMessage,
   isRunQueryMessage,
   queryDataMessage,
   queryPayload,
+  QUERY_CANCELLED_MESSAGE,
   type RunQueryMessage,
 } from '../../src/queryMessage';
 
@@ -50,6 +52,20 @@ describe('queryMessage', () => {
     });
   });
 
+  describe('isCancelQueryMessage', () => {
+    it('accepts a non-negative integer seq', () => {
+      assert.strictEqual(isCancelQueryMessage({ type: 'cancel-query', seq: 0 }), true);
+      assert.strictEqual(isCancelQueryMessage({ type: 'cancel-query', seq: 7 }), true);
+    });
+
+    it('rejects anything else', () => {
+      for (const bad of [undefined, null, 'cancel-query', { type: 'close-result', seq: 1 }, { type: 'cancel-query' },
+        { type: 'cancel-query', seq: -1 }, { type: 'cancel-query', seq: 1.5 }, { type: 'cancel-query', seq: '1' }]) {
+        assert.strictEqual(isCancelQueryMessage(bad), false, JSON.stringify(bad));
+      }
+    });
+  });
+
   describe('queryPayload', () => {
     it('carries the result address, its row count and the capped flag only when there is a result', () => {
       const m: RunQueryMessage = { type: 'run-query', seq: 4, sql: 'SELECT 1' };
@@ -80,6 +96,14 @@ describe('queryMessage', () => {
 
     it('carries only the error text of a failure', () => {
       assert.deepStrictEqual(queryPayload(message, { error: 'nope' }), { seq: 9, error: 'nope' });
+    });
+
+    it('marks a cancellation, so the webview does not show it as a failure', () => {
+      assert.deepStrictEqual(queryPayload(message, { error: QUERY_CANCELLED_MESSAGE, cancelled: true }), {
+        seq: 9,
+        error: QUERY_CANCELLED_MESSAGE,
+        cancelled: true,
+      });
     });
 
     it('is JSON-safe, since it crosses postMessage', () => {

@@ -329,6 +329,31 @@ body.vscode-high-contrast-light {
   outline-offset: 2px;
 }
 
+/* Shown only while a query runs: a secondary button beside Run. */
+.query-cancel {
+  flex-shrink: 0;
+  padding: 3px 14px;
+  font: inherit;
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  background-color: var(--vscode-button-secondaryBackground, transparent);
+  border: 1px solid var(--vscode-button-border, var(--vscode-panel-border, transparent));
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.query-cancel:hover {
+  background-color: var(--vscode-button-secondaryHoverBackground, var(--vscode-toolbar-hoverBackground));
+}
+
+.query-cancel:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
+}
+
+.query-cancel[hidden] {
+  display: none;
+}
+
 .query-hint,
 .query-status {
   font-size: 11px;
