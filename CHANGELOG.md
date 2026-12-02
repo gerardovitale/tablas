@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
 ### Added
 - SQL for Parquet and CSV files: the **SQL** panel now appears on `.parquet` and `.csv` files too. The file is a view named after it (`sales_2024.parquet` is `select * from sales_2024`; a name with dashes, dots, spaces or a leading digit is quoted, and the starting query already is). The result gets type badges, profiles and filters like any table. A local file is read in place, so large files cost nothing until you query them. For CSV, DuckDB detects column types itself, so a value can print differently from the table (a note says so).
 - A **Cancel** button beside Run while a query runs. It stops the query in DuckDB at once (instead of at the 30 s limit) and keeps the table or the previous result on screen. Running another query, picking another table, closing the result with ✕ or closing the tab also stop a query that is still running, so they no longer wait behind it.
