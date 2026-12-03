@@ -13,6 +13,7 @@ import {
   isRetryableReloadFailure,
   listDuckdbTables,
   openDuckdbDatabase,
+  type OpenDuckdbOptions,
   readSelectedTable,
   duckdbRunQuery,
   runExclusive,
@@ -53,6 +54,9 @@ const RELOAD_DEBOUNCE_MS = 750;
 /** How long a burst of events may wait for the writer's `.wal` to go away. */
 const RELOAD_MAX_WAIT_MS = 30_000;
 
+/** Context key: the files (as `Uri.toString()`) open in a DuckDB panel, whichever viewType opened them. */
+export const DUCKDB_RESOURCES_CONTEXT = 'tablas.duckdbResources';
+
 /** `workspaceState` key of the table last shown for a file. */
 function lastTableKey(uri: vscode.Uri): string {
   return `tablas.lastTable:${uri.toString()}`;
@@ -68,11 +72,74 @@ async function fileStamp(uri: vscode.Uri): Promise<string | undefined> {
   }
 }
 
+/**
+ * Largest `.wal` that is read with the file. DuckDB checkpoints once its WAL passes
+ * 16 MB by default, so a bigger one is a writer that turned that off or one huge
+ * transaction; above this the file opens without it (the last checkpoint), rather
+ * than holding it in the extension host on every refresh. Mutable for tests.
+ */
+export const walLimits = { maxBytes: 256 * 1024 * 1024 };
+
+/**
+ * The bytes of `<file>.wal` (see `OpenDuckdbOptions.wal`); `undefined` when there is
+ * none (the usual case: DuckDB folds it into the file at every checkpoint and on
+ * close), it is over `walLimits.maxBytes`, or it cannot be read.
+ */
+async function readWal(uri: vscode.Uri): Promise<Uint8Array | undefined> {
+  const walUri = uri.with({ path: `${uri.path}.wal` });
+  try {
+    if ((await vscode.workspace.fs.stat(walUri)).size > walLimits.maxBytes) {
+      return undefined;
+    }
+    return await vscode.workspace.fs.readFile(walUri);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reads the database and its `.wal`, **the WAL first** (see `OpenDuckdbOptions.wal`:
+ * read after the main file, it can name blocks the copy lacks), and says how to
+ * open the copy: its name (the catalog name) and its folder (relative paths inside
+ * views resolve next to the source file, which only means something for a local
+ * file). `prefetched` (the bytes the editor router already read, see
+ * `DuckdbDocument.prefetched`) stands in for the main file only when there is no
+ * WAL to pair it with, since it was read before the WAL.
+ */
+async function readDatabase(
+  uri: vscode.Uri,
+  prefetched?: Uint8Array
+): Promise<{ bytes: Uint8Array; options: OpenDuckdbOptions }> {
+  const wal = await readWal(uri);
+  const bytes = prefetched !== undefined && wal === undefined ? prefetched : await vscode.workspace.fs.readFile(uri);
+  return {
+    bytes,
+    options: {
+      searchDir: uri.scheme === 'file' ? path.dirname(uri.fsPath) : undefined,
+      fileName: path.posix.basename(uri.path),
+      wal,
+    },
+  };
+}
+
 /** How `revealTable` went: shown, or why not (see its doc). */
 export type RevealOutcome = 'shown' | 'missing' | 'unavailable';
 
-class DuckdbDocument implements vscode.CustomDocument {
-  constructor(public readonly uri: vscode.Uri) {}
+export class DuckdbDocument implements vscode.CustomDocument {
+  /**
+   * `prefetched`: the whole file, when the editor router had to read all of it to
+   * sniff its header (a file system with no partial read), so the first load does
+   * not read it again. Taken once (`takePrefetched`), then dropped.
+   */
+  constructor(
+    public readonly uri: vscode.Uri,
+    private prefetched?: Uint8Array
+  ) {}
+  takePrefetched(): Uint8Array | undefined {
+    const bytes = this.prefetched;
+    this.prefetched = undefined;
+    return bytes;
+  }
   /**
    * Unlike CsvDocument/ParquetDocument's bare stubs, this holds the live
    * database handle (and its backing temp file) for the document's
@@ -120,35 +187,6 @@ export class DuckdbEditorProvider
   implements vscode.CustomReadonlyEditorProvider<DuckdbDocument>
 {
   public static readonly viewType = 'tablas.duckdbViewer';
-
-  /**
-   * Registers the provider and returns both the disposable (for
-   * `context.subscriptions`) and the provider instance itself, so callers
-   * — namely `extension.ts`'s public API — can observe
-   * `onDidPostDuckdbData`. Integration tests subscribe to that event to
-   * verify the extension-host/webview handshake actually completes, since
-   * `vscode.commands.executeCommand('vscode.openWith', ...)` resolving
-   * doesn't imply the webview ever received data: the
-   * `onDidReceiveMessage` handler below is async and unawaited by
-   * `resolveCustomEditor`, so an error inside it can't reject that
-   * command's promise.
-   */
-  public static register(context: vscode.ExtensionContext): {
-    disposable: vscode.Disposable;
-    provider: DuckdbEditorProvider;
-  } {
-    const provider = new DuckdbEditorProvider(context);
-    const disposable = vscode.window.registerCustomEditorProvider(
-      DuckdbEditorProvider.viewType,
-      provider,
-      {
-        supportsMultipleEditorsPerDocument: false,
-        webviewOptions: { retainContextWhenHidden: true },
-      }
-    );
-    const refreshCommand = vscode.commands.registerCommand('tablas.refresh', () => provider.refreshActive());
-    return { disposable: vscode.Disposable.from(disposable, refreshCommand), provider };
-  }
 
   /** Re-read triggers of the open panels, keyed by document URI (see `refreshActive`). */
   private readonly refreshers = new Map<string, () => Promise<void>>();
@@ -207,12 +245,41 @@ export class DuckdbEditorProvider
     });
   }
 
-  /** `tablas.refresh`: re-reads the DuckDB file shown in the active editor tab. */
-  public async refreshActive(): Promise<void> {
-    const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-    if (input instanceof vscode.TabInputCustom && input.viewType === DuckdbEditorProvider.viewType) {
-      await this.refreshers.get(input.uri.toString())?.();
+  /**
+   * `tablas.refresh`: re-reads a DuckDB file. From the editor title bar VS Code passes
+   * the file of that editor group; from the command palette there is none and the
+   * active tab's file is used. Either way only a file this provider shows refreshes,
+   * whatever viewType opened it (a DuckDB `.db` file opens through
+   * `tablas.sqliteViewer`, see `databaseEditors.ts`).
+   */
+  public async refreshActive(resource?: unknown): Promise<void> {
+    let uri = resource instanceof vscode.Uri ? resource : undefined;
+    if (!uri) {
+      const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+      uri = input instanceof vscode.TabInputCustom ? input.uri : undefined;
     }
+    if (uri) {
+      await this.refreshers.get(uri.toString())?.();
+    }
+  }
+
+  /** The panels this provider shows and their files, for `DUCKDB_RESOURCES_CONTEXT`. */
+  private readonly panels = new Map<vscode.WebviewPanel, string>();
+
+  /**
+   * Sets `DUCKDB_RESOURCES_CONTEXT` to the files (`Uri.toString()`, what VS Code's
+   * `resource` context key holds) this provider shows. The refresh button's `when`
+   * uses `resource in tablas.duckdbResources` for a DuckDB file opened under another
+   * viewType: `activeCustomEditorId` names the viewType, not the engine. Both keys
+   * are per editor group in the title bar, so the button shows exactly on the groups
+   * showing such a file.
+   */
+  private updateResourcesContext(): void {
+    const resources = [...new Set(this.panels.values())];
+    void Promise.resolve(vscode.commands.executeCommand('setContext', DUCKDB_RESOURCES_CONTEXT, resources)).then(
+      undefined,
+      () => undefined
+    );
   }
 
   private readonly _onDidPostDuckdbData = new vscode.EventEmitter<MultiTableParseOutcome>();
@@ -352,6 +419,9 @@ export class DuckdbEditorProvider
     const selectorEntry = { reveal: () => webviewPanel.reveal(), select: selectTable };
     this.selectors.set(key, selectorEntry);
 
+    this.panels.set(webviewPanel, key);
+    this.updateResourcesContext();
+
     let scheduler: ReloadScheduler | undefined;
     let watcher: vscode.FileSystemWatcher | undefined;
     if (document.uri.scheme === 'file') {
@@ -399,6 +469,8 @@ export class DuckdbEditorProvider
     ];
     webviewPanel.onDidDispose(() => {
       panelDisposed = true;
+      this.panels.delete(webviewPanel);
+      this.updateResourcesContext();
       reloader.dispose();
       scheduler?.dispose();
       watcher?.dispose();
@@ -492,17 +564,15 @@ export class DuckdbEditorProvider
    */
   public async loadInitial(document: DuckdbDocument): Promise<MultiTableParseOutcome> {
     try {
-      const bytes = await vscode.workspace.fs.readFile(document.uri);
+      const { bytes, options } = await readDatabase(document.uri, document.takePrefetched());
       if (bytes.byteLength === 0) {
         // Still advertises refresh: the file may be about to be written.
         const empty: MultiTableData = { tables: [], selectedTable: '', data: emptyParsedTable() };
         return { success: true, data: this.publish(document, empty), errors: [] };
       }
 
-      // Relative paths inside views resolve next to the source file, which only
-      // means something for a local file.
-      const searchDir = document.uri.scheme === 'file' ? path.dirname(document.uri.fsPath) : undefined;
-      const opened = await openDuckdbDatabase(bytes, { searchDir, fileName: path.posix.basename(document.uri.path) });
+      // A dropped WAL (`walDropped`) is accepted here: a slightly stale view beats none.
+      const opened = await openDuckdbDatabase(bytes, options);
       if ('error' in opened) {
         // Refreshable: the file may be half-written by a build that is still running.
         return { success: false, errors: [opened.error], capabilities: { refresh: true } };
@@ -639,14 +709,20 @@ export class DuckdbEditorProvider
     let opened: DuckdbHandle;
     let data: MultiTableData;
     try {
-      const bytes = await vscode.workspace.fs.readFile(document.uri);
+      const { bytes, options } = await readDatabase(document.uri);
       if (bytes.byteLength === 0) {
         return failed('ReloadFailed', 'The file is empty right now (it may still be being written).');
       }
-      const searchDir = document.uri.scheme === 'file' ? path.dirname(document.uri.fsPath) : undefined;
-      const result = await openDuckdbDatabase(bytes, { searchDir, fileName: path.posix.basename(document.uri.path) });
+      const result = await openDuckdbDatabase(bytes, options);
       if ('error' in result) {
         return { success: false, errors: [result.error] };
+      }
+      if (result.walDropped) {
+        // The writer checkpointed between the two reads. Without its WAL the copy may lack
+        // what is on screen (a table only in the WAL, so the view would fall back to another);
+        // the file changed meanwhile, so `reloadWithRetry` reads it again.
+        result.close();
+        return failed('ReloadFailed', 'The file changed while it was being read.');
       }
       opened = result;
       try {

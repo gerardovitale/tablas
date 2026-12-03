@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { DuckDBInstance, version } from '@duckdb/node-api';
-import { tempCopyName, type DuckdbHandle } from './duckdbParser';
+import { DUCKDB_INSTANCE_SETTINGS, tempCopyName, type DuckdbHandle } from './duckdbParser';
 import { quoteIdentifier, viewNameForFile } from './sqlNames';
 
 /**
@@ -95,7 +95,7 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
 
   let instance: DuckDBInstance;
   try {
-    instance = await DuckDBInstance.create(':memory:');
+    instance = await DuckDBInstance.create(':memory:', { ...DUCKDB_INSTANCE_SETTINGS });
   } catch (err) {
     return fail(err);
   }

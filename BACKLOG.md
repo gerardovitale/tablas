@@ -89,13 +89,13 @@ Acceptance:
 
 ## Live refresh (DuckDB)
 
-### R-1 · Refresh copies the main file only, not the `.wal` · P2 · M
-
-`handleReload` reads `foo.duckdb` into a temp copy. While a long-lived writer holds uncheckpointed data in `foo.duckdb.wal`, the 30 s wait cap reloads without it, so the view can lag a running build. Acceptance: find out whether DuckDB opens a read-only copy that has a `.wal` next to it (and replays it); if so copy both. Test with a writer that keeps its connection open.
-
 ### R-2 · Every refresh re-reads the whole file, even when it did not change · P3 · S
 
 A `.wal`-only event, the 30 s cap, or the manual button re-reads and re-copies the full database (multi-GB warehouses cost a multi-GB read, a synchronous temp write and two temp copies at once), and the re-render closes an open stats card or picker. A failed refresh is retried (1 s, 3 s; `reloadWithRetry`) only when the file changed while it was read, so an unchanged broken file is read once. Acceptance: skip the swap and the re-render when size and mtime of the main file match the last load; consider a size guard for auto-refresh.
+
+### R-5 · A SQLite database's `-wal` is not read · P3 · S
+
+sql.js opens the main file's bytes only, so a SQLite database in WAL mode whose writer is still open (or crashed) shows the last checkpoint, as DuckDB files did before their `.wal` was copied. Acceptance: find out whether sql.js can apply a `-wal` (it has no file system: probably by replaying it into an in-memory copy, or not at all); if not, say on the table that newer changes may be missing when a `-wal` sits next to the file.
 
 ### R-4 · `loadInitial` overwrites `document.handle` without closing the old one · P3 · S · pre-existing
 
@@ -177,6 +177,10 @@ Python models (`.py`) and seeds (`.csv`) have manifest nodes too. Extend the men
 ### D-3 · The DuckDB file is found by name, not from `profiles.yml` · P3 · M
 
 dbt-duckdb's `path:` lives in `profiles.yml` (often outside the project) and can be relative to where dbt ran. Today the manifest's `database` (the catalog name, equal to the file name for the default setup) and a quick pick decide. Acceptance: read `profiles.yml` (`~/.dbt` or `DBT_PROFILES_DIR`) for the active profile and target to find the file directly; keep the current search as the fallback.
+
+### D-10 · A dbt-duckdb warehouse named `.db` is not found · P3 · S
+
+Preview dbt Model looks for `**/<database>.{duckdb,ddb}`. A profile with `path: dev.db` opens as DuckDB now (the editors sniff the header) but the command does not find it. Acceptance: also look for `<database>.db` and keep only files whose header is DuckDB (`sniffFormat`), so a SQLite `dev.db` is never offered.
 
 ### D-4 · Preview from the table back to the model · P3 · S
 

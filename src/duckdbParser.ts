@@ -45,6 +45,7 @@ import {
   type FilterOutcome,
 } from './filter';
 import { QUERY_CANCELLED_MESSAGE, RESULT_GONE_REASON, type QueryOutcome } from './queryMessage';
+import { describeSniffedFormat, looksLikeSuffix, sniffFormat } from './formatSniff';
 import { quoteIdentifierIfNeeded } from './sqlNames';
 import {
   clampMaxRows,
@@ -85,8 +86,27 @@ export interface DuckdbHandle {
   readonly connection: DuckDBConnection;
   /** The temp copy of the database file; absent for a handle that is not a copy of a database (see `fileSqlEngine.ts`). */
   readonly tempFilePath?: string;
+  /**
+   * True when the source's `.wal` was given but the open only worked without it
+   * (see `OpenDuckdbOptions.wal`): the view may miss the latest changes. A reload
+   * treats that as a failure worth retrying, since the file was changing.
+   */
+  readonly walDropped?: boolean;
   close(): void;
 }
+
+/**
+ * Settings every DuckDB instance Tablas creates is opened with. Extension
+ * auto-install is off: DuckDB otherwise downloads a known extension the moment
+ * something needs it (attaching a SQLite file pulls `sqlite_scanner`, a query on
+ * an `https://` path pulls `httpfs`), so opening a file or running a read query
+ * could fetch and load code from the network. Extensions the user already
+ * installed still auto-load. The SQL box refuses `SET`, so a query cannot turn
+ * it back on.
+ */
+export const DUCKDB_INSTANCE_SETTINGS: Readonly<Record<string, string>> = {
+  autoinstall_known_extensions: 'false',
+};
 
 /** Used when the caller does not say what the source file is called. */
 const DEFAULT_TEMP_NAME = 'database.duckdb';
@@ -160,6 +180,15 @@ const NEWER_STORAGE_PATTERN = /created with an? newer version of DuckDB/i;
  */
 export const DUCKDB_NEWER_FORMAT_CODE = 'NewerFormat';
 
+/**
+ * The `ParseError.code` of a file whose header says it is a SQLite database. It is
+ * never handed to DuckDB, which would attach it through its `sqlite_scanner`
+ * extension; the editors open such a file with sql.js instead (see
+ * `databaseEditors.ts`), so this only shows when a DuckDB file was replaced by a
+ * SQLite one while open. Like a newer format, reading again does not help.
+ */
+export const DUCKDB_NOT_DUCKDB_CODE = 'NotADuckdbFile';
+
 /** The code for a `DuckDBInstance.create` failure message (see `DUCKDB_NEWER_FORMAT_CODE`). */
 export function duckdbOpenErrorCode(message: string): string {
   return NEWER_STORAGE_PATTERN.test(message) ? DUCKDB_NEWER_FORMAT_CODE : 'OpenFailed';
@@ -168,10 +197,13 @@ export function duckdbOpenErrorCode(message: string): string {
 /**
  * Whether a failed refresh is worth trying again a moment later: anything (a half-written,
  * empty or unreadable file, a view whose files a build has not written yet) except a file
- * from a newer DuckDB, which stays unreadable however often it is read.
+ * from a newer DuckDB or a SQLite file, which stay unreadable however often they are read.
  */
 export function isRetryableReloadFailure(outcome: MultiTableParseOutcome): boolean {
-  return !outcome.success && !outcome.errors.some((error) => error.code === DUCKDB_NEWER_FORMAT_CODE);
+  return (
+    !outcome.success &&
+    !outcome.errors.some((error) => error.code === DUCKDB_NEWER_FORMAT_CODE || error.code === DUCKDB_NOT_DUCKDB_CODE)
+  );
 }
 
 /**
@@ -212,21 +244,89 @@ async function applyFileSearchPath(connection: DuckDBConnection, searchDir: stri
 }
 
 /**
+ * Opens the temp copy read-only. If a `.wal` sits next to it and the open fails,
+ * the WAL is the likely cause (one from another checkpoint than the main file),
+ * so it is removed and the copy opened once more without it; the first error
+ * is the one thrown if that fails too, since it is about the file as it is.
+ */
+async function createReadOnlyInstance(tempFilePath: string): Promise<{ instance: DuckDBInstance; walDropped: boolean }> {
+  const create = (): Promise<DuckDBInstance> =>
+    DuckDBInstance.create(tempFilePath, { ...DUCKDB_INSTANCE_SETTINGS, access_mode: 'READ_ONLY' });
+  try {
+    return { instance: await create(), walDropped: false };
+  } catch (err) {
+    const walPath = `${tempFilePath}.wal`;
+    if (!fs.existsSync(walPath)) {
+      throw err;
+    }
+    fs.rmSync(walPath, { force: true });
+    try {
+      return { instance: await create(), walDropped: true };
+    } catch {
+      throw err;
+    }
+  }
+}
+
+/**
+ * Prefixes a failed open's message with what the file looks like, when its
+ * header says it is something else (a Parquet file renamed `.db`, a text file):
+ * DuckDB's own text for those reads like a corrupt database.
+ */
+function withSniffedFormat(message: string, bytes: Uint8Array): string {
+  const format = sniffFormat(bytes);
+  if (format === 'duckdb' || describeSniffedFormat(format) === undefined) {
+    return message;
+  }
+  return `File does not look like a DuckDB database.${looksLikeSuffix(format)}\n\n${message}`;
+}
+
+/** Options of `openDuckdbDatabase`. */
+export interface OpenDuckdbOptions {
+  /** Where relative file paths inside views resolve (see `applyFileSearchPath`). */
+  searchDir?: string;
+  /** The source file's name, which the temp copy keeps so the catalog name is the same (see `tempCopyName`). */
+  fileName?: string;
+  /**
+   * The bytes of the source's `<file>.wal`, if it has one. DuckDB keeps committed
+   * changes there until a checkpoint folds them into the main file, so a database
+   * whose writer is still open (DuckDB's UI extension keeps `ui.db` open and most
+   * of its data in `ui.db.wal`) looks stale or empty without it. Written next to
+   * the copy, where a READ_ONLY open replays it (verified on 2.0.0; a torn last
+   * entry from a writer mid-commit is skipped). **Read it before the main file**:
+   * a large insert writes its data blocks into the main file and only their
+   * location into the WAL, so a WAL read after the main file can point at blocks
+   * the copy does not have ("Could not read enough bytes", or wrong data;
+   * reproduced). Read first, every block it names is already in the main file.
+   * A WAL from another checkpoint than the main file (the writer checkpointed
+   * between the two reads) makes the open fail; it is then opened again without
+   * the WAL (`walDropped`), a little stale rather than not at all.
+   */
+  wal?: Uint8Array;
+}
+
+/**
  * Opens a DuckDB database from raw file bytes by writing them to a temp
- * file and opening that read-only (see the module comment above). No
- * magic-byte pre-check, unlike SQLite's 16-byte sniff / XLSX's 2-byte ZIP
- * sniff -- DuckDB's own open call already rejects a non-database file with
- * a clear error, so hand-rolling a header check here would just duplicate
- * that validation. `options.searchDir` is where relative file paths inside
- * views resolve (see `applyFileSearchPath`); `options.fileName` is the source
- * file's name, which the temp copy keeps so the database's catalog name is the
- * same (see `tempCopyName`). The one failure it does reword is a file from a
- * newer DuckDB than the bundled engine (see `describeDuckdbOpenError`).
+ * file and opening that read-only (see the module comment above), with
+ * `DUCKDB_INSTANCE_SETTINGS`. A SQLite file is refused before DuckDB sees it
+ * (`DUCKDB_NOT_DUCKDB_CODE`). The failures it rewords are a file from a newer DuckDB than the bundled engine
+ * (see `describeDuckdbOpenError`) and a file whose header says it is another
+ * format (see `withSniffedFormat`); DuckDB's own text is kept in both.
  */
 export async function openDuckdbDatabase(
   bytes: Uint8Array,
-  options: { searchDir?: string; fileName?: string } = {}
+  options: OpenDuckdbOptions = {}
 ): Promise<DuckdbHandle | { error: ParseError }> {
+  if (sniffFormat(bytes) === 'sqlite') {
+    // DuckDB would open it, through an extension it may have to download.
+    return {
+      error: {
+        type: 'DuckdbError',
+        code: DUCKDB_NOT_DUCKDB_CODE,
+        message: 'This file is a SQLite database, not a DuckDB one. Close and reopen it to view it as SQLite.',
+      },
+    };
+  }
   // A private folder per open (mode 0700, from mkdtemp), holding the copy under the
   // source file's name. os.tmpdir() is shared and world-readable on a multi-user
   // machine, and this is a full copy of the source database for as long as the
@@ -248,6 +348,9 @@ export async function openDuckdbDatabase(
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-db-'));
     tempFilePath = path.join(tempDir, tempCopyName(options.fileName));
     fs.writeFileSync(tempFilePath, bytes, { mode: 0o600 });
+    if (options.wal !== undefined && options.wal.byteLength > 0) {
+      fs.writeFileSync(`${tempFilePath}.wal`, options.wal, { mode: 0o600 });
+    }
   } catch (err) {
     removeTemp();
     const message = err instanceof Error ? err.message : String(err);
@@ -255,12 +358,13 @@ export async function openDuckdbDatabase(
   }
 
   let instance: DuckDBInstance;
+  let walDropped: boolean;
   try {
-    instance = await DuckDBInstance.create(tempFilePath, { access_mode: 'READ_ONLY' });
+    ({ instance, walDropped } = await createReadOnlyInstance(tempFilePath));
   } catch (err) {
     removeTemp();
     const raw = err instanceof Error ? err.message : String(err);
-    const message = describeDuckdbOpenError(raw, version());
+    const message = withSniffedFormat(describeDuckdbOpenError(raw, version()), bytes);
     return { error: { type: 'DuckdbError', code: duckdbOpenErrorCode(raw), message } };
   }
 
@@ -270,6 +374,7 @@ export async function openDuckdbDatabase(
     return {
       connection,
       tempFilePath,
+      ...(walDropped && { walDropped }),
       close: () => {
         try {
           connection.closeSync();

@@ -67,7 +67,7 @@
       },
       {
         "viewType": "tablas.sqliteViewer",
-        "displayName": "SQLite Table Viewer",
+        "displayName": "SQLite / DuckDB Table Viewer",
         "selector": [
           {
             "filenamePattern": "*.db"
@@ -121,7 +121,7 @@
       "editor/title": [
         {
           "command": "tablas.refresh",
-          "when": "activeCustomEditorId == 'tablas.duckdbViewer'",
+          "when": "activeCustomEditorId == 'tablas.duckdbViewer' || activeCustomEditorId == 'tablas.sqliteViewer' && resource in tablas.duckdbResources",
           "group": "navigation"
         },
         {
@@ -133,7 +133,7 @@
       "commandPalette": [
         {
           "command": "tablas.refresh",
-          "when": "activeCustomEditorId == 'tablas.duckdbViewer'"
+          "when": "activeCustomEditorId == 'tablas.duckdbViewer' || activeCustomEditorId == 'tablas.sqliteViewer' && resource in tablas.duckdbResources"
         },
         {
           "command": "tablas.previewDbtModel",

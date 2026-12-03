@@ -4,10 +4,13 @@
  *
  * A `dbt build` touches the DuckDB file many times over seconds or minutes, so a
  * file event only arms a debounce timer. While DuckDB still has a write-ahead
- * log next to the file (`foo.duckdb.wal`) the writer has not checkpointed yet:
- * copying the main file then would show a half-applied state, so the scheduler
- * keeps waiting, up to `maxWaitMs` after the first event of the burst (a writer
- * that crashed leaves its log behind, and the view must not stay stale forever).
+ * log next to the file (`foo.duckdb.wal`) the writer is still going: the reload
+ * copies the log too (so it would show what is committed so far), but a build
+ * mid-way shows some models rebuilt and others not, and every early reload is
+ * another full read of the file. So the scheduler keeps waiting, up to
+ * `maxWaitMs` after the first event of the burst (a writer that stays open, like
+ * DuckDB's UI with `ui.db`, or one that crashed, leaves its log there, and the
+ * view must not stay stale forever).
  */
 export interface ReloadSchedulerOptions {
   /** Quiet period after the last event before the file is looked at. */

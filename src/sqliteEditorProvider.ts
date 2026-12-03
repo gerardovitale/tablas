@@ -24,8 +24,17 @@ import type { MultiTableParseOutcome } from './tableData';
 import { buildWebviewHtml } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
 
-class SqliteDocument implements vscode.CustomDocument {
-  constructor(public readonly uri: vscode.Uri) {}
+export class SqliteDocument implements vscode.CustomDocument {
+  /** `prefetched`: see `DuckdbDocument`; the first load uses it instead of reading the file again. */
+  constructor(
+    public readonly uri: vscode.Uri,
+    private prefetched?: Uint8Array
+  ) {}
+  takePrefetched(): Uint8Array | undefined {
+    const bytes = this.prefetched;
+    this.prefetched = undefined;
+    return bytes;
+  }
   /**
    * Unlike CsvDocument/ParquetDocument's bare stubs, this holds the live
    * database handle for the document's lifetime: switching tables re-queries
@@ -45,34 +54,6 @@ export class SqliteEditorProvider
   implements vscode.CustomReadonlyEditorProvider<SqliteDocument>
 {
   public static readonly viewType = 'tablas.sqliteViewer';
-
-  /**
-   * Registers the provider and returns both the disposable (for
-   * `context.subscriptions`) and the provider instance itself, so callers
-   * — namely `extension.ts`'s public API — can observe
-   * `onDidPostSqliteData`. Integration tests subscribe to that event to
-   * verify the extension-host/webview handshake actually completes, since
-   * `vscode.commands.executeCommand('vscode.openWith', ...)` resolving
-   * doesn't imply the webview ever received data: the
-   * `onDidReceiveMessage` handler below is async and unawaited by
-   * `resolveCustomEditor`, so an error inside it can't reject that
-   * command's promise.
-   */
-  public static register(context: vscode.ExtensionContext): {
-    disposable: vscode.Disposable;
-    provider: SqliteEditorProvider;
-  } {
-    const provider = new SqliteEditorProvider(context);
-    const disposable = vscode.window.registerCustomEditorProvider(
-      SqliteEditorProvider.viewType,
-      provider,
-      {
-        supportsMultipleEditorsPerDocument: false,
-        webviewOptions: { retainContextWhenHidden: true },
-      }
-    );
-    return { disposable, provider };
-  }
 
   private readonly _onDidPostSqliteData = new vscode.EventEmitter<MultiTableParseOutcome>();
   /**
@@ -157,7 +138,7 @@ export class SqliteEditorProvider
   /** First load: reads the file, opens the database, stashes the handle, reads the first table. */
   private async loadInitial(document: SqliteDocument): Promise<MultiTableParseOutcome> {
     try {
-      const bytes = await vscode.workspace.fs.readFile(document.uri);
+      const bytes = document.takePrefetched() ?? (await vscode.workspace.fs.readFile(document.uri));
       if (bytes.byteLength === 0) {
         return {
           success: true,

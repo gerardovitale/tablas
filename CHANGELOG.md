@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- A DuckDB database with a `.db`, `.sqlite` or `.sqlite3` name (DuckDB's UI keeps its notebooks in `ui.db`; dbt-duckdb projects often use `dev.db`) now opens as DuckDB, with refresh and the SQL panel, instead of failing as "not a SQLite database". Database files are told apart by their first bytes, not their extension, so a SQLite file named `.duckdb` opens as SQLite too. A file that is neither now says what it looks like (a Parquet file, a ZIP archive, a text file, …).
+- A DuckDB file whose writer is still open now shows what it has committed: its `.wal` (write-ahead log) is read with the file. Before, the view showed the last checkpoint only, which for `ui.db` is almost nothing.
+- An empty `.db` file opens in the DuckDB viewer, so a database a build is about to write (`dbt build` on a `dev.db`) can be refreshed into instead of needing to be reopened.
+
+### Security
+- DuckDB no longer downloads extensions on its own. Opening a SQLite file as DuckDB, or a SQL-box query on an `https://` path, could make DuckDB fetch an extension (`sqlite_scanner`, `httpfs`) from the network. Extension auto-install is now off; extensions you installed yourself still load.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

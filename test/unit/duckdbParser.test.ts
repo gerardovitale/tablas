@@ -8,7 +8,9 @@ import { statsHooks, statsLimits, STATS_TIMED_OUT_REASON } from '../../src/colum
 import {
   currentResultSeq,
   describeDuckdbOpenError,
+  DUCKDB_INSTANCE_SETTINGS,
   DUCKDB_NEWER_FORMAT_CODE,
+  DUCKDB_NOT_DUCKDB_CODE,
   duckdbDropResult,
   duckdbOpenErrorCode,
   duckdbResultFilter,
@@ -258,8 +260,161 @@ describe('parseDuckdb', () => {
       if (!result.success) {
         assert.strictEqual(result.errors[0].type, 'DuckdbError');
         assert.strictEqual(result.errors[0].code, 'OpenFailed');
+        assert.match(result.errors[0].message, /^File does not look like a DuckDB database\. It looks like a text file\.\n\n/);
       }
     });
+  });
+
+  describe('files of another format', () => {
+    it('refuses a SQLite file before DuckDB sees it, and a refresh does not retry that', async () => {
+      // DuckDB would attach it through its sqlite extension (downloaded where missing).
+      const result = await parseDuckdb(await fixtureBytes('simple.db'));
+      assert.strictEqual(result.success, false);
+      if (!result.success) {
+        assert.strictEqual(result.errors[0].code, DUCKDB_NOT_DUCKDB_CODE);
+        assert.match(result.errors[0].message, /is a SQLite database/);
+      }
+      assert.strictEqual(isRetryableReloadFailure(result), false);
+    });
+
+    it('names what a Parquet file looks like, keeping DuckDB\'s own text', async () => {
+      const result = await parseDuckdb(await fixtureBytes('simple.parquet'));
+      assert.strictEqual(result.success, false);
+      if (!result.success) {
+        const message = result.errors[0].message;
+        assert.ok(message.startsWith('File does not look like a DuckDB database. It looks like a Parquet file.\n\n'), message);
+        assert.ok(message.length > 80, 'DuckDB\'s own message follows');
+      }
+    });
+  });
+
+  describe('instance settings', () => {
+    it('opens with extension auto-install off, so nothing is downloaded', async () => {
+      const opened = await openDuckdbDatabase(await fixtureBytes('simple.duckdb'));
+      assert.ok(!('error' in opened));
+      try {
+        const reader = await opened.connection.runAndReadAll(
+          "SELECT current_setting('autoinstall_known_extensions') AS v"
+        );
+        assert.strictEqual(reader.getRowObjectsJson()[0].v, false);
+        assert.deepStrictEqual(DUCKDB_INSTANCE_SETTINGS, { autoinstall_known_extensions: 'false' });
+      } finally {
+        opened.close();
+      }
+    });
+  });
+
+  describe('duckdb-content.db (a DuckDB database with a SQLite extension)', () => {
+    it('opens by content: the name does not matter to the engine', async () => {
+      const result = await parseDuckdb(await fixtureBytes('duckdb-content.db'));
+      assert.strictEqual(result.success, true);
+      if (result.success) {
+        assert.deepStrictEqual(result.data.tables.map((t) => t.name), ['notebooks']);
+        assert.strictEqual(result.data.data.rowCount, 2);
+      }
+    });
+  });
+});
+
+describe('opening with the source\'s .wal', () => {
+  // DuckDB keeps committed changes in `<file>.wal` until a checkpoint. A writer that
+  // stays open (DuckDB's UI keeps `ui.db` open) can leave most of the data there.
+  let root: string;
+  let instance: DuckDBInstance;
+  let writer: Awaited<ReturnType<DuckDBInstance['connect']>>;
+  let dbPath: string;
+
+  beforeEach(async () => {
+    root = fsSync.mkdtempSync(path.join(os.tmpdir(), 'tablas-wal-'));
+    dbPath = path.join(root, 'live.duckdb');
+    instance = await DuckDBInstance.create(dbPath);
+    writer = await instance.connect();
+    await writer.run("SET checkpoint_threshold = '1TB'");
+    await writer.run('CREATE TABLE t AS SELECT range AS i FROM range(10)');
+    await writer.run('CHECKPOINT');
+    await writer.run('INSERT INTO t SELECT range FROM range(1000)');
+    await writer.run('CREATE TABLE only_in_wal (x INTEGER)');
+  });
+  afterEach(() => {
+    writer.closeSync();
+    instance.closeSync();
+    fsSync.rmSync(root, { recursive: true, force: true });
+  });
+
+  const main = (): Uint8Array => new Uint8Array(fsSync.readFileSync(dbPath));
+  const wal = (): Uint8Array => new Uint8Array(fsSync.readFileSync(`${dbPath}.wal`));
+
+  async function rowsAndTables(opened: DuckdbHandle | { error: unknown }): Promise<[number, string[]]> {
+    assert.ok(!('error' in opened), JSON.stringify(opened));
+    const handle = opened as DuckdbHandle;
+    try {
+      const tables = (await listDuckdbTables(handle)).map((t) => t.name);
+      const count = await handle.connection.runAndReadAll('SELECT count(*)::INTEGER AS n FROM t');
+      return [count.getRowObjectsJson()[0].n as number, tables];
+    } finally {
+      handle.close();
+    }
+  }
+
+  it('replays the WAL, read-only', async () => {
+    const opened = await openDuckdbDatabase(main(), { fileName: 'live.duckdb', wal: wal() });
+    assert.strictEqual('walDropped' in opened && opened.walDropped, false);
+    const [rows, tables] = await rowsAndTables(opened);
+    assert.strictEqual(rows, 1010);
+    assert.deepStrictEqual(tables, ['only_in_wal', 't']);
+  });
+
+  it('shows the last checkpoint without it', async () => {
+    const [rows, tables] = await rowsAndTables(await openDuckdbDatabase(main(), { fileName: 'live.duckdb' }));
+    assert.strictEqual(rows, 10);
+    assert.deepStrictEqual(tables, ['t']);
+  });
+
+  it('skips a torn last entry (a copy taken mid-commit)', async () => {
+    const torn = wal().subarray(0, wal().byteLength - 37);
+    const [rows] = await rowsAndTables(await openDuckdbDatabase(main(), { fileName: 'live.duckdb', wal: torn }));
+    assert.strictEqual(rows, 1010);
+  });
+
+  it('opens without a WAL from another checkpoint instead of failing', async () => {
+    // The writer checkpoints between our read of the file and our read of its WAL.
+    const oldMain = main();
+    await writer.run('CHECKPOINT');
+    await writer.run('INSERT INTO t SELECT range FROM range(5)');
+    const opened = await openDuckdbDatabase(oldMain, { fileName: 'live.duckdb', wal: wal() });
+    assert.strictEqual('walDropped' in opened && opened.walDropped, true, 'says the WAL was left out');
+    const [rows] = await rowsAndTables(opened);
+    assert.strictEqual(rows, 10, 'the main file as it was, a little stale rather than not at all');
+  });
+
+  it('read WAL first: a bulk insert landing between the reads leaves a consistent copy', async () => {
+    // A large insert writes its blocks into the main file and only their location into the
+    // WAL. Read in that order (WAL, then main file), every block the WAL names is in the copy.
+    const walFirst = wal();
+    await writer.run("CREATE TABLE big AS SELECT range AS i, repeat('x', 20) || range AS s FROM range(600000)");
+    const mainAfter = main();
+    const opened = await openDuckdbDatabase(mainAfter, { fileName: 'live.duckdb', wal: walFirst });
+    assert.ok(!('error' in opened), JSON.stringify(opened));
+    const [rows] = await rowsAndTables(opened);
+    assert.strictEqual(rows, 1010, 'what the WAL read first had committed');
+  });
+
+  it('read the other way round, the WAL can name blocks the copy does not have', async () => {
+    // Why the provider reads the WAL first (see `OpenDuckdbOptions.wal`).
+    const mainBefore = main();
+    await writer.run("CREATE TABLE big AS SELECT range AS i, repeat('x', 20) || range AS s FROM range(600000)");
+    const opened = await openDuckdbDatabase(mainBefore, { fileName: 'live.duckdb', wal: wal() });
+    if ('error' in opened) {
+      return; // refused outright: fine, as long as it never shows the table
+    }
+    try {
+      await assert.rejects(opened.connection.runAndReadAll('SELECT sum(i) FROM big'));
+    } catch (err) {
+      // or the WAL was dropped and the table is not there at all
+      assert.ok(opened.walDropped, String(err));
+    } finally {
+      opened.close();
+    }
   });
 });
 

@@ -35,6 +35,16 @@ async function rowsOf(handle: DuckdbHandle, sql: string) {
 const engineFolders = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('tablas-sql-'));
 
 describe('openFileSqlEngine', () => {
+  it('opens its engine with extension auto-install off, so a query downloads nothing', async () => {
+    const handle = await openFixture('simple.parquet', 'parquet');
+    try {
+      const reader = await handle.connection.runAndReadAll("SELECT current_setting('autoinstall_known_extensions') AS v");
+      assert.strictEqual(reader.getRowObjectsJson()[0].v, false);
+    } finally {
+      handle.close();
+    }
+  });
+
   describe('a Parquet file', () => {
     it('is a view named after the file', async () => {
       const handle = await openFixture('filter.parquet', 'parquet');

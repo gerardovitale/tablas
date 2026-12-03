@@ -214,6 +214,18 @@ describe('parseSqlite', () => {
       if (!result.success) {
         assert.strictEqual(result.errors[0].type, 'SqliteError');
         assert.strictEqual(result.errors[0].code, 'NotASqliteFile');
+        assert.match(result.errors[0].message, /It looks like a text file\.$/);
+      }
+    });
+  });
+
+  describe('a DuckDB database under a .db name', () => {
+    it('says it looks like DuckDB, not just that the header is missing', async () => {
+      const result = await parseSqlite(await fixtureBytes('duckdb-content.db'));
+      assert.strictEqual(result.success, false);
+      if (!result.success) {
+        assert.strictEqual(result.errors[0].code, 'NotASqliteFile');
+        assert.match(result.errors[0].message, /It looks like a DuckDB database\.$/);
       }
     });
   });

@@ -31,7 +31,7 @@ import {
 // First 2 bytes of every ZIP archive -- .xlsx files are a ZIP (OOXML)
 // package. Not xlsx-specific (any zip passes), but enough to turn "not a
 // zip at all" into a clear error instead of an opaque exceljs XML-parsing
-// exception, mirroring hasSqliteMagic's role in sqliteParser.ts.
+// exception, mirroring the SQLite header check in sqliteParser.ts.
 function hasZipMagic(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b; // 'PK'
 }

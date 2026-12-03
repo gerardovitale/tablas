@@ -11,7 +11,7 @@
  *
  *     node scripts/generate-duckdb-fixtures.js
  *
- * Re-running rewrites every fixture (add `schemas` to write only schemas.duckdb). The older fixtures are storage v64
+ * Re-running rewrites every fixture (add `schemas` or `duckdb-content` to write only that one). The older fixtures are storage v64
  * (written by DuckDB 1.5) and double as the backward-compat check for the
  * bundled engine, so to add or refresh only the v2 one run:
  *
@@ -90,7 +90,23 @@ async function writeSchemas() {
   ]);
 }
 
+// duckdb-content.db -- a DuckDB database under a SQLite extension, like the
+// DuckDB UI's `ui.db` or a dbt-duckdb `dev.db`: Tablas must open it as DuckDB
+// whatever viewType the extension picks. Write only it with:
+//
+//     node scripts/generate-duckdb-fixtures.js duckdb-content
+async function writeDuckdbContent() {
+  await write('duckdb-content.db', [
+    'CREATE TABLE notebooks (id INTEGER, title VARCHAR)',
+    "INSERT INTO notebooks VALUES (1, 'Exploration'), (2, 'Daily report')",
+  ]);
+}
+
 async function main() {
+  if (process.argv[2] === 'duckdb-content') {
+    await writeDuckdbContent();
+    return;
+  }
   if (process.argv[2] === 'storage-v2') {
     await writeStorageV2();
     return;
@@ -204,6 +220,7 @@ async function main() {
 
   await writeStorageV2();
   await writeSchemas();
+  await writeDuckdbContent();
 }
 
 main().catch((err) => {

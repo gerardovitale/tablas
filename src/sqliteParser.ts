@@ -1,4 +1,5 @@
 import initSqlJs from 'sql.js';
+import { looksLikeSuffix, sniffFormat } from './formatSniff';
 import {
   clipNativeType,
   clipStat,
@@ -61,21 +62,6 @@ function loadSqlJs(): Promise<SqlJsStatic> {
   return sqlJsPromise;
 }
 
-// First 16 bytes of every valid SQLite database file.
-const SQLITE_MAGIC = 'SQLite format 3\0';
-
-function hasSqliteMagic(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < SQLITE_MAGIC.length) {
-    return false;
-  }
-  for (let i = 0; i < SQLITE_MAGIC.length; i++) {
-    if (bytes[i] !== SQLITE_MAGIC.charCodeAt(i)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Double-quotes an identifier for safe interpolation into SQL, doubling any
 // embedded '"' per standard SQL escaping. Table/view names always come from
 // sqlite_master (not raw external input), but SQLite technically allows any
@@ -115,12 +101,13 @@ export function emptyParsedTable(): ParsedTable {
 export async function openSqliteDatabase(
   bytes: Uint8Array
 ): Promise<SqliteHandle | { error: ParseError }> {
-  if (!hasSqliteMagic(bytes)) {
+  const format = sniffFormat(bytes);
+  if (format !== 'sqlite') {
     return {
       error: {
         type: 'SqliteError',
         code: 'NotASqliteFile',
-        message: 'File does not look like a SQLite database (missing "SQLite format 3" header).',
+        message: `File does not look like a SQLite database (missing "SQLite format 3" header).${looksLikeSuffix(format)}`,
       },
     };
   }
