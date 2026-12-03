@@ -708,7 +708,11 @@ export class DuckdbEditorProvider
     });
     let opened: DuckdbHandle;
     let data: MultiTableData;
+    // Set when the WAL could not be replayed although the file did not change while it was read.
+    let walDropped = false;
+    let target: string | undefined;
     try {
+      const stampBefore = await fileStamp(document.uri);
       const { bytes, options } = await readDatabase(document.uri);
       if (bytes.byteLength === 0) {
         return failed('ReloadFailed', 'The file is empty right now (it may still be being written).');
@@ -718,11 +722,18 @@ export class DuckdbEditorProvider
         return { success: false, errors: [result.error] };
       }
       if (result.walDropped) {
-        // The writer checkpointed between the two reads. Without its WAL the copy may lack
-        // what is on screen (a table only in the WAL, so the view would fall back to another);
-        // the file changed meanwhile, so `reloadWithRetry` reads it again.
-        result.close();
-        return failed('ReloadFailed', 'The file changed while it was being read.');
+        const stampAfter = await fileStamp(document.uri);
+        if (stampBefore === undefined || stampAfter !== stampBefore) {
+          // The writer checkpointed between the two reads. Without its WAL the copy may lack
+          // what is on screen (a table only in the WAL, so the view would fall back to another);
+          // the file changed meanwhile, so `reloadWithRetry` reads it again.
+          result.close();
+          return failed('ReloadFailed', 'The file changed while it was being read.');
+        }
+        // The file did not change: the WAL itself cannot be replayed (it would fail every time),
+        // so accept the last checkpoint, as the first load does, unless that loses the table on
+        // screen (checked below).
+        walDropped = true;
       }
       opened = result;
       try {
@@ -730,7 +741,6 @@ export class DuckdbEditorProvider
         // What is on screen, else (a first load that failed, so nothing is) what the
         // user last looked at, like `loadInitial` would have opened.
         const wanted = (): string | undefined => document.selectedTable ?? this.rememberedTable(document);
-        let target: string | undefined;
         let attempts = 0;
         do {
           target = wanted();
@@ -754,6 +764,10 @@ export class DuckdbEditorProvider
     if (data.tableError !== undefined) {
       opened.close();
       return failed('ReloadFailed', `Could not read "${data.selectedTable}": ${data.tableError}`);
+    }
+    if (walDropped && target !== undefined && data.selectedTable !== target) {
+      opened.close();
+      return failed('ReloadFailed', `"${target}" is only in the file's .wal, which could not be read.`);
     }
     document.handle = opened;
     // Let queries already queued on the old handle finish before closing it.

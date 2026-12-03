@@ -9,7 +9,10 @@ import * as path from 'path';
 const manifest = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as {
   engines: { vscode: string; node: string };
   capabilities?: { untrustedWorkspaces?: { supported?: unknown; restrictedConfigurations?: unknown } };
-  contributes: { configuration: { properties: Record<string, unknown> } };
+  contributes: {
+    configuration: { properties: Record<string, unknown> };
+    menus: Record<string, Array<{ command: string; when?: string }>>;
+  };
 };
 
 describe('package.json', () => {
@@ -29,5 +32,18 @@ describe('package.json', () => {
       assert.ok(id in manifest.contributes.configuration.properties, `${id} is not a contributed setting`);
     }
     assert.ok((restricted as string[]).includes('tablas.maxRows'), 'a workspace must not be able to set tablas.maxRows');
+  });
+
+  it('offers refresh only on files a DuckDB panel shows (a SQLite file named .duckdb has nothing to refresh)', () => {
+    const entries = Object.values(manifest.contributes.menus)
+      .flat()
+      .filter((entry) => entry.command === 'tablas.refresh');
+    assert.ok(entries.length >= 2, 'the title-bar button and the command palette entry');
+    for (const { when } of entries) {
+      assert.ok(when, 'tablas.refresh needs a when clause');
+      for (const branch of when.split('||')) {
+        assert.match(branch, /resource in tablas\.duckdbResources/, `branch without the resource check: ${branch}`);
+      }
+    }
   });
 });

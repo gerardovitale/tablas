@@ -8,11 +8,11 @@ import { databaseEngineFor, sniffFormat, SNIFF_BYTES, type DatabaseEngine } from
  * The first `length` bytes of a file, to sniff its format, and the whole file when
  * it had to be read anyway: a local file reads only those bytes, but another file
  * system has no partial read, so all of it is read and handed to the document for
- * its first load (see `DuckdbDocument`), not read twice. Any failure gives an empty
- * head: the fallback engine then reports the read error itself when it loads the
- * file, as it always has.
+ * its first load (see `DuckdbDocument`), not read twice. A failure gives no head (not
+ * an empty one, which would mean an empty file and open with DuckDB): the fallback
+ * engine then reports the read error itself when it loads the file.
  */
-async function readFileHead(uri: vscode.Uri, length: number): Promise<{ head: Uint8Array; whole?: Uint8Array }> {
+async function readFileHead(uri: vscode.Uri, length: number): Promise<{ head?: Uint8Array; whole?: Uint8Array }> {
   try {
     if (uri.scheme === 'file') {
       const handle = await fs.promises.open(uri.fsPath, 'r');
@@ -27,7 +27,7 @@ async function readFileHead(uri: vscode.Uri, length: number): Promise<{ head: Ui
     const whole = await vscode.workspace.fs.readFile(uri);
     return { head: whole.subarray(0, length), whole };
   } catch {
-    return { head: new Uint8Array() };
+    return {};
   }
 }
 
@@ -39,8 +39,8 @@ async function readFileHead(uri: vscode.Uri, length: number): Promise<{ head: Ui
  * `dev.db`). VS Code picks a custom editor by file name only, so the choice is
  * made here: `openCustomDocument` sniffs the file and returns the document of the
  * matching provider, and `resolveCustomEditor` hands the panel to that provider.
- * A file that is neither (empty, corrupt, another format) goes to `fallback`,
- * which reports it as before.
+ * An empty file goes to DuckDB (`databaseEngineFor`); one that is neither (corrupt,
+ * another format, or unreadable) goes to `fallback`, which reports it as before.
  */
 class DatabaseEditorRouter implements vscode.CustomReadonlyEditorProvider<SqliteDocument | DuckdbDocument> {
   constructor(
@@ -51,7 +51,7 @@ class DatabaseEditorRouter implements vscode.CustomReadonlyEditorProvider<Sqlite
 
   async openCustomDocument(uri: vscode.Uri): Promise<SqliteDocument | DuckdbDocument> {
     const { head, whole } = await readFileHead(uri, SNIFF_BYTES);
-    const engine = databaseEngineFor(sniffFormat(head), this.fallback);
+    const engine = databaseEngineFor(head && sniffFormat(head), this.fallback);
     return engine === 'duckdb' ? new DuckdbDocument(uri, whole) : new SqliteDocument(uri, whole);
   }
 

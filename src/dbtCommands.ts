@@ -2,7 +2,9 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   DBT_PROJECT_FILE,
+  DUCKDB_FILE_GLOB,
   findNodeForFile,
+  isDuckdbWarehouseFile,
   clearDbtProjectCache,
   findProjectRoot,
   loadDbtManifest,
@@ -128,7 +130,7 @@ export async function previewDbtModel(provider: DuckdbEditorProvider, uri?: vsco
 
   const database = await pickDuckdbFile(node, root);
   if (database === 'none') {
-    say('No .duckdb or .ddb file found in the workspace.');
+    say('No DuckDB file (.duckdb, .ddb, or a .db with a DuckDB header) found in the workspace.');
     return 'no-database';
   }
   if (database === undefined) {
@@ -147,21 +149,28 @@ export async function previewDbtModel(provider: DuckdbEditorProvider, uri?: vsco
 }
 
 /**
- * The DuckDB file holding the model: `<database>.duckdb`/`.ddb` (dbt-duckdb names
- * the catalog after the file), else any DuckDB file in the workspace; one match is
+ * The DuckDB file holding the model: `<database>.<ext>` (dbt-duckdb names the
+ * catalog after the file; `.db`/`.sqlite*` count only with a DuckDB header, see
+ * `isDuckdbWarehouseFile`), else any DuckDB file in the workspace; one match is
  * used as is, several are offered (files inside the dbt project first).
  * `'none'` = no DuckDB file at all, `undefined` = the user dismissed the picker.
  */
+/** Local files whose name or header says DuckDB (a workspace's SQLite `.db` files are dropped). */
+async function duckdbFilesOnly(uris: vscode.Uri[]): Promise<vscode.Uri[]> {
+  const local = uris.filter((uri) => uri.scheme === 'file');
+  const keep = await Promise.all(local.map((uri) => isDuckdbWarehouseFile(uri.fsPath)));
+  return local.filter((_, i) => keep[i]);
+}
+
 async function pickDuckdbFile(node: DbtRelation, projectRoot: string): Promise<vscode.Uri | 'none' | undefined> {
   let found: vscode.Uri[] = [];
   // A glob made from a name with glob characters would match the wrong thing.
   if (node.database && /^[\w .-]+$/.test(node.database)) {
-    found = await vscode.workspace.findFiles(`**/${node.database}.{duckdb,ddb}`, EXCLUDE, 20);
+    found = await duckdbFilesOnly(await vscode.workspace.findFiles(`**/${node.database}.${DUCKDB_FILE_GLOB}`, EXCLUDE, 20));
   }
   if (found.length === 0) {
-    found = await vscode.workspace.findFiles('**/*.{duckdb,ddb}', EXCLUDE, 50);
+    found = await duckdbFilesOnly(await vscode.workspace.findFiles(`**/*.${DUCKDB_FILE_GLOB}`, EXCLUDE, 200));
   }
-  found = found.filter((uri) => uri.scheme === 'file');
   if (found.length === 0) {
     return 'none';
   }

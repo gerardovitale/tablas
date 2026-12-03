@@ -105,8 +105,8 @@ describe('databaseEngineFor', () => {
     assert.strictEqual(databaseEngineFor('empty', 'duckdb'), 'duckdb');
   });
 
-  it('falls back to the extension for anything else', () => {
-    for (const format of ['parquet', 'zip', 'ole', 'gzip', 'text', 'unknown'] as const) {
+  it('falls back to the extension for anything else, and for a file that could not be read', () => {
+    for (const format of ['parquet', 'zip', 'ole', 'gzip', 'text', 'unknown', undefined] as const) {
       assert.strictEqual(databaseEngineFor(format, 'sqlite'), 'sqlite');
       assert.strictEqual(databaseEngineFor(format, 'duckdb'), 'duckdb');
     }

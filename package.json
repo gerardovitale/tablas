@@ -127,7 +127,7 @@
       "editor/title": [
         {
           "command": "tablas.refresh",
-          "when": "activeCustomEditorId == 'tablas.duckdbViewer' || activeCustomEditorId == 'tablas.sqliteViewer' && resource in tablas.duckdbResources",
+          "when": "activeCustomEditorId == 'tablas.duckdbViewer' && resource in tablas.duckdbResources || activeCustomEditorId == 'tablas.sqliteViewer' && resource in tablas.duckdbResources",
           "group": "navigation"
         },
         {
@@ -139,7 +139,7 @@
       "commandPalette": [
         {
           "command": "tablas.refresh",
-          "when": "activeCustomEditorId == 'tablas.duckdbViewer' || activeCustomEditorId == 'tablas.sqliteViewer' && resource in tablas.duckdbResources"
+          "when": "activeCustomEditorId == 'tablas.duckdbViewer' && resource in tablas.duckdbResources || activeCustomEditorId == 'tablas.sqliteViewer' && resource in tablas.duckdbResources"
         },
         {
           "command": "tablas.previewDbtModel",

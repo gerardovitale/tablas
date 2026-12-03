@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {
+  isDuckdbWarehouseFile,
   clearDbtProjectCache,
   columnDescriptionsFor,
   findNodeForFile,
@@ -390,5 +391,26 @@ describe('dbt', () => {
         undefined
       );
     });
+  });
+});
+
+describe('isDuckdbWarehouseFile', () => {
+  const fixture = (name: string) => path.join(process.cwd(), 'test', 'fixtures', name);
+
+  it('takes a .duckdb/.ddb by its name, a .db only with a DuckDB header', async () => {
+    assert.strictEqual(await isDuckdbWarehouseFile(fixture('multi-table.duckdb')), true);
+    assert.strictEqual(await isDuckdbWarehouseFile(fixture('duckdb-content.db')), true, 'dbt-duckdb `path: dev.db`');
+    assert.strictEqual(await isDuckdbWarehouseFile(fixture('simple.db')), false, 'a SQLite database is not offered');
+  });
+
+  it('is false for a .db it cannot read or that is empty', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-dbt-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'empty.db'), '');
+      assert.strictEqual(await isDuckdbWarehouseFile(path.join(dir, 'empty.db')), false);
+      assert.strictEqual(await isDuckdbWarehouseFile(path.join(dir, 'missing.db')), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

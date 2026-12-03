@@ -23,7 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A CSV that is not valid UTF-8 (Excel on Windows saves "CSV" as Windows-1252) shows its accented letters instead of `�`, and a UTF-16 CSV (Excel's "Unicode text") opens. The SQL panel reads the file with the same delimiter and encoding.
 - A blank line in a one-column CSV is kept as an empty value; a column named `__proto__` no longer shows `[object Object]` in every cell.
 - A DuckDB database with a `.db`, `.sqlite` or `.sqlite3` name (DuckDB's UI keeps its notebooks in `ui.db`; dbt-duckdb projects often use `dev.db`) now opens as DuckDB, with refresh and the SQL panel, instead of failing as "not a SQLite database". Database files are told apart by their first bytes, not their extension, so a SQLite file named `.duckdb` opens as SQLite too. A file that is neither now says what it looks like (a Parquet file, a ZIP archive, a text file, …).
-- A DuckDB file whose writer is still open now shows what it has committed: its `.wal` (write-ahead log) is read with the file. Before, the view showed the last checkpoint only, which for `ui.db` is almost nothing.
+- A DuckDB file whose writer is still open now shows what it has committed: its `.wal` (write-ahead log) is read with the file. Before, the view showed the last checkpoint only, which for `ui.db` is almost nothing. A `.wal` that cannot be replayed is left out (the last checkpoint is shown), on refresh as on opening.
+- **Preview dbt Model** finds a DuckDB warehouse named `.db` (a profile's `path: dev.db`), not only `.duckdb`/`.ddb`; SQLite `.db` files in the workspace are not offered.
 - An empty `.db` file opens in the DuckDB viewer, so a database a build is about to write (`dbt build` on a `dev.db`) can be refreshed into instead of needing to be reopened.
 
 ### Security

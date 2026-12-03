@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { sniffFormat, SNIFF_BYTES } from './formatSniff';
 import { MAIN_SCHEMA, type TableRef } from './tableData';
 
 /**
@@ -361,4 +362,33 @@ export async function columnDescriptionsFor(
     project.name
   );
   return hit && Object.keys(hit.columns).length > 0 ? hit.columns : undefined;
+}
+
+/**
+ * Extensions a dbt-duckdb warehouse file may have: DuckDB's own, and the SQLite ones (a
+ * profile's `path: dev.db` is common; Tablas opens those by header, see `formatSniff.ts`).
+ */
+export const DUCKDB_FILE_GLOB = '{duckdb,ddb,db,sqlite,sqlite3}';
+
+/**
+ * Whether a candidate warehouse file is a DuckDB database: a `.duckdb`/`.ddb` is taken by its
+ * name (even empty or still being written, as before), any other extension only when its header
+ * says DuckDB, so the SQLite databases of a workspace are not offered. Never throws.
+ */
+export async function isDuckdbWarehouseFile(fsPath: string): Promise<boolean> {
+  if (/\.(duckdb|ddb)$/i.test(fsPath)) {
+    return true;
+  }
+  try {
+    const handle = await fs.promises.open(fsPath, 'r');
+    try {
+      const head = Buffer.alloc(SNIFF_BYTES);
+      const { bytesRead } = await handle.read(head, 0, SNIFF_BYTES, 0);
+      return sniffFormat(head.subarray(0, bytesRead)) === 'duckdb';
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return false;
+  }
 }

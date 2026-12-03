@@ -127,10 +127,10 @@ export type DatabaseEngine = 'sqlite' | 'duckdb';
  * goes to DuckDB whatever its name: it is often one a build is about to write
  * (`dbt build` on a `dev.db`), and only the DuckDB viewer can refresh into it
  * (an empty file has no tables either way). Anything else (corrupt, another
- * format) goes to `fallback`, the engine its extension implies, which reports
- * it the way it always has.
+ * format, or `undefined`: the file could not be read) goes to `fallback`, the
+ * engine its extension implies, which reports it the way it always has.
  */
-export function databaseEngineFor(format: SniffedFormat, fallback: DatabaseEngine): DatabaseEngine {
+export function databaseEngineFor(format: SniffedFormat | undefined, fallback: DatabaseEngine): DatabaseEngine {
   if (format === 'sqlite' || format === 'duckdb') {
     return format;
   }

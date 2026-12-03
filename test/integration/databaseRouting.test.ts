@@ -111,6 +111,27 @@ describe('Database files open in the engine their header names', () => {
     }
   });
 
+  it('leaves an unreadable file to the engine of its extension, which reports the error', async function () {
+    if (process.platform === 'win32' || process.getuid?.() === 0) {
+      this.skip(); // no chmod-based unreadable file on Windows, and root reads it anyway
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-unreadable-'));
+    const file = path.join(dir, 'locked.sqlite');
+    try {
+      fs.copyFileSync(path.join(fixturesDir, 'simple.db'), file);
+      fs.chmodSync(file, 0o000);
+      const { engine, outcome } = await awaitFirstPost(() =>
+        vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(file), 'tablas.sqliteViewer')
+      );
+      assert.strictEqual(engine, 'sqlite', 'not opened as an empty DuckDB file');
+      assert.strictEqual(outcome.success, false);
+    } finally {
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+      fs.chmodSync(file, 0o600);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refreshes the file the title bar passes, not the active tab', async () => {
     await openWith('duckdb-content.db', 'tablas.sqliteViewer');
     await openWith('simple.db', 'tablas.sqliteViewer'); // now the active tab, a SQLite one
@@ -178,6 +199,33 @@ describe('DuckDB files are read with their .wal', () => {
     } finally {
       document.dispose();
       provider.dispose();
+    }
+  });
+  it('still refreshes a file whose .wal can never be replayed (a WAL from another checkpoint)', async () => {
+    // Not a race: the file does not change, so every read gets the same mismatched WAL. The
+    // first load opens without it; a refresh must too, instead of failing on every try.
+    const staleWal = fs.readFileSync(`${uri.fsPath}.wal`);
+    await writer.run('CHECKPOINT'); // the main file now holds the 1010 rows, in a newer checkpoint
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-badwal-'));
+    const file = path.join(dir, 'warehouse.duckdb');
+    fs.writeFileSync(file, fs.readFileSync(uri.fsPath));
+    fs.writeFileSync(`${file}.wal`, staleWal);
+    const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+    const document = provider.openCustomDocument(vscode.Uri.file(file));
+    try {
+      const first = await provider.loadInitial(document);
+      assert.ok(first.success, JSON.stringify(first));
+      const reloaded = await provider.reloadWithRetry(document);
+      assert.ok(reloaded?.success, JSON.stringify(reloaded));
+      if (reloaded?.success) {
+        assert.ok(reloaded.data.reload);
+        assert.strictEqual(reloaded.data.selectedTable, 't');
+        assert.strictEqual(reloaded.data.data.totalRowCount ?? reloaded.data.data.rowCount, 1010);
+      }
+    } finally {
+      document.dispose();
+      provider.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
