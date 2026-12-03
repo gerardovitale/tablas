@@ -102,7 +102,55 @@ async function writeDuckdbContent() {
   ]);
 }
 
+// fidelity.duckdb, fidelity.parquet (ZSTD), fidelity-gzip.parquet -- one row
+// per value a viewer can get wrong: NULL next to '', whitespace and control
+// characters, exact decimals, float vs double text, integers past 2^53,
+// sub-millisecond timestamps, intervals, blobs, nested values, infinity.
+// The golden texts in test/unit/fidelity.test.ts are what `duckdb` prints for
+// each one (`SELECT col::VARCHAR`). Write only these with:
+//
+//     node scripts/generate-duckdb-fixtures.js fidelity
+const FIDELITY_TABLE = `CREATE TABLE values_table AS SELECT * FROM (VALUES
+  (1, 'plain', 0.3::DECIMAL(5,1), 1234567890.0123456789::DECIMAL(38,10), 0.1::FLOAT, 1.0::DOUBLE,
+   9007199254740993::BIGINT, DATE '2024-01-02', TIMESTAMP '2024-01-02 03:04:05.123456',
+   TIMESTAMP_NS '2024-01-02 03:04:05.123456789', TIME '10:11:12.5', INTERVAL '3 days 4 hours',
+   from_hex('00FF41'), [1, 2], {'a': 1, 'b': NULL::VARCHAR}, '00000000-0000-0000-0000-000000000001'::UUID),
+  (2, '', -0.0::DECIMAL(5,1), NULL, NULL, -0.0::DOUBLE, NULL, 'infinity'::DATE, NULL, NULL, NULL, NULL,
+   from_hex(''), [], NULL, NULL),
+  (3, NULL, NULL, NULL, NULL, 1e300::DOUBLE, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (4, '  pad  ', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (5, 'line1' || chr(10) || 'line2' || chr(9) || 'tab', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+   NULL, NULL, NULL, NULL, NULL, NULL)
+) AS t(id, txt, dec_small, dec_wide, f32, f64, big, d, ts_us, ts_ns, tm, iv, bin, lst, st, uid)`;
+
+async function writeFidelity() {
+  await write('fidelity.duckdb', [FIDELITY_TABLE]);
+  const instance = await DuckDBInstance.create(':memory:');
+  const connection = await instance.connect();
+  try {
+    await connection.run(FIDELITY_TABLE);
+    for (const [name, codec] of [['fidelity.parquet', 'zstd'], ['fidelity-gzip.parquet', 'gzip']]) {
+      const filePath = path.join(FIXTURES_DIR, name);
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+      await connection.run(
+        `COPY (SELECT * FROM values_table ORDER BY id) TO '${filePath.replace(/'/g, "''")}' ` +
+          `(FORMAT parquet, COMPRESSION ${codec})`
+      );
+      console.log(`wrote ${filePath}`);
+    }
+  } finally {
+    connection.closeSync();
+    instance.closeSync();
+  }
+}
+
 async function main() {
+  if (process.argv[2] === 'fidelity') {
+    await writeFidelity();
+    return;
+  }
   if (process.argv[2] === 'duckdb-content') {
     await writeDuckdbContent();
     return;

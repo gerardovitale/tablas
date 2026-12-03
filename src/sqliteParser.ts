@@ -26,6 +26,7 @@ import {
 } from './filter';
 import {
   clampMaxRows,
+  type Cell,
   type ColumnKind,
   type ColumnStats,
   type MultiTableData,
@@ -71,25 +72,42 @@ function quoteIdentifier(name: string): string {
 }
 
 /**
- * Stringify one raw sql.js cell value into the string-only shape the
- * webview renders. sql.js's dynamic typing maps SQLite's INTEGER/REAL to a
- * plain `number`, TEXT to `string`, BLOB to `Uint8Array`, and NULL to
- * `null`.
- *
- * Known, accepted limitation: sql.js returns large SQLite INTEGERs as a
- * plain `number`, so values beyond `Number.MAX_SAFE_INTEGER` can lose
- * precision -- the same class of limit `bigIntToSafeNumber` bounds for
- * Parquet's bigint row counts, but sql.js gives no bigint path here to
- * intercept it on.
+ * SQL for a value as SQLite itself prints it (what the `sqlite3` CLI shows): `CAST(.. AS TEXT)`,
+ * which keeps every 64-bit INTEGER exact (sql.js would hand JS a rounded `number` past 2^53) and
+ * prints a REAL in SQLite's form (`1.0`, `1.0e+300`); a BLOB as `X'00FF41'` (`quote`), so it
+ * cannot pass for text; NULL stays NULL. Every read of a table's rows goes through this, in SQL,
+ * so the table, a filter's rows and the filter predicate all see one text.
  */
-export function stringifySqliteCell(value: SqlCellValue): string {
-  if (value === null) {
-    return '';
+function sqliteTextExpr(column: string): string {
+  return `CASE typeof(${column}) WHEN 'blob' THEN quote(${column}) ELSE CAST(${column} AS TEXT) END`;
+}
+
+/** A row read through `sqliteTextExpr`: every value is text or NULL. */
+function textRow(values: SqlCellValue[]): Cell[] {
+  return values.map((value) => (value === null ? null : String(value)));
+}
+
+/**
+ * `SELECT` of `table`'s rows as text, its columns renamed `c0..cN` in a CTE (so views with
+ * duplicate or odd column names work, and only integers and the quoted name are interpolated).
+ */
+function textSelect(quotedTable: string, columnCount: number, where = '', limit?: number): string {
+  const aliases = Array.from({ length: columnCount }, (_, i) => `c${i}`);
+  return (
+    `WITH s(${aliases.join(', ')}) AS (SELECT * FROM ${quotedTable}) ` +
+    `SELECT ${aliases.map(sqliteTextExpr).join(', ')} FROM s${where ? ` WHERE ${where}` : ''}` +
+    (limit !== undefined && Number.isFinite(limit) ? ` LIMIT ${limit}` : '')
+  );
+}
+
+/** The column names of `quotedTable`, from a zero-row prepare (db.exec drops them for empty results). */
+function columnNamesOf(handle: SqliteHandle, quotedTable: string): string[] {
+  const probe = handle.db.prepare(`SELECT * FROM ${quotedTable} LIMIT 0`);
+  try {
+    return probe.getColumnNames();
+  } finally {
+    probe.free();
   }
-  if (value instanceof Uint8Array) {
-    return Array.from(value, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  return String(value);
 }
 
 /** Shared "nothing to show" table shape -- 0-byte input and a valid-but-empty database both use it. */
@@ -323,8 +341,8 @@ const filterStates = new WeakMap<SqliteHandle, FilterState>();
 
 /**
  * Registers the `tablas_match(value, i)` SQL function on first use and returns
- * the per-handle state it reads. The function stringifies the raw SQLite value
- * exactly as the table does (`stringifySqliteCell`) and applies the same JS
+ * the per-handle state it reads. The query passes it the cell's text exactly as
+ * the table shows it (`sqliteTextExpr`; NULL is matched as '') and it applies the same JS
  * predicate every other format uses -- so a filter means the same thing in
  * every format, including Unicode case folding, which SQLite's own
  * `lower()`/`LIKE` only do for ASCII. Declared with exactly two parameters:
@@ -335,7 +353,7 @@ function filterStateFor(handle: SqliteHandle): FilterState {
   if (!state) {
     const created: FilterState = { predicates: [] };
     handle.db.create_function(FILTER_FUNCTION, (value: SqlCellValue, i: number) =>
-      created.predicates[i](stringifySqliteCell(value)) ? 1 : 0
+      created.predicates[i](value === null ? '' : String(value)) ? 1 : 0
     );
     filterStates.set(handle, created);
     state = created;
@@ -365,14 +383,7 @@ export function sqliteTableFilter(
     // Registering the UDF can throw (e.g. a closed database), so it lives inside the try.
     state = filterStateFor(handle);
     const quotedTable = quoteIdentifier(tableName);
-    // Column names come from a zero-row prepare (db.exec drops them for empty results).
-    const probe = handle.db.prepare(`SELECT * FROM ${quotedTable} LIMIT 0`);
-    let columnCount: number;
-    try {
-      columnCount = probe.getColumnNames().length;
-    } finally {
-      probe.free();
-    }
+    const columnCount = columnNamesOf(handle, quotedTable).length;
     if (columnCount === 0 || hasUnknownColumn(specs, columnCount)) {
       return { failedReason: FILTER_UNKNOWN_COLUMN_REASON };
     }
@@ -382,18 +393,15 @@ export function sqliteTableFilter(
     }
 
     state.predicates = specs.map((spec) => compileCellPredicate(spec.filter));
-    const aliases = Array.from({ length: columnCount }, (_, i) => `c${i}`).join(', ');
-    const where = specs.map((spec, i) => `${FILTER_FUNCTION}(c${spec.column}, ${i})`).join(' AND ');
-    const stmt = handle.db.prepare(
-      `WITH s(${aliases}) AS (SELECT * FROM ${quotedTable}) SELECT * FROM s${where ? ` WHERE ${where}` : ''}`
-    );
-    const rows: string[][] = [];
+    const where = specs.map((spec, i) => `${FILTER_FUNCTION}(${sqliteTextExpr(`c${spec.column}`)}, ${i})`).join(' AND ');
+    const stmt = handle.db.prepare(textSelect(quotedTable, columnCount, where));
+    const rows: Cell[][] = [];
     let matchCount = 0;
     try {
       while (stmt.step()) {
         matchCount++;
         if (rows.length < maxRows) {
-          rows.push((stmt.get() as SqlCellValue[]).map(stringifySqliteCell));
+          rows.push(textRow(stmt.get() as SqlCellValue[]));
         }
       }
     } finally {
@@ -422,21 +430,19 @@ export function readSqliteTable(
   const countResult = handle.db.exec(`SELECT COUNT(*) FROM ${quoted}`);
   const totalRowCount = Number(countResult[0]?.values[0]?.[0] ?? 0);
 
-  // db.prepare + step/get, not db.exec, for the data query -- db.exec drops
-  // column names entirely for a zero-row result, which would break showing
-  // headers for an empty table (mirrors csvParser's use of
-  // result.meta?.fields and parquetParser's schema-derived headers).
-  const selectSql =
-    maxRows != null ? `SELECT * FROM ${quoted} LIMIT ${maxRows}` : `SELECT * FROM ${quoted}`;
-  const stmt = handle.db.prepare(selectSql);
-  const headers = stmt.getColumnNames();
-  const rows: string[][] = [];
-  try {
-    while (stmt.step()) {
-      rows.push((stmt.get() as SqlCellValue[]).map(stringifySqliteCell));
+  // Headers from the uncast table (a zero-row prepare keeps them for an empty table), rows as
+  // SQLite's own text.
+  const headers = columnNamesOf(handle, quoted);
+  const rows: Cell[][] = [];
+  if (headers.length > 0) {
+    const stmt = handle.db.prepare(textSelect(quoted, headers.length, '', maxRows));
+    try {
+      while (stmt.step()) {
+        rows.push(textRow(stmt.get() as SqlCellValue[]));
+      }
+    } finally {
+      stmt.free();
     }
-  } finally {
-    stmt.free();
   }
 
   return {

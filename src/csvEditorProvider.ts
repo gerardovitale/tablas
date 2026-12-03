@@ -1,7 +1,15 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { csvRowsForFilter, csvStats, parseCsv, CsvParseOutcome } from './csvParser';
+import {
+  csvRowsForFilter,
+  csvStats,
+  delimiterForFileName,
+  guessCsvDelimiter,
+  parseCsv,
+  CsvParseOutcome,
+} from './csvParser';
+import { decodeTextBytes, describeEncoding, type DecodedText } from './textDecode';
 import { reportStatsFailure } from './columnStats';
 import {
   filterPayload,
@@ -15,6 +23,7 @@ import {
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
 import { createFileQuerySession, queryInfoFor } from './fileSqlHost';
+import type { CsvReadOptions } from './fileSqlEngine';
 import type { QuerySession } from './querySession';
 import {
   isCancelQueryMessage,
@@ -27,6 +36,18 @@ import {
 import { watchSqlTheme } from './sqlThemeHost';
 import { buildWebviewHtml } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
+
+/** A CSV file's text and how to read it: decoded once, the delimiter fixed for table, stats and filters alike. */
+interface CsvSource {
+  decoded: DecodedText;
+  delimiter: string;
+}
+
+async function readCsvSource(uri: vscode.Uri): Promise<CsvSource> {
+  const decoded = decodeTextBytes(await vscode.workspace.fs.readFile(uri));
+  const delimiter = delimiterForFileName(path.posix.basename(uri.path)) ?? guessCsvDelimiter(decoded.text);
+  return { decoded, delimiter };
+}
 
 class CsvDocument implements vscode.CustomDocument {
   constructor(public readonly uri: vscode.Uri) {}
@@ -42,6 +63,8 @@ class CsvDocument implements vscode.CustomDocument {
   filterRows?: FilterableRows;
   /** The SQL box's engine, created on the first query (see `QuerySession`). */
   sql?: QuerySession;
+  /** How the last load read the file (delimiter, encoding), so the SQL box reads the same columns. */
+  readAs?: CsvReadOptions;
   dispose(): void {
     this.filterRows = undefined;
     this.sql?.dispose();
@@ -135,7 +158,7 @@ export class CsvEditorProvider
         }
         hasLoadedInitial = true;
         void theme.send();
-        const outcome = await this.loadAndParseCsv(document.uri);
+        const outcome = await this.loadAndParseCsv(document);
         await webview.postMessage({ type: 'csv-data', payload: outcome });
         this._onDidPostCsvData.fire(outcome);
       } else if (isGetStatsMessage(message)) {
@@ -182,11 +205,11 @@ export class CsvEditorProvider
     try {
       let table = document.filterRows;
       if (!table) {
-        const bytes = await vscode.workspace.fs.readFile(document.uri);
+        const source = await readCsvSource(document.uri);
         if (document.filterSeq !== message.seq) {
           return undefined;
         }
-        const loaded = csvRowsForFilter(new TextDecoder('utf-8').decode(bytes));
+        const loaded = csvRowsForFilter(source.decoded.text, { delimiter: source.delimiter });
         if ('failedReason' in loaded) {
           return filterPayload(message, loaded);
         }
@@ -215,8 +238,8 @@ export class CsvEditorProvider
       return this.sqlSession(document).resultStats(result);
     }
     try {
-      const bytes = await vscode.workspace.fs.readFile(document.uri);
-      return { stats: csvStats(new TextDecoder('utf-8').decode(bytes)) };
+      const source = await readCsvSource(document.uri);
+      return { stats: csvStats(source.decoded.text, { delimiter: source.delimiter }) };
     } catch (err) {
       reportStatsFailure(err);
       return { stats: undefined };
@@ -225,7 +248,7 @@ export class CsvEditorProvider
 
   /** The document's SQL engine, created (not yet opened) on first use. */
   private sqlSession(document: CsvDocument): QuerySession {
-    document.sql ??= createFileQuerySession(document.uri, 'csv');
+    document.sql ??= createFileQuerySession(document.uri, 'csv', document.readAs);
     return document.sql;
   }
 
@@ -248,13 +271,18 @@ export class CsvEditorProvider
     await this.sqlSession(document).closeResult(seq);
   }
 
-  private async loadAndParseCsv(uri: vscode.Uri): Promise<CsvParseOutcome> {
+  private async loadAndParseCsv(document: CsvDocument): Promise<CsvParseOutcome> {
+    const uri = document.uri;
     try {
-      const bytes = await vscode.workspace.fs.readFile(uri);
-      const rawContent = new TextDecoder('utf-8').decode(bytes);
-      const outcome = parseCsv(rawContent, getMaxRowsSetting());
+      const { decoded, delimiter } = await readCsvSource(uri);
+      document.readAs = { delimiter, encoding: decoded.encoding };
+      const outcome = parseCsv(decoded.text, getMaxRowsSetting(), { delimiter });
+      if (!outcome.success) {
+        return outcome;
+      }
+      const sourceNote = [outcome.data.sourceNote, describeEncoding(decoded)].filter(Boolean).join(' · ');
       // The SQL box is offered next to the table (see `queryInfoFor`).
-      return outcome.success ? { ...outcome, ...queryInfoFor(uri, 'csv') } : outcome;
+      return { ...outcome, data: { ...outcome.data, sourceNote }, ...queryInfoFor(uri, 'csv') };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return {

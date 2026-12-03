@@ -12,6 +12,7 @@ fixture script, no extra `pip install` is needed. Run from the repo root:
 
 import os
 import sqlite3
+import sys
 
 FIXTURES_DIR = os.path.join(os.path.dirname(__file__), '..', 'test', 'fixtures')
 
@@ -29,7 +30,30 @@ def write(name, build):
     print(f'wrote {path}')
 
 
+def build_fidelity(conn):
+    # fidelity.db -- values a viewer can get wrong: NULL next to '', whitespace
+    # and control characters, integers past 2^53, whole REALs, blobs. The golden
+    # texts in test/unit/fidelity.test.ts are SQLite's own `CAST(x AS TEXT)`
+    # (BLOBs: `quote(x)`). Write only this one with:
+    #
+    #     python3 scripts/generate-sqlite-fixtures.py fidelity
+    conn.execute('CREATE TABLE values_table (id INTEGER, txt TEXT, big INTEGER, r REAL, bin BLOB)')
+    conn.executemany(
+        'INSERT INTO values_table VALUES (?, ?, ?, ?, ?)',
+        [
+            (1, 'plain', 9007199254740993, 1.0, bytes([0x00, 0xFF, 0x41])),
+            (2, '', -9223372036854775808, 0.1, b''),
+            (3, None, None, 1e300, None),
+            (4, '  pad  ', 9223372036854775807, -0.5, None),
+            (5, 'line1\nline2\ttab', None, 123456789.125, None),
+        ],
+    )
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == 'fidelity':
+        write('fidelity.db', build_fidelity)
+        return
     # simple.db -- mixed types mirroring simple.csv/simple.parquet's shape,
     # so readSqliteTable/stringifySqliteCell get real coverage of SQLite's
     # dynamic typing (INTEGER/REAL/TEXT/BLOB).

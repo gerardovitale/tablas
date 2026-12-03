@@ -145,13 +145,13 @@ describe('parseXlsx', () => {
   });
 
   describe('nulls.xlsx', () => {
-    it('renders blank cells as empty string', async () => {
+    it('renders absent cells as null, not the empty string', async () => {
       const result = await parseXlsx(await fixtureBytes('nulls.xlsx'));
       assert.strictEqual(result.success, true);
       if (result.success) {
-        assert.strictEqual(result.data.data.rows[0][1], '');
-        assert.strictEqual(result.data.data.rows[1][0], '');
-        assert.strictEqual(result.data.data.rows[1][1], '');
+        assert.strictEqual(result.data.data.rows[0][1], null);
+        assert.strictEqual(result.data.data.rows[1][0], null);
+        assert.strictEqual(result.data.data.rows[1][1], null);
         assert.strictEqual(result.data.data.rows[2][1], 'x');
       }
     });
@@ -459,7 +459,7 @@ describe('xlsxSheetFilter', () => {
   it('filters the text the table shows (dates formatted, formula results resolved)', async () => {
     const ws = await sheet('dates-and-formulas.xlsx');
     const shown = readXlsxSheet(ws).rows[0];
-    const outcome = xlsxSheetFilter(ws, [{ column: 2, filter: { op: 'equals', value: shown[2] } }], 10);
+    const outcome = xlsxSheetFilter(ws, [{ column: 2, filter: { op: 'equals', value: shown[2] ?? '' } }], 10);
     assert.ok(!('failedReason' in outcome));
     assert.strictEqual(outcome.matchCount, 1);
   });

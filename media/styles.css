@@ -559,9 +559,11 @@ body.vscode-high-contrast-light {
   border-bottom: 1px solid var(--vscode-editorGroup-border, var(--vscode-panel-border));
 }
 
+/* The row count never shrinks or wraps: in a narrow panel the status and the source note beside
+   it give way (they ellipsize) instead. */
 .stats-bar {
-  flex: 1;
-  min-width: 0;
+  flex: 1 0 auto;
+  white-space: nowrap;
   padding: 4px 12px;
   font-size: 11px;
   color: var(--vscode-descriptionForeground);
@@ -1040,8 +1042,26 @@ td {
   max-width: 400px;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  /* `pre`, not `nowrap`: a value's leading, trailing and repeated spaces are part of it.
+     Tabs and line breaks never reach the layout: the webview draws them as `.ctrl` glyphs. */
+  white-space: pre;
   vertical-align: top;
+}
+
+/* NULL, as opposed to an empty string. Drawn by CSS so the cell itself holds no text. */
+td.is-null::before {
+  content: 'NULL';
+  font-style: italic;
+  color: var(--vscode-descriptionForeground);
+}
+
+/* A tab (→) or line break (↵) inside a value. Not editorWhitespace-foreground: themes make
+   that nearly invisible (16% white in Dark+), and here the glyph stands for a real character. */
+td .ctrl {
+  color: var(--vscode-descriptionForeground);
+  /* The arrows come from a fallback font with a taller line box; without this a row holding one
+     is a pixel taller than the rest, and the virtualized table assumes every row is equal. */
+  line-height: 1;
 }
 
 td:last-child {
@@ -1108,6 +1128,17 @@ body[class*='vscode-high-contrast'] td.is-selected,
 body[class*='vscode-high-contrast'] th.is-selected {
   outline: 1px dashed var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
   outline-offset: -1px;
+}
+
+.source-note {
+  flex: 0 1 auto;
+  padding: 4px 12px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .selection-summary {

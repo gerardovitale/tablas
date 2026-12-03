@@ -3742,6 +3742,20 @@ describe('webview main.js column filtering', () => {
       assert.deepStrictEqual(sent[0].filters, [{ column: 1, text: '=Paris' }]);
     });
 
+    it('turns a NULL cell into the "is empty" filter', () => {
+      const { dom, postedMessages } = load();
+      show(dom, people({ rows: [['Alice', null], ['Bob', 'Paris']] as unknown as string[][], rowCount: 2 }));
+      click(dom, cellAt(dom, 0, 1), true);
+      assert.deepStrictEqual(filterMessages(postedMessages).at(-1)!.filters, [{ column: 1, text: '=' }]);
+    });
+
+    it('filters by the value, not by the glyphs drawn for a tab', () => {
+      const { dom, postedMessages } = load();
+      show(dom, people({ rows: [['Alice', 'a\tb'], ['Bob', 'Paris']], rowCount: 2 }));
+      click(dom, cellAt(dom, 0, 1), true);
+      assert.deepStrictEqual(filterMessages(postedMessages).at(-1)!.filters, [{ column: 1, text: '=a\tb' }]);
+    });
+
     it('turns an empty cell into the "is empty" filter', () => {
       const { dom, postedMessages } = load();
       show(dom, people({ rows: [['Alice', ''], ['Bob', 'Paris']] , rowCount: 2 }));
@@ -4411,6 +4425,34 @@ describe('webview main.js column filtering', () => {
       });
     });
 
+    describe('cell text', () => {
+      it('draws NULL as a marked, empty cell and keeps it apart from the empty string', () => {
+        const { dom } = open([['1', null, '']] as unknown as string[][]);
+        const nullCell = cell(dom, 0, 1);
+        assert.ok(nullCell.classList.contains('is-null'));
+        assert.strictEqual(nullCell.textContent, '');
+        assert.strictEqual(nullCell.title, 'NULL');
+        assert.ok(!cell(dom, 0, 2).classList.contains('is-null'));
+        assert.strictEqual(cell(dom, 0, 2).textContent, '');
+      });
+
+      it('keeps spaces and shows tabs and line breaks as glyphs, on one line', () => {
+        const { dom } = open([['  pad  ', 'a\tb', 'one\r\ntwo\nthree']]);
+        assert.strictEqual(cell(dom, 0, 0).textContent, '  pad  ');
+        assert.strictEqual(cell(dom, 0, 1).textContent, 'a→b');
+        assert.strictEqual(cell(dom, 0, 2).textContent, 'one↵two↵three');
+        assert.strictEqual(cell(dom, 0, 2).querySelectorAll('span.ctrl').length, 2);
+        assert.strictEqual(cell(dom, 0, 2).title, 'one\r\ntwo\nthree');
+      });
+
+      it('clips a huge value\'s tooltip, not its text', () => {
+        const long = 'x'.repeat(5000);
+        const { dom } = open([[long, 'b', 'c']]);
+        assert.strictEqual(cell(dom, 0, 0).textContent, long);
+        assert.strictEqual(cell(dom, 0, 0).title.length, 2001);
+      });
+    });
+
     describe('copying', () => {
       it('puts a cell, a block or several blocks on the clipboard as tab-separated text', () => {
         const { dom } = open();
@@ -4436,6 +4478,12 @@ describe('webview main.js column filtering', () => {
         const { dom } = open([['a\tb', 'line\nbreak', 'say "hi"'], ['plain', '', 'x']]);
         key(dom, 'a', { metaKey: true });
         assert.strictEqual(copy(dom), '"a\tb"\t"line\nbreak"\t"say ""hi"""\nplain\t\tx');
+      });
+
+      it('copies NULL as an empty cell, not as the word drawn in it', () => {
+        const { dom } = open([['1', null, ''], ['2', 'x', null]] as unknown as string[][]);
+        key(dom, 'a', { metaKey: true });
+        assert.strictEqual(copy(dom), '1\t\t\n2\tx\t');
       });
 
       it('adds the column names with Cmd/Ctrl+Shift+C', () => {

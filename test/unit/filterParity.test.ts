@@ -4,7 +4,7 @@ import * as path from 'path';
 import { csvFilter } from '../../src/csvParser';
 import { duckdbTableFilter, openDuckdbDatabase, type DuckdbHandle } from '../../src/duckdbParser';
 import { resolveFilters, type ColumnFilterSpec, type FilterOutcome } from '../../src/filter';
-import { parquetFilter } from '../../src/parquetParser';
+import { openFileSqlEngine } from '../../src/fileSqlEngine';
 import { openSqliteDatabase, sqliteTableFilter, type SqliteHandle } from '../../src/sqliteParser';
 import { openXlsxWorkbook, xlsxSheetFilter } from '../../src/xlsxParser';
 import { FILTER_CASES } from './filterCases';
@@ -18,7 +18,7 @@ const SHARED_COLUMNS = 6;
 /** Row id=1's `d` and `ts` as each format displays them. Pins that the fixtures hold typed values. */
 const DISPLAYED_DATES: Record<string, [d: string, ts: string]> = {
   csv: ['2024-01-01', '2024-01-01 10:30:00'],
-  parquet: ['2024-01-01T00:00:00.000Z', '2024-01-01T10:30:00.000Z'],
+  parquet: ['2024-01-01', '2024-01-01 10:30:00'], // read by DuckDB, which prints them the same as a DuckDB file
   xlsx: ['2024-01-01', '2024-01-01 10:30:00'], // real Date cells, shown as ISO text by formatXlsxDate
   sqlite: ['2024-01-01', '2024-01-01 10:30:00'],
   duckdb: ['2024-01-01', '2024-01-01 10:30:00'],
@@ -27,7 +27,11 @@ const DISPLAYED_DATES: Record<string, [d: string, ts: string]> = {
 /** An outcome reduced to what every format must agree on. */
 function comparable(outcome: FilterOutcome) {
   assert.ok(!('failedReason' in outcome), 'failedReason' in outcome ? outcome.failedReason : '');
-  return { rows: outcome.rows.map((row) => row.slice(0, SHARED_COLUMNS)), matchCount: outcome.matchCount };
+  // A NULL (`null`, shown as NULL) is matched as the empty string, which is what CSV holds there.
+  return {
+    rows: outcome.rows.map((row) => row.slice(0, SHARED_COLUMNS).map((cell) => cell ?? '')),
+    matchCount: outcome.matchCount,
+  };
 }
 
 /**
@@ -44,14 +48,20 @@ function comparable(outcome: FilterOutcome) {
  */
 describe('filter parity across formats', () => {
   let csv: string;
-  let parquet: Uint8Array;
+  let parquet: DuckdbHandle;
   let sheet: Awaited<ReturnType<typeof openXlsxWorkbook>>;
   let sqlite: SqliteHandle;
   let duckdb: DuckdbHandle;
 
   before(async () => {
     csv = await fs.readFile(path.join(fixturesDir, 'filter.csv'), 'utf-8');
-    parquet = new Uint8Array(await fs.readFile(path.join(fixturesDir, 'filter.parquet')));
+    const parquetOpened = await openFileSqlEngine({
+      format: 'parquet',
+      fileName: 'filter.parquet',
+      fsPath: path.join(fixturesDir, 'filter.parquet'),
+    });
+    assert.ok(!('error' in parquetOpened));
+    parquet = parquetOpened as DuckdbHandle;
     sheet = await openXlsxWorkbook(new Uint8Array(await fs.readFile(path.join(fixturesDir, 'filter.xlsx'))));
     const sqliteOpened = await openSqliteDatabase(new Uint8Array(await fs.readFile(path.join(fixturesDir, 'filter.db'))));
     const duckdbOpened = await openDuckdbDatabase(new Uint8Array(await fs.readFile(path.join(fixturesDir, 'filter.duckdb'))));
@@ -63,13 +73,14 @@ describe('filter parity across formats', () => {
   after(() => {
     sqlite?.close();
     duckdb?.close();
+    parquet?.close();
   });
 
   async function runAll(specs: ColumnFilterSpec[]): Promise<Record<string, FilterOutcome>> {
     assert.ok(!('error' in sheet));
     return {
       csv: csvFilter(csv, specs, MAX_ROWS),
-      parquet: await parquetFilter(parquet, specs, MAX_ROWS),
+      parquet: await duckdbTableFilter(parquet, 'filter', specs, MAX_ROWS),
       xlsx: xlsxSheetFilter(sheet.workbook.worksheets[0], specs, MAX_ROWS),
       sqlite: sqliteTableFilter(sqlite, 'items', specs, MAX_ROWS),
       duckdb: await duckdbTableFilter(duckdb, 'items', specs, MAX_ROWS),
@@ -102,7 +113,7 @@ describe('filter parity across formats', () => {
     assert.ok(!('errors' in resolved));
     const outcomes = await Promise.all([
       csvFilter(csv, resolved.specs, 3),
-      parquetFilter(parquet, resolved.specs, 3),
+      duckdbTableFilter(parquet, 'filter', resolved.specs, 3),
       sqliteTableFilter(sqlite, 'items', resolved.specs, 3),
       duckdbTableFilter(duckdb, 'items', resolved.specs, 3),
     ]);

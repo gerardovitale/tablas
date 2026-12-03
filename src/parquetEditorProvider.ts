@@ -1,20 +1,9 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { parquetRowsForFilter, parquetStats, parseParquet, ParquetParseOutcome } from './parquetParser';
-import { reportStatsFailure } from './columnStats';
-import {
-  filterPayload,
-  filterTable,
-  fitsFilterCache,
-  planFilter,
-  reportFilterFailure,
-  FILTER_FAILED_REASON,
-  type FilterableRows,
-} from './filter';
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
-import { createFileQuerySession, queryInfoFor } from './fileSqlHost';
+import { createFileQuerySession, fileViewName, queryInfoFor } from './fileSqlHost';
 import type { QuerySession } from './querySession';
 import {
   isCancelQueryMessage,
@@ -27,23 +16,21 @@ import {
 import { watchSqlTheme } from './sqlThemeHost';
 import { buildWebviewHtml } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
+import type { TableParseOutcome } from './tableData';
+
+/**
+ * A Parquet file is read through the bundled DuckDB, not a JavaScript decoder: the grid, its
+ * statistics and filters and the SQL box all query one in-memory engine with the file as a view
+ * (`QuerySession`, `openFileSqlEngine`), so every codec DuckDB reads opens, DECIMALs are exact,
+ * timestamps keep their micro/nanoseconds, and each value shows as `duckdb` prints it.
+ */
+export type ParquetParseOutcome = TableParseOutcome;
 
 class ParquetDocument implements vscode.CustomDocument {
   constructor(public readonly uri: vscode.Uri) {}
-  /** `seq` of the newest `filter` request received; an older request still waiting on I/O is dropped. */
-  filterSeq = 0;
-  /**
-   * The file's rows as strings, kept only while a filter is active and only
-   * for tables small enough to hold (`fitsFilterCache`), so typing in a filter
-   * box doesn't re-read and re-decode the file per keystroke. Released when
-   * the filters are cleared and on dispose; a file edited on disk meanwhile is
-   * not noticed until then.
-   */
-  filterRows?: FilterableRows;
-  /** The SQL box's engine, created on the first query (see `QuerySession`). */
+  /** The DuckDB engine with the file as a view, opened on the first load (see `QuerySession`). */
   sql?: QuerySession;
   dispose(): void {
-    this.filterRows = undefined;
     this.sql?.dispose();
   }
 }
@@ -136,7 +123,7 @@ export class ParquetEditorProvider
         }
         hasLoadedInitial = true;
         void theme.send();
-        const outcome = await this.loadAndParseParquet(document.uri);
+        const outcome = await this.loadAndParseParquet(document);
         await webview.postMessage({ type: 'parquet-data', payload: outcome });
         this._onDidPostParquetData.fire(outcome);
       } else if (isGetStatsMessage(message)) {
@@ -167,66 +154,24 @@ export class ParquetEditorProvider
    * without a webview.
    */
   public async handleFilter(document: ParquetDocument, message: FilterMessage): Promise<FilterPayload | undefined> {
-    if (message.result !== undefined) {
-      // A query result the SQL engine keeps as a table, not the file's own rows.
-      return this.sqlSession(document).resultFilter(message, getMaxRowsSetting());
-    }
-    document.filterSeq = message.seq;
-    const plan = planFilter(message);
-    if (plan.kind === 'cleared') {
-      document.filterRows = undefined;
-      return undefined;
-    }
-    if (plan.kind === 'invalid') {
-      return plan.payload;
-    }
-    try {
-      let table = document.filterRows;
-      if (!table) {
-        const bytes = await vscode.workspace.fs.readFile(document.uri);
-        if (document.filterSeq !== message.seq) {
-          return undefined;
-        }
-        const loaded = await parquetRowsForFilter(bytes);
-        // Decoding can outlast a newer request, including a "cleared" one that
-        // already released the cache: don't re-fill it for a request nobody awaits.
-        if (document.filterSeq !== message.seq) {
-          return undefined;
-        }
-        if ('failedReason' in loaded) {
-          return filterPayload(message, loaded);
-        }
-        table = loaded;
-        if (fitsFilterCache(table)) {
-          document.filterRows = table;
-        }
-      }
-      return filterPayload(message, filterTable(table, plan.specs, getMaxRowsSetting()));
-    } catch (err) {
-      reportFilterFailure(err);
-      return filterPayload(message, { failedReason: FILTER_FAILED_REASON });
-    }
+    const session = this.sqlSession(document);
+    return message.result !== undefined
+      ? // A query result the engine keeps as a table, not the file's own rows.
+        session.resultFilter(message, getMaxRowsSetting())
+      : session.tableFilter(message, fileViewName(document.uri), getMaxRowsSetting());
   }
 
   /**
-   * Whole-file column statistics, computed when the webview first asks for
-   * them. The document keeps no bytes, so this re-reads the file; a file
-   * edited on disk since it was loaded therefore yields stats for its newer
-   * content. Public so an integration test can exercise it without a webview.
+   * Whole-file column statistics, computed by the engine when the webview first asks for them.
+   * A local file is read in place, so a file edited on disk since it was loaded yields stats for
+   * its newer content. Public so an integration test can exercise it without a webview.
    */
   public async handleGetStats(document: ParquetDocument, result?: number): Promise<StatsPayload> {
-    if (result !== undefined) {
-      return this.sqlSession(document).resultStats(result);
-    }
-    try {
-      return { stats: await parquetStats(await vscode.workspace.fs.readFile(document.uri)) };
-    } catch (err) {
-      reportStatsFailure(err);
-      return { stats: undefined };
-    }
+    const session = this.sqlSession(document);
+    return result !== undefined ? session.resultStats(result) : session.tableStats(fileViewName(document.uri));
   }
 
-  /** The document's SQL engine, created (not yet opened) on first use. */
+  /** The document's engine, created (not yet opened) on first use. */
   private sqlSession(document: ParquetDocument): QuerySession {
     document.sql ??= createFileQuerySession(document.uri, 'parquet');
     return document.sql;
@@ -251,19 +196,17 @@ export class ParquetEditorProvider
     await this.sqlSession(document).closeResult(seq);
   }
 
-  private async loadAndParseParquet(uri: vscode.Uri): Promise<ParquetParseOutcome> {
+  private async loadAndParseParquet(document: ParquetDocument): Promise<ParquetParseOutcome> {
     try {
-      // Binary format -- no TextDecoder step, bytes go straight to parseParquet.
-      const bytes = await vscode.workspace.fs.readFile(uri);
-      const outcome = await parseParquet(bytes, getMaxRowsSetting());
+      const table = await this.sqlSession(document).readTable(fileViewName(document.uri), getMaxRowsSetting());
+      if ('error' in table) {
+        return { success: false, errors: [{ type: 'ParquetError', code: 'ParseFailed', message: table.error }] };
+      }
       // The SQL box is offered next to the table (see `queryInfoFor`).
-      return outcome.success ? { ...outcome, ...queryInfoFor(uri, 'parquet') } : outcome;
+      return { success: true, data: table, errors: [], ...queryInfoFor(document.uri, 'parquet') };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      return {
-        success: false as const,
-        errors: [{ type: 'IOError', code: 'ReadFailed', message }],
-      };
+      return { success: false, errors: [{ type: 'ParquetError', code: 'ReadFailed', message }] };
     }
   }
 }

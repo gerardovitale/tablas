@@ -6,7 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **NULL is shown as NULL.** A NULL value in a database or a Parquet file, and an empty cell in a workbook, now shows a dimmed *NULL*, so it no longer looks the same as an empty string. Copying gives an empty cell, and the `=` (empty) filter still matches both.
+- **Values show the way the source's own tool prints them.** DuckDB and Parquet values read as `duckdb` prints them (`0.1` for a FLOAT, `1.0` for a whole DOUBLE, `3 days 04:00:00` for an INTERVAL, `infinity` for an infinite date, `{'a': 1}` for a STRUCT), SQLite values as `sqlite3` prints them (`1.0` for a whole REAL, a BLOB as `X'00FF41'`). Filters match that same text.
+- **Parquet files are read by DuckDB.** The table, its statistics and filters and the SQL panel now all use the bundled DuckDB, so ZSTD, GZIP, LZ4 and Brotli files open (only Snappy and uncompressed did), DECIMAL values are exact (`0.3`, not `0.30000000000000004`), timestamps keep their micro- and nanoseconds, DATE columns show a date (not a UTC timestamp), and INTERVAL, UUID and binary columns show their values instead of failing the whole file.
+- `.tsv` and `.tab` files open in the table viewer, as tab-separated.
+- A row of a CSV with more fields than the header now widens the table instead of losing the extra values, a shorter row is padded, and the note beside the row count says how many rows differ. Header names are shown as written: no longer trimmed, and duplicates are no longer renamed (`a`, `a_1`).
+- A line under the table says how a CSV was read: its delimiter and encoding.
+- An Excel column's number format (`0%`, `00000`) is shown beside its type, since the cells show the stored value (`0.5`, `501`).
+
 ### Fixed
+- An Excel formula whose result is `0` or `FALSE` now shows it instead of an empty cell.
+- SQLite integers beyond 2^53 are no longer rounded (`9007199254740993` showed as `9007199254740992`).
+- Leading, trailing and repeated spaces in a cell are now visible, and a tab or line break inside a value shows as `→` or `↵` instead of disappearing into a space.
+- A semicolon-separated CSV with decimal commas (`Café;1,5`) is split on the semicolon, instead of being read as one ragged comma-separated column.
+- A CSV that is not valid UTF-8 (Excel on Windows saves "CSV" as Windows-1252) shows its accented letters instead of `�`, and a UTF-16 CSV (Excel's "Unicode text") opens. The SQL panel reads the file with the same delimiter and encoding.
+- A blank line in a one-column CSV is kept as an empty value; a column named `__proto__` no longer shows `[object Object]` in every cell.
 - A DuckDB database with a `.db`, `.sqlite` or `.sqlite3` name (DuckDB's UI keeps its notebooks in `ui.db`; dbt-duckdb projects often use `dev.db`) now opens as DuckDB, with refresh and the SQL panel, instead of failing as "not a SQLite database". Database files are told apart by their first bytes, not their extension, so a SQLite file named `.duckdb` opens as SQLite too. A file that is neither now says what it looks like (a Parquet file, a ZIP archive, a text file, …).
 - A DuckDB file whose writer is still open now shows what it has committed: its `.wal` (write-ahead log) is read with the file. Before, the view showed the last checkpoint only, which for `ui.db` is almost nothing.
 - An empty `.db` file opens in the DuckDB viewer, so a database a build is about to write (`dbt build` on a `dev.db`) can be refreshed into instead of needing to be reopened.

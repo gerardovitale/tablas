@@ -5,7 +5,7 @@ import { XlsxEditorProvider } from './xlsxEditorProvider';
 import { registerDatabaseEditors } from './databaseEditors';
 import { registerDbtSupport } from './dbtCommands';
 import type { CsvParseOutcome } from './csvParser';
-import type { ParquetParseOutcome } from './parquetParser';
+import type { ParquetParseOutcome } from './parquetEditorProvider';
 import type { MultiTableParseOutcome } from './tableData';
 
 /** Public API returned from `activate()`, retrievable via `extension.exports`. */

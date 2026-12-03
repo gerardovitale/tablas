@@ -108,6 +108,58 @@ describe('openFileSqlEngine', () => {
       }
     });
 
+    it('reads with the delimiter and encoding the table view used', async () => {
+      const latin = await open({
+        format: 'csv',
+        fileName: 'fidelity-latin1.csv',
+        fsPath: fixture('fidelity-latin1.csv'),
+        csv: { delimiter: ',', encoding: 'windows-1252' },
+      });
+      const semicolon = await open({
+        format: 'csv',
+        fileName: 'fidelity-semicolon.csv',
+        fsPath: fixture('fidelity-semicolon.csv'),
+        csv: { delimiter: ';', encoding: 'utf-8' },
+      });
+      try {
+        assert.deepStrictEqual((await rowsOf(latin, 'select * from "fidelity-latin1"')).rows, [
+          ['José', 'São Paulo'],
+          ['Zoë', 'Köln'],
+        ]);
+        const data = await rowsOf(semicolon, 'select name, price from "fidelity-semicolon"');
+        assert.deepStrictEqual(data.rows, [['Café', '1,5'], ['Té', '2,25']]);
+      } finally {
+        latin.close();
+        semicolon.close();
+      }
+    });
+
+    it('reads a UTF-16 file of either byte order (DuckDB itself reads little-endian only)', async () => {
+      const text = '﻿id,name\n1,José\n2,Zoë\n';
+      const little = Buffer.from(text, 'utf16le');
+      const big = Buffer.from(little).swap16();
+      assert.deepStrictEqual([...big.subarray(0, 2)], [0xfe, 0xff]);
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-test-'));
+      const handles: DuckdbHandle[] = [];
+      try {
+        fs.writeFileSync(path.join(dir, 'le.csv'), little);
+        fs.writeFileSync(path.join(dir, 'be.csv'), big);
+        handles.push(
+          await open({ format: 'csv', fileName: 'le.csv', fsPath: path.join(dir, 'le.csv'), csv: { encoding: 'utf-16le' } }),
+          await open({ format: 'csv', fileName: 'be.csv', fsPath: path.join(dir, 'be.csv'), csv: { encoding: 'utf-16be' } }),
+          await open({ format: 'csv', fileName: 'be.csv', readBytes: async () => big, csv: { encoding: 'utf-16be' } })
+        );
+        for (const [handle, view] of [[handles[0], 'le'], [handles[1], 'be'], [handles[2], 'be']] as const) {
+          const data = await rowsOf(handle, `select id::varchar, name from ${view} order by id`);
+          assert.deepStrictEqual(data.headers, ['CAST(id AS VARCHAR)', 'name']);
+          assert.deepStrictEqual(data.rows, [['1', 'José'], ['2', 'Zoë']], view);
+        }
+      } finally {
+        handles.forEach((handle) => handle.close());
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('keeps a quoted, multi-line cell as one value', async () => {
       const handle = await openFixture('multiline.csv', 'csv');
       try {

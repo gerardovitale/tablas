@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import initSqlJs from 'sql.js';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { statsHooks, statsLimits, STATS_TOO_LARGE_REASON } from '../../src/columnStats';
@@ -9,7 +10,6 @@ import {
   readSqliteTable,
   sqliteTableFilter,
   sqliteTableStats,
-  stringifySqliteCell,
   type SqliteHandle,
 } from '../../src/sqliteParser';
 import {
@@ -74,12 +74,12 @@ describe('parseSqlite', () => {
       }
     });
 
-    it('stringifies INTEGER/TEXT/REAL columns without throwing', async () => {
+    it('shows INTEGER/TEXT/REAL columns as SQLite prints them (a whole REAL keeps its .0)', async () => {
       const result = await parseSqlite(await fixtureBytes('simple.db'));
       assert.strictEqual(result.success, true);
       if (result.success) {
         assert.deepStrictEqual(result.data.data.rows[0], ['1', 'Alice', '9.5', '1']);
-        assert.deepStrictEqual(result.data.data.rows[1], ['2', 'Bob', '4', '0']);
+        assert.deepStrictEqual(result.data.data.rows[1], ['2', 'Bob', '4.0', '0']);
       }
     });
   });
@@ -183,13 +183,13 @@ describe('parseSqlite', () => {
   });
 
   describe('nulls.db', () => {
-    it('renders null cells as empty string', async () => {
+    it('renders NULL cells as null, not the empty string', async () => {
       const result = await parseSqlite(await fixtureBytes('nulls.db'));
       assert.strictEqual(result.success, true);
       if (result.success) {
-        assert.strictEqual(result.data.data.rows[0][1], '');
-        assert.strictEqual(result.data.data.rows[1][0], '');
-        assert.strictEqual(result.data.data.rows[1][1], '');
+        assert.strictEqual(result.data.data.rows[0][1], null);
+        assert.strictEqual(result.data.data.rows[1][0], null);
+        assert.strictEqual(result.data.data.rows[1][1], null);
         assert.strictEqual(result.data.data.rows[2][1], 'x');
       }
     });
@@ -265,19 +265,40 @@ describe('openSqliteDatabase / listSqliteTables / readSqliteTable', () => {
   });
 });
 
-describe('stringifySqliteCell', () => {
-  it('renders null as empty string', () => {
-    assert.strictEqual(stringifySqliteCell(null), '');
+describe('cell text: what SQLite itself prints', () => {
+  async function tableWith(column: string, values: string[]) {
+    const SQL = await initSqlJs();
+    const db = new SQL.Database();
+    db.run(`CREATE TABLE t (v ${column})`);
+    for (const value of values) {
+      db.run(`INSERT INTO t VALUES (${value})`);
+    }
+    const bytes = db.export();
+    db.close();
+    return bytes;
+  }
+
+  it('prints REALs and INTEGERs exactly as CAST(.. AS TEXT) does, past 2^53 too', async () => {
+    const values = [
+      '0.1', '1.0', '-0.5', '1e300', '1e-7', '123456789.125', '0.30000000000000004', '1e15', '-0.0', '2.5e-308',
+      '9007199254740993', '-9223372036854775808', '9223372036854775807', '0',
+    ];
+    const bytes = await tableWith('', values);
+    const result = await parseSqlite(bytes);
+    assert.ok(result.success);
+    const SQL = await initSqlJs();
+    const db = new SQL.Database(bytes);
+    const expected = db.exec('SELECT CAST(v AS TEXT) FROM t')[0].values.map((row) => [row[0]]);
+    db.close();
+    assert.deepStrictEqual(result.data.data.rows, expected);
+    assert.strictEqual(result.data.data.rows[1][0], '1.0');
+    assert.strictEqual(result.data.data.rows[10][0], '9007199254740993');
   });
 
-  it('renders numbers and strings via String()', () => {
-    assert.strictEqual(stringifySqliteCell(9.5), '9.5');
-    assert.strictEqual(stringifySqliteCell(42), '42');
-    assert.strictEqual(stringifySqliteCell('hello'), 'hello');
-  });
-
-  it('renders a BLOB as a lowercase hex string', () => {
-    assert.strictEqual(stringifySqliteCell(new Uint8Array([0, 255, 16])), '00ff10');
+  it('shows a BLOB as X\'..\' and keeps NULL and text apart', async () => {
+    const result = await parseSqlite(await tableWith('', ["x'00ff10'", "x''", 'NULL', "''", "'00ff10'"]));
+    assert.ok(result.success);
+    assert.deepStrictEqual(result.data.data.rows, [["X'00FF10'"], ["X''"], [null], [''], ['00ff10']]);
   });
 });
 
@@ -569,7 +590,7 @@ describe('sqliteTableFilter', () => {
       const outcome = sqliteTableFilter(handle, 'items', specsOf([{ column: 1, text: 'e' }]), 100);
       assert.ok(!('failedReason' in outcome));
       const all = readSqliteTable(handle, 'items').rows;
-      assert.deepStrictEqual(outcome.rows, all.filter((row) => row[1].toLowerCase().includes('e')));
+      assert.deepStrictEqual(outcome.rows, all.filter((row) => (row[1] ?? '').toLowerCase().includes('e')));
     }));
 
   it('can be run repeatedly on one handle with different filters', () =>

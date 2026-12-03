@@ -49,6 +49,7 @@ import { describeSniffedFormat, looksLikeSuffix, sniffFormat } from './formatSni
 import { quoteIdentifierIfNeeded } from './sqlNames';
 import {
   clampMaxRows,
+  type Cell,
   MAIN_SCHEMA,
   type ColumnKind,
   type ColumnStats,
@@ -137,18 +138,33 @@ function quoteIdentifier(name: string): string {
 }
 
 /**
- * Stringify one cell read via `getRowsJson()` into the string-only shape the
- * webview renders. DuckDB's own `JsonDuckDBValueConverter` (used internally
- * by `getRowsJson()`) already reduces every type to a JSON-safe value:
- * BIGINT/HUGEINT/DECIMAL/DATE/TIMESTAMP/UUID/BLOB/etc. all come through as
- * `string`, booleans/most integers/floats as `number`/`boolean`, and
- * LIST/STRUCT/MAP/ARRAY/UNION as nested JSON arrays/objects -- only the
- * latter need any handling here, since `ParsedTable`'s cells are
- * string-only.
+ * Reads `from` (a quoted table, or `table AS s(..) WHERE ..`) as the text DuckDB itself prints
+ * for each value: every column cast to VARCHAR in SQL, the same text the `duckdb` CLI shows
+ * (`0.1` for a FLOAT, `1.0` for a whole DOUBLE, `3 days 04:00:00` for an INTERVAL, `infinity`
+ * for an infinite DATE, `{k=1}` for a MAP). NULL stays `null`. Column *names* must come from an
+ * uncast query: `COLUMNS(*)` renames duplicate names (`a`, `a_1`).
  */
-export function stringifyDuckdbCell(value: Json): string {
+async function readTextRows(
+  handle: DuckdbHandle,
+  from: string,
+  limit: number | undefined,
+  params?: Array<string | number>,
+  types?: DuckDBType[]
+): Promise<Cell[][]> {
+  const sql = `SELECT COLUMNS(*)::VARCHAR FROM ${from}${limit !== undefined && Number.isFinite(limit) ? ` LIMIT ${limit}` : ''}`;
+  const reader = await handle.connection.runAndReadAll(sql, params, types);
+  return reader.getRowsJson().map((row) => row.map((value) => (value === null ? null : String(value))));
+}
+
+/**
+ * One cell read via `getRowsJson()`, for the one path that has no table to read text from (a
+ * query result whose types could not be saved as a table). node-api's JSON converter is close to
+ * DuckDB's text but not equal (`0.10000000149011612` for a FLOAT, an INTERVAL as JSON), which is
+ * why every other path goes through `readTextRows`.
+ */
+export function stringifyDuckdbCell(value: Json): Cell {
   if (value === null) {
-    return '';
+    return null;
   }
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return String(value);
@@ -727,24 +743,11 @@ function statsFor(
 const COMPARE_SQL: Record<CompareOp, string> = { gt: '>', gte: '>=', lt: '<', lte: '<=' };
 
 /**
- * SQL for a cell's text, matching what the table shows. Whole-number
- * FLOAT/DOUBLE values are printed without ".0" (DuckDB's CAST prints "10.0",
- * the table shows "10"), so `=10` finds them. Known remaining differences,
- * where DuckDB's own text form is used: non-whole FLOAT (32-bit) values, and
- * nested (LIST/STRUCT/MAP) and BLOB columns; DOUBLEs of magnitude >= 1e15 or
- * < 1e-6 (DuckDB prints `1e+15`, JS prints `1000000000000000`). Numeric
- * comparisons are not affected. Also unlike JS, SQL `trim()` strips only
+ * SQL for a cell's text: exactly what the table shows, since the table reads every value
+ * through the same CAST (`readTextRows`), with NULL as ''. Unlike JS, SQL `trim()` strips only
  * spaces, so tab/newline/NBSP padding is not treated as blank.
  */
-function filterTextExpr(column: string, typeId: DuckDBTypeId): string {
-  if (typeId === DuckDBTypeId.FLOAT || typeId === DuckDBTypeId.DOUBLE) {
-    const x = `CAST(${column} AS DOUBLE)`;
-    return (
-      `CASE WHEN ${column} IS NULL THEN '' ` +
-      `WHEN isfinite(${x}) AND ${x} = floor(${x}) AND abs(${x}) < 1e15 THEN CAST(CAST(${x} AS BIGINT) AS VARCHAR) ` +
-      `ELSE CAST(${column} AS VARCHAR) END`
-    );
-  }
+function filterTextExpr(column: string): string {
   return `COALESCE(CAST(${column} AS VARCHAR), '')`;
 }
 
@@ -760,7 +763,7 @@ function filterPredicateSql(
   types: DuckDBType[]
 ): string {
   const column = `c${spec.column}`;
-  const text = filterTextExpr(column, typeId);
+  const text = filterTextExpr(column);
   const { op, value } = spec.filter;
   switch (op) {
     case 'contains':
@@ -895,13 +898,7 @@ function filterFor(
       if (matchCount === 0) {
         return { rows: [], matchCount };
       }
-      const limit = clampMaxRows(maxRows);
-      const rowsReader = await handle.connection.runAndReadAll(
-        `SELECT * FROM ${from}${limit !== undefined && Number.isFinite(limit) ? ` LIMIT ${limit}` : ''}`,
-        params,
-        types
-      );
-      return { rows: rowsReader.getRowsJson().map((row) => row.map(stringifyDuckdbCell)), matchCount };
+      return { rows: await readTextRows(handle, from, clampMaxRows(maxRows), params, types), matchCount };
     } catch (err) {
       if (timedOut) {
         return { failedReason: FILTER_TIMED_OUT_REASON };
@@ -913,6 +910,12 @@ function filterFor(
     }
   });
 }
+
+/** How a query's display rows are read back from its result table (mutable so a test can make it fail). */
+export const queryHooks = {
+  readResultRows: (handle: DuckdbHandle, quotedTable: string, maxRows: number): Promise<Cell[][]> =>
+    readTextRows(handle, quotedTable, maxRows),
+};
 
 /** Limits for the read-only SQL box (mutable so tests can drive the timeout and length paths). */
 export const queryLimits = {
@@ -972,12 +975,12 @@ function resultColumnDefinitions(types: readonly DuckDBType[]): string {
 }
 
 /**
- * Keeps the rows of a finished stream as a new TEMP table and makes it the
- * handle's current result (the previous one is dropped only after this one
- * exists, so a failure here leaves the old result usable). `chunks` hold at most
- * `limit` rows once trimmed. Returns the registered table, or `undefined` when no
- * table could be made (a type whose `toString()` is not valid DDL): the caller
- * then shows the rows without statistics or filters.
+ * Keeps the rows of a finished stream as a new TEMP table, not yet the handle's
+ * current result (`registerResult` does that once its rows were read back, so a
+ * failure on the way leaves the old result usable). `chunks` hold at most `limit`
+ * rows once trimmed. Returns the table, or `undefined` when no table could be made
+ * (a type whose `toString()` is not valid DDL): the caller then shows the rows
+ * without statistics or filters.
  */
 async function materializeResult(
   handle: DuckdbHandle,
@@ -1005,13 +1008,16 @@ async function materializeResult(
     await handle.connection.run(`DROP TABLE IF EXISTS ${quoted}`).catch(() => undefined);
     return undefined;
   }
+  return { seq, sqlName, quoted };
+}
+
+/** Makes `table` the handle's current result and drops the one it replaces. Never throws. */
+async function registerResult(handle: DuckdbHandle, table: ResultTable): Promise<void> {
   const previous = resultTables.get(handle);
-  const created: ResultTable = { seq, sqlName, quoted };
-  resultTables.set(handle, created);
+  resultTables.set(handle, table);
   if (previous) {
     await handle.connection.run(`DROP TABLE IF EXISTS ${previous.quoted}`).catch(() => undefined);
   }
-  return created;
 }
 
 /**
@@ -1215,20 +1221,37 @@ export function duckdbRunQuery(
         chunks = trimChunksTo(chunks, total, cap);
         total = cap;
       }
-      const rows: string[][] = [];
-      for (const chunk of chunks) {
-        if (rows.length >= maxRows) {
-          break;
+      // Kept as a table so the table-keyed protocol (statistics, filters) can serve it, and read
+      // back from it as DuckDB's own text, like a table of the file.
+      let table = headers.length > 0 ? await materializeResult(handle, options.resultSeq ?? 0, types, chunks) : undefined;
+      let rows: Cell[][] | undefined;
+      if (table !== undefined) {
+        try {
+          rows = await queryHooks.readResultRows(handle, table.quoted, maxRows);
+          await registerResult(handle, table);
+        } catch {
+          // The read-back failed (the time limit's interrupt can land here): the query itself
+          // finished, so show its rows from the chunks below, as a result without a table, and
+          // keep the previous result as it was.
+          await handle.connection.run(`DROP TABLE IF EXISTS ${table.quoted}`).catch(() => undefined);
+          table = undefined;
+          rows = undefined;
         }
-        for (const row of chunk.convertRows(JsonDuckDBValueConverter)) {
+      }
+      if (rows === undefined) {
+        rows = [];
+        for (const chunk of chunks) {
           if (rows.length >= maxRows) {
             break;
           }
-          rows.push(row.map(stringifyDuckdbCell));
+          for (const row of chunk.convertRows(JsonDuckDBValueConverter)) {
+            if (rows.length >= maxRows) {
+              break;
+            }
+            rows.push(row.map(stringifyDuckdbCell));
+          }
         }
       }
-      // Kept as a table so the table-keyed protocol (statistics, filters) can serve it.
-      const table = headers.length > 0 ? await materializeResult(handle, options.resultSeq ?? 0, types, chunks) : undefined;
       return {
         data: {
           headers,
@@ -1275,11 +1298,8 @@ export function readDuckdbTable(
     const countReader = await handle.connection.runAndReadAll(`SELECT COUNT(*) FROM ${quoted}`);
     const totalRowCount = Number(countReader.getRowsJson()[0]?.[0] ?? 0);
 
-    const selectSql =
-      maxRows != null ? `SELECT * FROM ${quoted} LIMIT ${maxRows}` : `SELECT * FROM ${quoted}`;
-    const reader = await handle.connection.runAndReadAll(selectSql);
-    const headers = reader.columnNames();
-    const rows = reader.getRowsJson().map((row) => row.map(stringifyDuckdbCell));
+    const headers = (await handle.connection.runAndReadAll(`SELECT * FROM ${quoted} LIMIT 0`)).columnNames();
+    const rows = await readTextRows(handle, quoted, maxRows);
 
     return {
       headers,

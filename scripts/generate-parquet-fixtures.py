@@ -20,10 +20,9 @@ import pyarrow.parquet as pq
 
 FIXTURES_DIR = os.path.join(os.path.dirname(__file__), '..', 'test', 'fixtures')
 
-# Compression is pinned explicitly to snappy (rather than relying on
-# pyarrow's default) since that's the one compressed codec hyparquet's
-# built-in decompression supports without the separate, WASM-based
-# hyparquet-compressors package -- see src/parquetParser.ts.
+# Compression is pinned to snappy so the bytes of these fixtures stay as they
+# were; Parquet is read by DuckDB, which reads every codec (see
+# unsupported-codec.parquet below and fidelity*.parquet).
 COMPRESSION = 'snappy'
 
 
@@ -113,8 +112,8 @@ def main():
     }))
 
     # unsupported-codec.parquet -- gzip-compressed, deliberately NOT written
-    # via write() (which pins snappy): hyparquet only decompresses
-    # UNCOMPRESSED/Snappy, so this exercises parseParquet's error path.
+    # via write() (which pins snappy). The name is historical: the earlier
+    # reader (hyparquet) only decompressed UNCOMPRESSED/Snappy; DuckDB reads it.
     gzip_path = os.path.join(FIXTURES_DIR, 'unsupported-codec.parquet')
     pq.write_table(pa.table({'x': pa.array([1, 2, 3], type=pa.int64())}), gzip_path, compression='gzip')
     print(f'wrote {gzip_path}')

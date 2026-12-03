@@ -4,13 +4,15 @@ import * as path from 'path';
 import { DuckDBInstance, version } from '@duckdb/node-api';
 import { DUCKDB_INSTANCE_SETTINGS, tempCopyName, type DuckdbHandle } from './duckdbParser';
 import { quoteIdentifier, viewNameForFile } from './sqlNames';
+import type { TextEncodingName } from './textDecode';
 
 /**
- * The SQL engine behind a Parquet or CSV file: an in-memory DuckDB with the file exposed as a
- * view named after it (`sales_2024.parquet` -> `select * from sales_2024`). The file's normal
- * table view still comes from hyparquet/PapaParse; DuckDB is only what the SQL box queries, so
- * the same statement guard, limits, result tables, statistics and filters apply as for a DuckDB
- * file (everything in `duckdbParser.ts` takes the handle this returns).
+ * The DuckDB engine behind a Parquet or CSV file: an in-memory DuckDB with the file exposed as a
+ * view named after it (`sales_2024.parquet` -> `select * from sales_2024`). For a Parquet file it
+ * is the only reader (grid, statistics, filters, SQL box); for a CSV the grid still comes from
+ * PapaParse and DuckDB is only what the SQL box queries. Either way the same statement guard,
+ * limits, result tables, statistics and filters apply as for a DuckDB file (everything in
+ * `duckdbParser.ts` takes the handle this returns).
  *
  * A local file is read *in place* (`read_parquet('<path>')`): no copy, so a multi-GB file costs
  * nothing until it is queried, and each query sees the file as it is then, as the table view's
@@ -31,6 +33,47 @@ export interface FileSqlSource {
   fsPath?: string;
   /** Its bytes, for a source without a local path (called once, when the engine opens). */
   readBytes?: () => Promise<Uint8Array>;
+  /** A CSV's delimiter and encoding as the table view read them, so DuckDB reads the same columns. */
+  csv?: CsvReadOptions;
+}
+
+export interface CsvReadOptions {
+  delimiter?: string;
+  encoding?: TextEncodingName;
+}
+
+/**
+ * DuckDB's name for an encoding (`read_csv` knows UTF-8, UTF-16 and Latin-1 without an
+ * extension). Windows-1252 is read as Latin-1, which differs only in 0x80-0x9F (`€`, curly quotes).
+ * DuckDB's `utf-16` is little-endian only, so a big-endian file is first copied byte-swapped
+ * (`swapUtf16Bytes`).
+ */
+function duckdbEncoding(encoding: TextEncodingName): string | undefined {
+  switch (encoding) {
+    case 'utf-8':
+      return undefined;
+    case 'utf-16le':
+    case 'utf-16be':
+      return 'utf-16';
+    case 'windows-1252':
+      return 'latin-1';
+  }
+}
+
+/**
+ * UTF-16 big-endian bytes as little-endian (byte-order mark included: FE FF becomes FF FE), for
+ * DuckDB's little-endian-only `utf-16`. A trailing odd byte is kept as is.
+ */
+export function swapUtf16Bytes(bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(bytes.length);
+  for (let i = 0; i + 1 < bytes.length; i += 2) {
+    out[i] = bytes[i + 1];
+    out[i + 1] = bytes[i];
+  }
+  if (bytes.length % 2 === 1) {
+    out[bytes.length - 1] = bytes[bytes.length - 1];
+  }
+  return out;
 }
 
 /** What `openFileSqlEngine` returns besides a handle: why it could not open, as text for the user. */
@@ -41,12 +84,24 @@ export interface FileSqlError {
 /** Characters DuckDB expands in a path (`*.parquet`, `data_[0-9].csv`, `{a,b}`), so such a path is copied instead. */
 const GLOB_CHARACTERS = /[*?[\]{}]/;
 
+const sqlString = (text: string): string => `'${text.replace(/'/g, "''")}'`;
+
 /** The `FROM` source of the view: how DuckDB reads the file. */
-function readerSql(format: FileSqlFormat, filePath: string): string {
-  const literal = `'${filePath.replace(/'/g, "''")}'`;
+function readerSql(format: FileSqlFormat, filePath: string, csv: CsvReadOptions = {}): string {
+  const literal = sqlString(filePath);
+  if (format === 'parquet') {
+    return `read_parquet(${literal})`;
+  }
   // header = true: PapaParse (the table view) always takes the first row as the header, so the
-  // sniffer must not decide otherwise. Types are detected (an `id` column is a number to `sum()`).
-  return format === 'parquet' ? `read_parquet(${literal})` : `read_csv(${literal}, header = true)`;
+  // sniffer must not decide otherwise; the delimiter and encoding are the ones the table used.
+  // Types are detected (an `id` column is a number to `sum()`).
+  const encoding = csv.encoding && duckdbEncoding(csv.encoding);
+  return (
+    `read_csv(${literal}, header = true` +
+    (csv.delimiter ? `, delim = ${sqlString(csv.delimiter)}` : '') +
+    (encoding ? `, encoding = ${sqlString(encoding)}` : '') +
+    ')'
+  );
 }
 
 /**
@@ -74,7 +129,17 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
   try {
     // Private (0700) and per open: spill files and any copy of the source stay out of reach of other local users.
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-sql-'));
-    if (source.fsPath !== undefined && !GLOB_CHARACTERS.test(source.fsPath)) {
+    if (source.format === 'csv' && source.csv?.encoding === 'utf-16be') {
+      // DuckDB reads UTF-16 little-endian only: query a byte-swapped copy. The table view has
+      // already decoded the whole file in memory, so reading it once more here is no new cost.
+      const bytes =
+        source.fsPath !== undefined ? fs.readFileSync(source.fsPath) : source.readBytes ? await source.readBytes() : undefined;
+      if (bytes === undefined) {
+        return fail(new Error('The file has no path or contents to query.'));
+      }
+      filePath = path.join(tempDir, tempCopyName(source.fileName));
+      fs.writeFileSync(filePath, swapUtf16Bytes(bytes), { mode: 0o600 });
+    } else if (source.fsPath !== undefined && !GLOB_CHARACTERS.test(source.fsPath)) {
       filePath = source.fsPath;
     } else if (source.fsPath !== undefined) {
       // A local path with glob characters: copy it on disk (a name DuckDB reads literally), never
@@ -123,7 +188,7 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
       await connection.run(`SET temp_directory = '${(tempDir as string).replace(/'/g, "''")}'`);
       await connection.run(`SET TimeZone = 'UTC'`);
       await connection.run(
-        `CREATE VIEW ${quoteIdentifier(viewNameForFile(source.fileName))} AS SELECT * FROM ${readerSql(source.format, filePath)}`
+        `CREATE VIEW ${quoteIdentifier(viewNameForFile(source.fileName))} AS SELECT * FROM ${readerSql(source.format, filePath, source.csv)}`
       );
     } catch (err) {
       handle.close();
@@ -146,7 +211,8 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
  * reader is stricter than PapaParse (ragged rows, other encodings, odd delimiters).
  */
 function describeOpenFailure(err: unknown, format: FileSqlFormat): string {
-  const raw = err instanceof Error ? err.message : String(err);
+  // DuckDB appends the statement it was running (`LINE 1: CREATE VIEW ...`), which is ours, not the user's.
+  const raw = (err instanceof Error ? err.message : String(err)).replace(/\n+LINE \d+:[\s\S]*$/, '');
   const hint =
     format === 'csv'
       ? '\n\nThe table view reads CSV more leniently than DuckDB does (rows of different lengths, other encodings, unusual delimiters).'

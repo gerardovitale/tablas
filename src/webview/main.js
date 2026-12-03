@@ -116,15 +116,15 @@
    *          coverNote: string | undefined, models: ColumnModel[] | undefined,
    *          skippedReason: string | undefined,
    *          stats: 'idle' | 'pending' | 'ready' | 'skipped' | 'failed',
-   *          originalRows: string[][], baseStatsText: string,
+   *          originalRows: Array<Array<string | null>>, baseStatsText: string,
    *          filterInputs: HTMLInputElement[], clearButton: HTMLButtonElement,
    *          filterSeq: number, filterTimer: number | undefined,
    *          pendingScroll?: { top: number, left: number },
    *          rowsHidden?: boolean, statsSeq?: number,
    *          resultSeq?: number, isResult?: boolean,
    *          rowHeight?: number, scrollQueued?: boolean,
-   *          shownRows?: string[][], sel?: Selection, selectionEl?: HTMLElement,
-   *          win?: { rows: string[][], rowHeight: number, start: number, end: number, top: HTMLElement, bottom: HTMLElement },
+   *          shownRows?: Array<Array<string | null>>, sel?: Selection, selectionEl?: HTMLElement,
+   *          win?: { rows: Array<Array<string | null>>, rowHeight: number, start: number, end: number, top: HTMLElement, bottom: HTMLElement },
    *          descriptions: Array<string | undefined>,
    *          filter: 'none' | 'pending' | 'active' | 'invalid' | 'failed' } | undefined}
    */
@@ -1119,7 +1119,7 @@
             seen.add(key);
           }
           cells++;
-          const text = (row[c] === undefined ? '' : row[c]).trim();
+          const text = (row[c] == null ? '' : row[c]).trim();
           if (text === '') { continue; }
           nonEmpty++;
           const n = NUMERIC_CELL.test(text) ? Number(text) : NaN;
@@ -1136,6 +1136,33 @@
     const label = `${cells.toLocaleString()} cells selected`;
     if (!numeric || nonEmpty === 0) { return label; }
     return `${label} · Sum ${formatNumber(sum)} · Avg ${formatNumber(sum / nonEmpty)} · Min ${formatNumber(min)} · Max ${formatNumber(max)}`;
+  }
+
+  /** Longest tooltip a cell gets: a multi-megabyte value must not become a tooltip. */
+  const MAX_CELL_TITLE = 2000;
+
+  /**
+   * A cell's text, exactly: the cell keeps spaces (`white-space: pre`), and each tab or line
+   * break is drawn as a dim glyph (`→`, `↵`) so the row stays one line and the character is
+   * still visible. Text nodes and `textContent` only.
+   * @param {HTMLElement} td
+   * @param {string} text
+   */
+  function appendCellText(td, text) {
+    if (!/[\t\r\n]/.test(text)) {
+      td.textContent = text;
+      return;
+    }
+    for (const part of text.split(/(\r\n|\r|\n|\t)/)) {
+      if (part === '') { continue; }
+      if (part === '\t' || part === '\n' || part === '\r' || part === '\r\n') {
+        const glyph = el('span', { class: 'ctrl', 'aria-hidden': 'true' });
+        glyph.textContent = part === '\t' ? '→' : '↵';
+        td.appendChild(glyph);
+      } else {
+        td.appendChild(document.createTextNode(part));
+      }
+    }
   }
 
   /** One cell as a spreadsheet pastes it: quoted when it holds a tab, a line break or a quote. @param {string} text */
@@ -1161,7 +1188,7 @@
       for (let r = g.r0; r <= g.r1; r++) {
         const row = shown[r] || [];
         const cells = [];
-        for (let c = g.c0; c <= g.c1; c++) { cells.push(tsvCell(row[c] === undefined ? '' : row[c])); }
+        for (let c = g.c0; c <= g.c1; c++) { cells.push(tsvCell(row[c] == null ? '' : row[c])); }
         lines.push(cells.join('\t'));
       }
       return lines.join('\n');
@@ -1190,7 +1217,7 @@
    * re-renders: the header, the profile strips and the focused filter input
    * stay exactly as they are.
    * @param {HTMLElement} tbody
-   * @param {string[][]} rows
+   * @param {Array<Array<string | null>>} rows
    */
   function renderRows(tbody, rows) {
     tbody.textContent = '';
@@ -1201,7 +1228,7 @@
    * The <tr>s for rows [start, end), numbered by their index in `rows` (so a window
    * starting at row 5000 still counts from 5001). Odd-numbered rows are `alt` for the
    * zebra stripes, which `:nth-child` cannot do once spacer rows shift the parity.
-   * @param {string[][]} rows
+   * @param {Array<Array<string | null>>} rows
    * @param {number} start
    * @param {number} end
    */
@@ -1217,8 +1244,15 @@
 
       for (const cell of rows[i]) {
         const td = el('td');
-        td.textContent = cell;
-        td.title = cell;
+        if (cell === null) {
+          // NULL, unlike an empty string: the word is drawn by CSS (`td.is-null::before`), so the
+          // cell holds no text and copy and filters see the data, not the label.
+          td.className = 'is-null';
+          td.title = 'NULL';
+        } else {
+          appendCellText(td, cell);
+          td.title = cell.length > MAX_CELL_TITLE ? cell.slice(0, MAX_CELL_TITLE) + '…' : cell;
+        }
         tr.appendChild(td);
       }
       fragment.appendChild(tr);
@@ -1231,7 +1265,7 @@
    * (see VIRTUALIZE_ABOVE_ROWS). Without layout (a hidden panel, or a test DOM) one row's
    * height cannot be measured, and the whole table is drawn as before.
    * @param {NonNullable<typeof currentView>} view
-   * @param {string[][]} rows
+   * @param {Array<Array<string | null>>} rows
    */
   function showRows(view, rows) {
     view.win = undefined;
@@ -1505,8 +1539,13 @@
       if (!event.altKey) { return; }
       const cell = /** @type {Element} */ (event.target).closest('td');
       if (!cell || cell.classList.contains('row-num') || cell.classList.contains('spacer-cell')) { return; }
-      const input = view.filterInputs[/** @type {HTMLTableCellElement} */ (cell).cellIndex - 1]; // minus the row-number gutter
-      const text = cell.textContent || '';
+      const column = /** @type {HTMLTableCellElement} */ (cell).cellIndex - 1; // minus the row-number gutter
+      const input = view.filterInputs[column];
+      // The value from the data, not the DOM (which draws NULL with CSS and tabs/line breaks as
+      // glyphs). NULL becomes "=", which matches NULL and empty cells alike.
+      const row = view.shownRows && view.shownRows[rowIndexOf(cell.parentElement)];
+      const raw = row ? row[column] : undefined;
+      const text = raw == null ? '' : raw;
       const value = '=' + text;
       // A one-line box can't hold a line break, the host rejects over-long text,
       // and it trims the box: trailing spaces would turn "=abc " into "=abc",
@@ -1528,7 +1567,7 @@
    * Empty data likewise only appends a message (via appendMessage, not
    * showMessage) rather than clearing -- otherwise selecting a table/view
    * with zero columns would wipe out the selector that was just rendered.
-   * @param {{ headers: string[], rows: string[][], rowCount: number, columnCount: number, totalRowCount?: number }} data
+   * @param {{ headers: string[], rows: Array<Array<string | null>>, rowCount: number, columnCount: number, totalRowCount?: number, sourceNote?: string }} data
    * @param {string=} tableName the selected table/sheet of a multi-table source; undefined for CSV/Parquet
    * @param {string=} tableError why reading `tableName` failed; shown instead of the table
    * @param {{ host?: HTMLElement, result?: { truncated: boolean, seq?: number, capped?: boolean }, columnDescriptions?: Record<string, string>, deferStats?: boolean }=} opts
@@ -1588,6 +1627,13 @@
 
     const statusEl = renderStatsStatus();
     statsHeader.appendChild(statusEl);
+    // How the source was read (a CSV's delimiter and encoding, ragged rows): beside the bar, not in it.
+    if (data.sourceNote) {
+      const note = el('span', { class: 'source-note' });
+      note.textContent = data.sourceNote;
+      note.title = data.sourceNote;
+      statsHeader.appendChild(note);
+    }
     // Beside the stats bar, not in it (the bar's text is asserted exactly): what is selected.
     const selectionEl = el('span', { class: 'selection-summary' });
     selectionEl.hidden = true;

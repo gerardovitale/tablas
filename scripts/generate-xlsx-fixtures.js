@@ -29,7 +29,39 @@ async function write(name, build) {
   console.log(`wrote ${filePath}`);
 }
 
+// fidelity.xlsx -- stored values a viewer can get wrong: formulas whose cached
+// result is 0 or FALSE, an empty-string cell next to a missing one, padding and
+// control characters, a number with a text-like format (zip code), a percent.
+// fidelity-1904.xlsx -- the same date in a workbook on the 1904 date system
+// (Excel for Mac's old default), where serial 0 is 1904-01-01. Write only these with:
+//
+//     node scripts/generate-xlsx-fixtures.js fidelity
+async function writeFidelity() {
+  await write('fidelity.xlsx', async (workbook) => {
+    const sheet = workbook.addWorksheet('values');
+    sheet.addRow(['id', 'formula', 'txt', 'zip', 'pct', 'num']);
+    sheet.addRow([1, { formula: '1-1', result: 0 }, 'plain', 501, 0.5, 0.30000000000000004]);
+    sheet.addRow([2, { formula: '1>2', result: false }, '', null, null, 1e21]);
+    sheet.addRow([3, { formula: '1<2', result: true }, null, null, null, -0]);
+    sheet.addRow([4, null, '  pad  ', null, null, null]);
+    sheet.addRow([5, null, 'line1\nline2\ttab', null, null, null]);
+    sheet.getCell('D2').numFmt = '00000';
+    sheet.getCell('E2').numFmt = '0%';
+  });
+  await write('fidelity-1904.xlsx', async (workbook) => {
+    workbook.properties.date1904 = true;
+    const sheet = workbook.addWorksheet('dates');
+    sheet.addRow(['d']);
+    sheet.addRow([new Date(Date.UTC(2024, 0, 2))]);
+    sheet.getCell('A2').numFmt = 'yyyy-mm-dd';
+  });
+}
+
 async function main() {
+  if (process.argv[2] === 'fidelity') {
+    await writeFidelity();
+    return;
+  }
   // simple.xlsx -- mixed types mirroring simple.csv/simple.parquet/simple.db's
   // shape, so readXlsxSheet/stringifyXlsxCell get real coverage of numbers,
   // strings, and booleans.

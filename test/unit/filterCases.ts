@@ -57,6 +57,6 @@ export const FILTER_CASES: FilterCase[] = [
 ];
 
 /** The first cell (`id`) of every row, as numbers. */
-export function idsOf(rows: readonly string[][]): number[] {
+export function idsOf(rows: readonly (string | null)[][]): number[] {
   return rows.map((row) => Number(row[0]));
 }

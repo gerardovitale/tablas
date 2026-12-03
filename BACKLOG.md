@@ -30,14 +30,6 @@ Progress: 2026-12-01, Windows with WSL2 (a WSL window, so the **linux-x64** buil
 
 These come from the code review of the column-filtering work. The feature itself is shipped (see `CLAUDE.md`, "Column filtering"); everything below is a gap in it.
 
-### F-4 · Parquet filtering decodes the whole file in one call · P2 · M
-
-`parquetRowsForFilter` goes through `parseParquet`, which holds all row objects plus the full `string[][]` at once, up to the 20M-cell cap. It also parses the footer twice. `parquetStats` avoids this by decoding one row group at a time and yielding between groups.
-
-Acceptance:
-- Decode per row group, stringify each group as it is read, yield between groups, and parse the footer once.
-- Measure peak memory on a generated multi-million-cell file before and after.
-
 ### F-5 · XLSX filtering allocates empty cells for sparse sheets · P2 · S
 
 `xlsxRowsForFilter` reuses `readXlsxSheet`, which uses `getRow`/`getCell`. Those create an empty Row/Cell for every gap, and they stay on the retained `Workbook` for the document's lifetime. The stats code uses `findRow`/`findCell` for exactly this reason.
@@ -55,15 +47,12 @@ Acceptance:
 - Results are identical, and the parity and differential tests stay green.
 - Measure on a large table.
 
-### F-8 · Share one `handleFilter` body between CSV and Parquet · P3 · M
-
-The two providers have about 40 near-identical lines (plan, seq check, cache, read) and identical document fields. Extract `runCachedStringFilter(document, message, loadRows)` into `src/filter.ts`, which has no `vscode` import. As a bonus, the Parquet "clear overtook a decode" race could then be a plain unit test instead of the current integration test, which patches the `parquetRowsForFilter` export.
-
 ### F-9 · SQL and JS text differences in DuckDB filters · P3 · S · decide fix or keep documented
 
 Documented in `CLAUDE.md`, not fixed:
 - SQL `trim()` strips only spaces, so tab, newline or NBSP padding is not treated as blank.
-- DOUBLEs with magnitude of at least 1e15, or under 1e-6, print in exponent form (`1e+15`, `1e-07`), so an exact `=` on them misses.
+
+(The table now shows DuckDB's own text for every value, so the exponent-form difference is gone: `=1e+15` matches what the cell shows.)
 
 ### F-10 · Row numbers in a filtered view restart at 1 · P3 · S
 
@@ -75,11 +64,11 @@ The filter box is trimmed, so `=abc ` becomes `=abc`. Alt+click now skips such c
 
 ### F-13 · Month and datetime operands compare as plain strings · P3 · S
 
-Only an exact `YYYY-MM-DD` operand gets the day-precision compare. Any other operand that is not a number (`>=2024-03`, `>=2024-01-15 10:30`) still compares the whole cell text by code unit. So a time operand sees the `T` of Parquet's `2024-01-15T10:30:00.000Z` and DuckDB's space as different separators, and the `.000Z` suffix sorts after a bare time.
+Only an exact `YYYY-MM-DD` operand gets the day-precision compare. Any other operand that is not a number (`>=2024-03`, `>=2024-01-15 10:30`) still compares the whole cell text by code unit. So a time operand sees the `T` of an ISO text (a CSV's `2024-01-15T10:30:00`) and DuckDB's space as different separators.
 
 Related gaps found in the F-1 code review, decide together with this one:
-- `=` and `!=` on a DATE/TIMESTAMP column still match the displayed text exactly, so `=2024-01-01` finds 2 rows in CSV and DuckDB but 0 in Parquet (`2024-01-01T00:00:00.000Z`), and finds nothing on a TIMESTAMP column. This follows the "a filter matches what the table shows" rule, but no `FILTER_CASES` entry covers it, and `<=d AND >=d` disagrees with `=d`.
-- The day rule reads the displayed wall-clock text, so `2024-01-01T23:30:00-05:00` compares as 2024-01-01, DuckDB TIMESTAMPTZ follows the session timezone, and Parquet uses UTC.
+- `=` and `!=` on a DATE/TIMESTAMP column still match the displayed text exactly, so `=2024-01-01` finds 2 rows on a DATE column but nothing on a TIMESTAMP column. This follows the "a filter matches what the table shows" rule, but no `FILTER_CASES` entry covers it, and `<=d AND >=d` disagrees with `=d`.
+- The day rule reads the displayed wall-clock text, so `2024-01-01T23:30:00-05:00` compares as 2024-01-01, DuckDB TIMESTAMPTZ follows the session timezone (the host's for a DuckDB file, UTC for a Parquet file).
 - A padded cell such as ` 2024-01-15` never takes part in a date compare, while number compares trim. The prefix test is untrimmed on purpose, since SQL `trim()` strips only spaces; left-trimming spaces in both engines would fix it.
 - `filter.ts` now has its own ISO-day regexes next to the stricter `DATE_RE` in `columnStats.ts`. Consider sharing one grammar.
 
@@ -210,9 +199,29 @@ Click a header to sort asc, desc, then off. The biggest gap against DataGrip and
 
 Acceptance:
 - Protocol: the `filter` request gains an optional `sort: {column, dir}` (or a sibling `sort` message) so sort and filters compose; the reply keeps `seq`/`table` echo rules and the first `tablas.maxRows` rows of the sorted, filtered set. Clearing the sort restores the original order locally.
-- Engines: CSV/Parquet/XLSX sort the cached string rows with a comparator that treats numeric text as numbers (same grammar as `NUMBER_PATTERN` in `filter.ts`) and ISO dates as text order; SQLite/DuckDB use `ORDER BY` on typed values. NULL/empty sorts last in both directions. Ties keep original order (stable).
+- Engines: CSV/XLSX sort the cached string rows with a comparator that treats numeric text as numbers (same grammar as `NUMBER_PATTERN` in `filter.ts`) and ISO dates as text order; SQLite/DuckDB/Parquet (DuckDB) use `ORDER BY` on typed values. NULL/empty sorts last in both directions. Ties keep original order (stable).
 - A parity test like `filterParity.test.ts` runs shared cases against all five fixtures and asserts identical row order.
 - Limits and skip reasons like filters (`filterLimits`), and the webview shows the sort state on the header (`aria-sort`), works with virtualization and selection reset (`showRows`), and statistics stay untouched.
+
+### T-3 · Statistics print min/max in JavaScript's number form · P3 · S
+
+Cells now show the source engine's text (`4.0` for a whole DuckDB DOUBLE or SQLite REAL, `1e+300`), but the statistics card's min/max/histogram labels still format numbers in JS (`4`, `1e300`). Acceptance: min/max of a DuckDB/Parquet/SQLite column come from the engine's own text (`CAST(min(x) AS VARCHAR)` / `CAST(.. AS TEXT)`), matching a cell; the card's derived numbers (mean, bins) may stay JS-formatted.
+
+### T-4 · CSV: choose the delimiter, encoding and header row · P3 · M
+
+The delimiter is guessed from the first lines (`guessCsvDelimiter`; `.tsv`/`.tab` force a tab) and the encoding from a BOM or valid UTF-8, else Windows-1252; the first row is always the header. The source note says what was used, but nothing lets the user correct it. Acceptance: a command or a click on the note picks the delimiter, the encoding (incl. UTF-16 without a BOM) and whether row 1 is a header, remembered per file in `workspaceState`, and passed to table, stats, filters and the SQL engine alike (`CsvReadOptions`).
+
+### T-5 · CSV: the SQL panel cannot read a ragged file · P3 · S
+
+The table widens to fit a row with extra fields, but DuckDB's `read_csv` fails to sniff the same file (`fidelity-ragged.csv`). Acceptance: pass `null_padding = true` (and decide on `strict_mode`) so the view opens; a short row's missing values are then NULL in SQL and empty in the table: say so in `CSV_QUERY_NOTE` or match them.
+
+### T-6 · XLSX: data that does not start at A1 · P3 · M
+
+Row 1 is always the header and column A the first column, so a sheet with a title block above its table, or a table starting at C5, shows the title as the header and leading empty columns. Acceptance: detect the used range (first non-empty row/column), or let the user choose the header row; show Excel tables (`ListObject`s) by name in the picker.
+
+### T-7 · XLSX: an option to show Excel's formatted text · P3 · M
+
+Cells show stored values (`0.5` for a `0%` cell, `501` for a `00000` zip code), with the column's format named beside its type. Some users will want what Excel shows. Acceptance: a toggle that renders numbers through their number format (an SSF-style formatter, no network/CVE-laden dependency), with filters and copy following the shown text.
 
 ### T-2 · In-table find · P2 · L
 

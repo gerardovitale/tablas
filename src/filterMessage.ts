@@ -1,4 +1,5 @@
 import { filterLimits } from './filter';
+import type { Cell } from './tableData';
 
 /**
  * The column-filter protocol between an editor's webview and its provider.
@@ -49,7 +50,7 @@ export interface FilterPayload {
   seq: number;
   table?: string;
   result?: number;
-  rows?: string[][];
+  rows?: Cell[][];
   matchCount?: number;
   errors?: FilterError[];
   failedReason?: string;

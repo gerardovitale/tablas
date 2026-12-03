@@ -3,9 +3,16 @@
  * The webview only ever renders this shape — it never knows or cares which
  * parser produced it. See CLAUDE.md's architecture section.
  */
+/**
+ * One cell as the webview shows it: the source's own text for the value, or `null` for SQL
+ * NULL / an absent spreadsheet cell, so NULL and the empty string never look alike. CSV has
+ * no NULL, so its cells are always strings.
+ */
+export type Cell = string | null;
+
 export interface ParsedTable {
   headers: string[];
-  rows: string[][];
+  rows: Cell[][];
   rowCount: number;
   columnCount: number;
   /**
@@ -14,6 +21,11 @@ export interface ParsedTable {
    * `rowCount`, means the result is not truncated.
    */
   totalRowCount?: number;
+  /**
+   * A line about how the source was read, shown beside the row count (a CSV's delimiter and
+   * encoding, rows whose field count differs from the header). Omitted when there is nothing to say.
+   */
+  sourceNote?: string;
 }
 
 export type ColumnKind =
@@ -195,7 +207,7 @@ export type MultiTableParseOutcome =
 /**
  * Normalizes a caller-supplied `maxRows` into a safe integer >= 1, or
  * `undefined` (meaning "no cap"). Guards against negative/fractional
- * values reaching `Array.slice`/hyparquet's `rowEnd` unsanitized -- e.g.
+ * values reaching `Array.slice`/a SQL `LIMIT` unsanitized -- e.g.
  * `allRows.slice(0, -5)` doesn't truncate from the start, it means "all
  * but the last 5," which is not what a negative maxRows should do.
  * `undefined`/non-finite input passes through as "no cap", matching every

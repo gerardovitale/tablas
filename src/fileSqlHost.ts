@@ -1,6 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { openFileSqlEngine, type FileSqlFormat } from './fileSqlEngine';
+import { openFileSqlEngine, type CsvReadOptions, type FileSqlFormat } from './fileSqlEngine';
 import { QuerySession } from './querySession';
 import { suggestQueryFor, viewNameForFile } from './sqlNames';
 import type { SingleTableQueryInfo } from './tableData';
@@ -19,14 +19,20 @@ function fileNameOf(uri: vscode.Uri): string {
   return path.posix.basename(uri.path);
 }
 
+/** The name of the view the engine gives `uri`'s file (`sales_2024.parquet` -> `sales_2024`). */
+export function fileViewName(uri: vscode.Uri): string {
+  return viewNameForFile(fileNameOf(uri));
+}
+
 /** A session that queries `uri` (opened on the first query): in place for a local file, else from a copy of its bytes. */
-export function createFileQuerySession(uri: vscode.Uri, format: FileSqlFormat): QuerySession {
+export function createFileQuerySession(uri: vscode.Uri, format: FileSqlFormat, csv?: CsvReadOptions): QuerySession {
   return new QuerySession(() =>
     openFileSqlEngine({
       format,
       fileName: fileNameOf(uri),
       fsPath: uri.scheme === 'file' ? uri.fsPath : undefined,
       readBytes: async () => vscode.workspace.fs.readFile(uri),
+      csv,
     })
   );
 }
@@ -35,7 +41,7 @@ export function createFileQuerySession(uri: vscode.Uri, format: FileSqlFormat): 
 export function queryInfoFor(uri: vscode.Uri, format: FileSqlFormat): SingleTableQueryInfo {
   return {
     capabilities: { query: true },
-    querySuggestion: suggestQueryFor(viewNameForFile(fileNameOf(uri))),
+    querySuggestion: suggestQueryFor(fileViewName(uri)),
     ...(format === 'csv' && { queryNote: CSV_QUERY_NOTE }),
   };
 }

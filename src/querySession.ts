@@ -4,6 +4,9 @@ import {
   duckdbResultFilter,
   duckdbResultStats,
   duckdbRunQuery,
+  duckdbTableFilter,
+  duckdbTableStats,
+  readDuckdbTable,
   runExclusive,
   type DuckdbHandle,
 } from './duckdbParser';
@@ -18,13 +21,16 @@ import {
   type RunQueryMessage,
 } from './queryMessage';
 import type { StatsPayload } from './statsMessage';
+import type { ParsedTable } from './tableData';
 
 /**
- * The SQL box of a document that has no database of its own (a Parquet or CSV file): the engine
- * is opened *lazily*, on the first query (opening a file costs nothing until the user asks), and
- * every request is answered from it with the same functions a DuckDB file's provider uses. One
- * body for both formats' providers. Kept free of any `vscode` import so it can be unit-tested
- * from `test/unit/`.
+ * The DuckDB engine of a document that has no database of its own (a Parquet or CSV file): the
+ * engine is opened *lazily*, on first use, and every request is answered from it with the same
+ * functions a DuckDB file's provider uses. For a CSV that first use is the first query (PapaParse
+ * draws the table); for a Parquet file it is the table itself (`readTable`, `tableStats`,
+ * `tableFilter`), so the grid, its statistics and filters and the SQL box all read the file
+ * through one engine. One body for both formats' providers. Kept free of any `vscode` import so
+ * it can be unit-tested from `test/unit/`.
  */
 export class QuerySession {
   private engine: Promise<DuckdbHandle | FileSqlError> | undefined;
@@ -103,6 +109,53 @@ export class QuerySession {
       if (this.run === run) {
         this.run = undefined;
       }
+    }
+  }
+
+  /**
+   * The first `maxRows` rows of the engine's view `table` (the file itself), as DuckDB's own
+   * text; `{error}` if the engine cannot open the file. Throws only on a failure past the open.
+   */
+  public async readTable(table: string, maxRows: number): Promise<ParsedTable | FileSqlError> {
+    const opened = await this.opened();
+    return 'error' in opened ? opened : readDuckdbTable(opened, table, maxRows);
+  }
+
+  /** Whole-table statistics of the engine's view `table`; `stats` undefined if they failed. */
+  public async tableStats(table: string): Promise<StatsPayload> {
+    try {
+      const opened = await this.opened();
+      return { stats: 'error' in opened ? undefined : await duckdbTableStats(opened, table) };
+    } catch (err) {
+      reportStatsFailure(err);
+      return { stats: undefined };
+    }
+  }
+
+  /** Filters the engine's view `table` (a filter on the file itself, not on a result). */
+  public async tableFilter(message: FilterMessage, table: string, maxRows: number): Promise<FilterPayload | undefined> {
+    this.filterSeq = message.seq;
+    const plan = planFilter(message);
+    if (plan.kind === 'cleared') {
+      return undefined;
+    }
+    if (plan.kind === 'invalid') {
+      return plan.payload;
+    }
+    try {
+      const opened = await this.opened();
+      if ('error' in opened) {
+        return filterPayload(message, { failedReason: FILTER_FAILED_REASON });
+      }
+      // Wait in the connection's queue first: that is where a stale request is overtaken.
+      await runExclusive(opened, async () => undefined);
+      if (this.disposed || this.filterSeq !== message.seq) {
+        return undefined;
+      }
+      return filterPayload(message, await duckdbTableFilter(opened, table, plan.specs, maxRows));
+    } catch (err) {
+      reportFilterFailure(err);
+      return filterPayload(message, { failedReason: FILTER_FAILED_REASON });
     }
   }
 

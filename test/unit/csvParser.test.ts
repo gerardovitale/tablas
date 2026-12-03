@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { csvFilter, csvRowsForFilter, csvStats, parseCsv } from '../../src/csvParser';
+import { csvFilter, csvRowsForFilter, csvStats, delimiterForFileName, guessCsvDelimiter, parseCsv } from '../../src/csvParser';
 import { filterLimits, FILTER_TOO_LARGE_REASON, FILTER_UNKNOWN_COLUMN_REASON, resolveFilters } from '../../src/filter';
 import { FILTER_CASES, idsOf } from './filterCases';
 import { statsHooks, statsLimits, STATS_TOO_LARGE_REASON } from '../../src/columnStats';
@@ -103,7 +103,7 @@ describe('parseCsv', () => {
       const result = parseCsv(fixture('quoted.csv'));
       assert.strictEqual(result.success, true);
       if (result.success) {
-        assert.ok(result.data.rows[0][1].includes('"hello"'));
+        assert.ok(result.data.rows[0][1]?.includes('"hello"'));
       }
     });
 
@@ -111,7 +111,7 @@ describe('parseCsv', () => {
       const result = parseCsv(fixture('quoted.csv'));
       assert.strictEqual(result.success, true);
       if (result.success) {
-        assert.ok(result.data.rows[1][1].includes('\n'));
+        assert.ok(result.data.rows[1][1]?.includes('\n'));
       }
     });
   });
@@ -141,7 +141,7 @@ describe('parseCsv', () => {
       assert.strictEqual(result.success, true);
       if (result.success) {
         assert.strictEqual(result.data.rowCount, 3);
-        assert.ok(result.data.rows[0][1].includes('\n'));
+        assert.ok(result.data.rows[0][1]?.includes('\n'));
       }
     });
   });
@@ -209,12 +209,12 @@ describe('parseCsv', () => {
       }
     });
 
-    it('trims whitespace from headers', () => {
+    it('keeps headers as written, spaces included', () => {
       const csv = ' name , age , city \nAlice,30,NY';
       const result = parseCsv(csv);
       assert.strictEqual(result.success, true);
       if (result.success) {
-        assert.deepStrictEqual(result.data.headers, ['name', 'age', 'city']);
+        assert.deepStrictEqual(result.data.headers, [' name ', ' age ', ' city ']);
       }
     });
 
@@ -383,5 +383,75 @@ describe('csvFilter', () => {
     const parsed = parseCsv(raw);
     assert.ok(parsed.success);
     assert.deepStrictEqual(rows.rows, parsed.data.rows);
+  });
+});
+
+describe('guessCsvDelimiter', () => {
+  it('picks the delimiter that splits every line the same way', () => {
+    assert.strictEqual(guessCsvDelimiter('a,b,c\n1,2,3\n'), ',');
+    assert.strictEqual(guessCsvDelimiter('a;b\n1,5;2,5\n3,25;4\n'), ';');
+    assert.strictEqual(guessCsvDelimiter('a\tb\n1,2\t3\n'), '\t');
+    assert.strictEqual(guessCsvDelimiter('a|b|c\n1|2|3\n'), '|');
+  });
+
+  it('respects quotes: a delimiter inside a quoted field does not count', () => {
+    assert.strictEqual(guessCsvDelimiter('name;note\n"x";"a,b,c"\n"y";"d,e"\n'), ';');
+  });
+
+  it('falls back to a comma for a one-column file', () => {
+    assert.strictEqual(guessCsvDelimiter('name\nAlice\nBob\n'), ',');
+  });
+
+  it('prefers the comma on a tie', () => {
+    assert.strictEqual(guessCsvDelimiter('a,b;c\nx,y;z\n'), ',');
+  });
+
+  it('on a tie, prefers the delimiter that keeps decimal-comma numbers whole', () => {
+    // A comma in the header ties `,` with `;`; only `;` leaves `1,5` a number.
+    assert.strictEqual(guessCsvDelimiter('name;price, EUR\nCafé;1,5\nTee;2,5\n'), ';');
+    const outcome = parseCsv('name;price, EUR\nCafé;1,5\nTee;2,5\n');
+    assert.ok(outcome.success);
+    assert.deepStrictEqual(outcome.data.headers, ['name', 'price, EUR']);
+    assert.deepStrictEqual(outcome.data.rows, [['Café', '1,5'], ['Tee', '2,5']]);
+  });
+
+  it('only reads the start of a big file', () => {
+    const big = 'a;b\n' + '1;2\n'.repeat(100_000);
+    assert.strictEqual(guessCsvDelimiter(big), ';');
+  });
+});
+
+describe('parseCsv: blank lines', () => {
+  it('skips blank lines before the header', () => {
+    for (const raw of ['\n\nid,name\n1,a\n2,b\n', '\r\n\r\nid,name\r\n1,a\r\n2,b\r\n']) {
+      const outcome = parseCsv(raw);
+      assert.ok(outcome.success);
+      assert.deepStrictEqual(outcome.data.headers, ['id', 'name']);
+      assert.deepStrictEqual(outcome.data.rows, [['1', 'a'], ['2', 'b']]);
+      assert.strictEqual(outcome.data.sourceNote, 'Comma-separated');
+    }
+  });
+
+  it('skips them in a one-column file too, but keeps blank lines after the header', () => {
+    const outcome = parseCsv('\nname\nx\n\ny\n');
+    assert.ok(outcome.success);
+    assert.deepStrictEqual(outcome.data.headers, ['name']);
+    assert.deepStrictEqual(outcome.data.rows, [['x'], [''], ['y']]);
+  });
+
+  it('statistics and filters see the same header', () => {
+    const raw = '\nid,name\n1,a\n2,b\n';
+    const filterable = csvRowsForFilter(raw);
+    assert.ok(!('failedReason' in filterable));
+    assert.deepStrictEqual(filterable.rows, [['1', 'a'], ['2', 'b']]);
+    assert.strictEqual(csvStats(raw)?.columns.length, 2);
+  });
+});
+
+describe('delimiterForFileName', () => {
+  it('fixes a tab for .tsv and .tab, and nothing for .csv', () => {
+    assert.strictEqual(delimiterForFileName('data.tsv'), '\t');
+    assert.strictEqual(delimiterForFileName('DATA.TAB'), '\t');
+    assert.strictEqual(delimiterForFileName('data.csv'), undefined);
   });
 });

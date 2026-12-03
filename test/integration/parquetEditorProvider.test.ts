@@ -2,11 +2,9 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as path from 'path';
 import type { TablasApi } from '../../src/extension';
-import type { ParquetParseOutcome } from '../../src/parquetParser';
-import { ParquetEditorProvider } from '../../src/parquetEditorProvider';
-import * as parquetParser from '../../src/parquetParser';
+import { ParquetEditorProvider, type ParquetParseOutcome } from '../../src/parquetEditorProvider';
 import { statsHooks } from '../../src/columnStats';
-import { filterLimits, FILTER_FAILED_REASON } from '../../src/filter';
+import { FILTER_FAILED_REASON } from '../../src/filter';
 import { idsOf } from '../unit/filterCases';
 
 const fixturesDir = path.join(process.cwd(), 'test', 'fixtures');
@@ -32,6 +30,16 @@ function getApi(): TablasApi {
  * unawaited, so a broken handshake wouldn't make `openWith`'s promise
  * reject.
  */
+/** Documents a test opened by hand (their DuckDB engine stays open until disposed). */
+const openedDocuments: Array<{ dispose(): void }> = [];
+
+function providerAndDocument(name: string) {
+  const provider = new ParquetEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+  const document = provider.openCustomDocument(fixtureUri(name));
+  openedDocuments.push(document);
+  return { provider, document };
+}
+
 function openParquetAndAwaitOutcome(name: string): Promise<ParquetParseOutcome> {
   const api = getApi();
   return new Promise<ParquetParseOutcome>((resolve, reject) => {
@@ -60,6 +68,9 @@ describe('ParquetEditorProvider Integration', () => {
 
   afterEach(async () => {
     await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    for (const document of openedDocuments.splice(0)) {
+      document.dispose();
+    }
   });
 
   it('tablas.parquetViewer opens a Parquet file', async () => {
@@ -103,21 +114,25 @@ describe('ParquetEditorProvider Integration', () => {
     assert.strictEqual(outcome.success, false, 'Parsing corrupt.parquet should fail cleanly');
   });
 
-  it('posts a failed outcome for an unsupported compression codec', async () => {
+  it('opens a gzip-compressed file (DuckDB reads every Parquet codec)', async () => {
     const outcome = await openParquetAndAwaitOutcome('unsupported-codec.parquet');
-    assert.strictEqual(
-      outcome.success,
-      false,
-      'Parsing a gzip-compressed file should fail cleanly'
-    );
+    assert.ok(outcome.success, 'a gzip-compressed file opens');
+    if (outcome.success) {
+      assert.strictEqual(outcome.data.rowCount, 3);
+    }
+  });
+
+  it('shows each value as DuckDB prints it: exact decimals, nanoseconds, NULL apart from empty', async () => {
+    const outcome = await openParquetAndAwaitOutcome('fidelity.parquet');
+    assert.ok(outcome.success);
+    if (outcome.success) {
+      assert.deepStrictEqual(outcome.data.rows[0].slice(2, 4), ['0.3', '1234567890.0123456789']);
+      assert.strictEqual(outcome.data.rows[0][9], '2024-01-02 03:04:05.123456789');
+      assert.deepStrictEqual(outcome.data.rows[1].slice(1, 4), ['', '0.0', null]);
+    }
   });
 
   describe('handleGetStats (lazy column statistics, no webview involved)', () => {
-    function providerAndDocument(name: string) {
-      const provider = new ParquetEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
-      return { provider, document: provider.openCustomDocument(fixtureUri(name)) };
-    }
-
     /** These cases fail on purpose; keep the expected warning out of the test output. */
     async function quietly<T>(fn: () => Promise<T>): Promise<T> {
       const original = statsHooks.log;
@@ -129,7 +144,7 @@ describe('ParquetEditorProvider Integration', () => {
       }
     }
 
-    it('re-reads the file and computes whole-file stats', async () => {
+    it('computes whole-file stats through the engine', async () => {
       const { provider, document } = providerAndDocument('stats.parquet');
       const payload = await provider.handleGetStats(document);
       assert.strictEqual(payload.table, undefined);
@@ -149,11 +164,6 @@ describe('ParquetEditorProvider Integration', () => {
   });
 
   describe('handleFilter (whole-file filtering, no webview involved)', () => {
-    function providerAndDocument(name: string) {
-      const provider = new ParquetEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
-      return { provider, document: provider.openCustomDocument(fixtureUri(name)) };
-    }
-
     const request = (seq: number, ...filters: Array<{ column: number; text: string }>) => ({
       type: 'filter' as const,
       seq,
@@ -196,38 +206,12 @@ describe('ParquetEditorProvider Integration', () => {
       assert.strictEqual(payload?.seq, 2);
       assert.strictEqual(payload?.errors?.[0].column, 3);
       assert.ok(!payload?.rows);
-      assert.strictEqual(document.filterRows, undefined, 'nothing was loaded');
-    });
-
-    it('keeps the parsed rows while filtering and releases them when the filters are cleared', async () => {
-      const { provider, document } = providerAndDocument('filter.parquet');
-      await provider.handleFilter(document, request(1, { column: 2, text: 'rome' }));
-      const cached = document.filterRows;
-      assert.ok(cached, 'a small table is cached between keystrokes');
-      await provider.handleFilter(document, request(2, { column: 2, text: 'oslo' }));
-      assert.strictEqual(document.filterRows, cached, 'the next keystroke reuses the same rows');
-      assert.strictEqual(await provider.handleFilter(document, request(3)), undefined, 'clearing sends no reply');
-      assert.strictEqual(document.filterRows, undefined);
     });
 
     it('treats blank filter boxes as cleared', async () => {
       const { provider, document } = providerAndDocument('filter.parquet');
       await provider.handleFilter(document, request(1, { column: 2, text: 'rome' }));
       assert.strictEqual(await provider.handleFilter(document, request(2, { column: 2, text: '  ' })), undefined);
-      assert.strictEqual(document.filterRows, undefined);
-    });
-
-    it('does not keep a table over the cache limit, but still filters it', async () => {
-      const { provider, document } = providerAndDocument('filter.parquet');
-      const original = filterLimits.maxCachedCells;
-      filterLimits.maxCachedCells = 5;
-      try {
-        const payload = await provider.handleFilter(document, request(1, { column: 2, text: 'rome' }));
-        assert.strictEqual(payload?.matchCount, 2);
-        assert.strictEqual(document.filterRows, undefined);
-      } finally {
-        filterLimits.maxCachedCells = original;
-      }
     });
 
     it('drops a request that a newer one overtook while it waited on the file', async () => {
@@ -239,37 +223,6 @@ describe('ParquetEditorProvider Integration', () => {
       assert.strictEqual(stale, undefined);
       assert.strictEqual(fresh?.seq, 2);
       assert.deepStrictEqual(idsOf(fresh?.rows ?? []), [3]);
-    });
-
-    it('does not re-fill the cache for a request that a clear overtook while it was decoding', async () => {
-      // The post-read seq check can't see this window: the clear must land
-      // *during* the decode, so the loader is gated and signals when it starts.
-      const { provider, document } = providerAndDocument('filter.parquet');
-      const patchable = parquetParser as unknown as { parquetRowsForFilter: typeof parquetParser.parquetRowsForFilter };
-      const original = patchable.parquetRowsForFilter;
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let entered!: () => void;
-      const insideLoader = new Promise<void>((resolve) => {
-        entered = resolve;
-      });
-      patchable.parquetRowsForFilter = async (bytes) => {
-        entered();
-        await gate;
-        return original(bytes);
-      };
-      try {
-        const stale = provider.handleFilter(document, request(1, { column: 2, text: 'rome' }));
-        await insideLoader;
-        assert.strictEqual(await provider.handleFilter(document, request(2)), undefined, 'the clear sends no reply');
-        release();
-        assert.strictEqual(await stale, undefined, 'the overtaken request is dropped');
-        assert.strictEqual(document.filterRows, undefined, 'and must not leave rows cached after the clear');
-      } finally {
-        patchable.parquetRowsForFilter = original;
-      }
     });
 
     it('refuses a filter on a column the file does not have', async () => {
@@ -287,11 +240,6 @@ describe('ParquetEditorProvider Integration', () => {
   });
 
   describe('SQL over the file (DuckDB, no webview involved)', () => {
-    function providerAndDocument(name: string) {
-      const provider = new ParquetEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
-      return { provider, document: provider.openCustomDocument(fixtureUri(name)) };
-    }
-
     it('tells the webview the box is available and starts on the file\'s view', async () => {
       const outcome = await openParquetAndAwaitOutcome('filter.parquet');
       assert.ok(outcome.success);

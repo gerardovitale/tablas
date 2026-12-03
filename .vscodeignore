@@ -10,7 +10,7 @@ BACKLOG.md
 PUBLISHING.md
 .gitignore
 node_modules/**
-# papaparse, hyparquet and exceljs are bundled into dist/extension.js (esbuild.js), so
+# papaparse and exceljs are bundled into dist/extension.js (esbuild.js), so
 # nothing of theirs is listed here. Only what cannot be bundled is re-included below.
 # Only sql.js's WASM runtime is needed at runtime (loaded via
 # require.resolve('sql.js/dist/sql-wasm.wasm') in sqliteParser.ts) --

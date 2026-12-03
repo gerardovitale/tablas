@@ -51,6 +51,12 @@
         "selector": [
           {
             "filenamePattern": "*.csv"
+          },
+          {
+            "filenamePattern": "*.tsv"
+          },
+          {
+            "filenamePattern": "*.tab"
           }
         ],
         "priority": "default"
@@ -208,7 +214,6 @@
   "dependencies": {
     "@duckdb/node-api": "2.0.0-r.1",
     "exceljs": "^4.4.0",
-    "hyparquet": "^1.28.2",
     "papaparse": "^5.5.3",
     "sql.js": "^1.14.2"
   }

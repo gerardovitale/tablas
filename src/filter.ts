@@ -1,12 +1,13 @@
 import { statsHooks } from './columnStats';
 import type { FilterError, FilterMessage, FilterPayload, FilterRequest } from './filterMessage';
+import type { Cell } from './tableData';
 
 /**
  * Column filtering engine shared by every format. Kept free of any `vscode`
  * import so it can be unit-tested from `test/unit/`.
  *
  * A filter box holds one small expression, evaluated against the cell's
- * *displayed text* (every parser already maps NULL to `''`):
+ * *displayed text*; a NULL cell (`null`) is matched as `''`:
  *
  *   abc      contains, case-insensitive          !abc     does not contain
  *   =abc     equals exactly (case-sensitive)     !=abc    does not equal
@@ -31,9 +32,9 @@ import type { FilterError, FilterMessage, FilterPayload, FilterRequest } from '.
  */
 export const filterLimits = {
   /**
-   * rows x columns above which CSV/XLSX/Parquet filtering refuses. Parsing is the cost, not
-   * filtering: reading a table into string rows is synchronous on the shared extension host and
-   * measured at ~0.13 us per cell for both CSV (Papa) and Parquet (hyparquet), 10 columns:
+   * rows x columns above which CSV/XLSX filtering refuses (Parquet filters in DuckDB). Parsing is
+   * the cost, not filtering: reading a table into string rows is synchronous on the shared
+   * extension host and was measured at ~0.13 us per cell for CSV (Papa), 10 columns:
    * 5M cells 0.7 s / ~250-300 MB heap, 10M 1.3-1.4 s / ~600-860 MB, 20M 2.7-2.8 s / ~1.6-1.8 GB,
    * while the filter itself is under 0.1 s even at 20M. A table above `maxCachedCells` is
    * re-parsed on every debounced request, so this is the worst stall one request can cause: 10M
@@ -97,7 +98,7 @@ export interface ColumnFilterSpec {
 
 /** What every format's filter entry point returns on success. */
 export interface FilterResult {
-  rows: string[][];
+  rows: Cell[][];
   matchCount: number;
 }
 
@@ -287,12 +288,12 @@ export function hasUnknownColumn(specs: readonly ColumnFilterSpec[], columnCount
  * `undefined` and so never matches.
  */
 export function filterStringRows(
-  rows: readonly string[][],
+  rows: readonly Cell[][],
   specs: readonly ColumnFilterSpec[],
   maxRows: number
 ): FilterResult {
   const tests = specs.map((spec) => ({ column: spec.column, test: compileCellPredicate(spec.filter) }));
-  const matched: string[][] = [];
+  const matched: Cell[][] = [];
   let matchCount = 0;
   for (const row of rows) {
     let ok = true;
@@ -322,10 +323,13 @@ export function reportFilterFailure(err: unknown): void {
   statsHooks.log('[tablas] column filter failed:', err);
 }
 
-/** A table whose cells are already strings (CSV, Parquet, XLSX once parsed). */
+/**
+ * A table whose cells are already display text (CSV, XLSX once parsed). A `null` cell (NULL)
+ * is matched as the empty string, the same as the SQL engines' `COALESCE(.., '')`.
+ */
 export interface FilterableRows {
   columnCount: number;
-  rows: string[][];
+  rows: Cell[][];
 }
 
 export function exceedsFilterCellCap(

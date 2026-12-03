@@ -1,5 +1,6 @@
 import { ValueType, Workbook, type Cell, type CellValue, type Worksheet } from 'exceljs';
 import {
+  clipNativeType,
   ColumnStatsAccumulator,
   DistinctBudget,
   exceedsStatsCellCap,
@@ -20,6 +21,7 @@ import {
 } from './filter';
 import {
   clampMaxRows,
+  type Cell as TableCell,
   type MultiTableData,
   type MultiTableParseOutcome,
   type ParsedTable,
@@ -86,13 +88,12 @@ export function formatXlsxDate(date: Date, numFmt?: string): string {
 }
 
 /**
- * Stringify one exceljs cell into the string-only shape the webview renders.
- * Date values (including formula results and merged cells) go through
- * `formatXlsxDate`. Everything else delegates to exceljs's own `cell.text`,
- * which resolves formulas to their cached result, flattens rich text, and
- * renders error cells (#DIV/0! etc.) and hyperlinks (link text) -- no manual
- * type-switching needed, unlike parquetParser.ts's stringifyCell. Note
- * `cell.text` ignores the number format for numbers (`0%` shows `0.5`).
+ * One exceljs cell as the webview shows it: its *stored* value (the number format is
+ * not applied, so a `0%` cell shows `0.5`, as pandas or DuckDB would read it), or
+ * `null` when the cell has no value. Date values (including formula results and merged
+ * cells) go through `formatXlsxDate`; numbers and booleans are printed from the
+ * unwrapped value; everything else (strings, rich text, hyperlinks) delegates to
+ * exceljs's own `cell.text`.
  *
  * Reads `cell.master.text` (the cell itself when unmerged): exceljs's
  * `MergeValue.toString()` would print a formula master as `[object Object]`
@@ -100,12 +101,22 @@ export function formatXlsxDate(date: Date, numFmt?: string): string {
  * from the unwrapped value for the same reason (`FormulaValue.toString()`
  * prints them as `[object Object]` too).
  */
-export function stringifyXlsxCell(cell: Cell): string {
+export function stringifyXlsxCell(cell: Cell): TableCell {
   const value = unwrapCellValue(cell);
+  if (value === null || value === undefined) {
+    // No value at all (an absent cell, or a formula with no cached result): NULL, unlike a
+    // cell that stores the empty string.
+    return null;
+  }
   if (value instanceof Date) {
     return formatXlsxDate(value, cell.master.numFmt);
   }
-  if (value !== null && typeof value === 'object' && 'error' in value) {
+  // Numbers and booleans from the unwrapped value: `cell.text` prints a formula whose cached
+  // result is 0 or FALSE as ''.
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (typeof value === 'object' && 'error' in value) {
     return value.error;
   }
   return cell.master.text ?? '';
@@ -194,12 +205,19 @@ export function xlsxSheetStats(worksheet: Worksheet): TableStats | undefined {
       accs.push(new ColumnStatsAccumulator({ budget }));
     }
     const lastRow = dataRowCount + 1;
+    // How often each number format is used per column, over cells with a value.
+    const formats = accs.map(() => new Map<string, number>());
     // findRow/findCell (not getRow/getCell) so sparse sheets don't allocate
     // an empty Row/Cell for every gap.
     for (let r = 2; r <= lastRow; r++) {
       const row = worksheet.findRow(r);
       for (let col = 1; col <= columnCount; col++) {
-        addXlsxCellToStats(accs[col - 1], row?.findCell(col));
+        const cell = row?.findCell(col);
+        addXlsxCellToStats(accs[col - 1], cell);
+        const format = cell?.master.numFmt;
+        if (format && unwrapCellValue(cell) !== null) {
+          formats[col - 1].set(format, (formats[col - 1].get(format) ?? 0) + 1);
+        }
       }
     }
     for (let col = 1; col <= columnCount; col++) {
@@ -215,7 +233,15 @@ export function xlsxSheetStats(worksheet: Worksheet): TableStats | undefined {
         }
       }
     }
-    const stats: TableStats = { columns: accs.map((acc) => acc.finalize()) };
+    const stats: TableStats = {
+      columns: accs.map((acc, i) => {
+        const column = acc.finalize();
+        // The cells show their stored value (a `0%` cell shows 0.5), so the column's number
+        // format is said beside its type, where another format names its native type.
+        const format = dominantFormat(formats[i]);
+        return format ? { ...column, nativeType: clipNativeType(`format ${format}`) } : column;
+      }),
+    };
     statsCache.store(worksheet, '', stats);
     return stats;
   } catch (err) {
@@ -223,6 +249,19 @@ export function xlsxSheetStats(worksheet: Worksheet): TableStats | undefined {
     statsCache.store(worksheet, '', undefined);
     return undefined;
   }
+}
+
+/** The number format most of a column's values use, unless that is Excel's default (`General`). */
+function dominantFormat(counts: Map<string, number>): string | undefined {
+  let best: string | undefined;
+  let bestCount = 0;
+  for (const [format, count] of counts) {
+    if (count > bestCount) {
+      best = format;
+      bestCount = count;
+    }
+  }
+  return best && best !== 'General' ? best : undefined;
 }
 
 /**
@@ -246,7 +285,7 @@ export function readXlsxSheet(worksheet: Worksheet, maxRowsInput?: number): Pars
   const headerRow = worksheet.getRow(1);
   const headers: string[] = [];
   for (let col = 1; col <= columnCount; col++) {
-    headers.push(stringifyXlsxCell(headerRow.getCell(col)));
+    headers.push(stringifyXlsxCell(headerRow.getCell(col)) ?? '');
   }
 
   // worksheet.rowCount is the row number of the last row with values,
@@ -255,10 +294,10 @@ export function readXlsxSheet(worksheet: Worksheet, maxRowsInput?: number): Pars
   const lastRow =
     maxRows != null ? Math.min(worksheet.rowCount, 1 + maxRows) : worksheet.rowCount;
 
-  const rows: string[][] = [];
+  const rows: TableCell[][] = [];
   for (let r = 2; r <= lastRow; r++) {
     const row = worksheet.getRow(r);
-    const cells: string[] = [];
+    const cells: TableCell[] = [];
     for (let col = 1; col <= columnCount; col++) {
       cells.push(stringifyXlsxCell(row.getCell(col)));
     }

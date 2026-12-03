@@ -7,6 +7,7 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { statsHooks, statsLimits, STATS_TIMED_OUT_REASON } from '../../src/columnStats';
 import {
   currentResultSeq,
+  queryHooks,
   describeDuckdbOpenError,
   DUCKDB_INSTANCE_SETTINGS,
   DUCKDB_NEWER_FORMAT_CODE,
@@ -94,12 +95,12 @@ describe('parseDuckdb', () => {
       }
     });
 
-    it('stringifies INTEGER/VARCHAR/DOUBLE/BOOLEAN columns without throwing', async () => {
+    it('shows INTEGER/VARCHAR/DOUBLE/BOOLEAN columns as DuckDB prints them (a whole DOUBLE keeps its .0)', async () => {
       const result = await parseDuckdb(await fixtureBytes('simple.duckdb'));
       assert.strictEqual(result.success, true);
       if (result.success) {
         assert.deepStrictEqual(result.data.data.rows[0], ['1', 'Alice', '9.5', 'true']);
-        assert.deepStrictEqual(result.data.data.rows[1], ['2', 'Bob', '4', 'false']);
+        assert.deepStrictEqual(result.data.data.rows[1], ['2', 'Bob', '4.0', 'false']);
       }
     });
   });
@@ -211,13 +212,13 @@ describe('parseDuckdb', () => {
   });
 
   describe('nulls.duckdb', () => {
-    it('renders null cells as empty string', async () => {
+    it('renders NULL cells as null, not the empty string', async () => {
       const result = await parseDuckdb(await fixtureBytes('nulls.duckdb'));
       assert.strictEqual(result.success, true);
       if (result.success) {
-        assert.strictEqual(result.data.data.rows[0][1], '');
-        assert.strictEqual(result.data.data.rows[1][0], '');
-        assert.strictEqual(result.data.data.rows[1][1], '');
+        assert.strictEqual(result.data.data.rows[0][1], null);
+        assert.strictEqual(result.data.data.rows[1][0], null);
+        assert.strictEqual(result.data.data.rows[1][1], null);
         assert.strictEqual(result.data.data.rows[2][1], 'x');
       }
     });
@@ -791,8 +792,8 @@ describe('openDuckdbDatabase / listDuckdbTables / readDuckdbTable', () => {
 });
 
 describe('stringifyDuckdbCell', () => {
-  it('renders null as empty string', () => {
-    assert.strictEqual(stringifyDuckdbCell(null), '');
+  it('renders NULL as null', () => {
+    assert.strictEqual(stringifyDuckdbCell(null), null);
   });
 
   it('renders numbers, booleans and strings via String()', () => {
@@ -1263,16 +1264,19 @@ describe('duckdbTableFilter', () => {
       const outcome = await duckdbTableFilter(handle, 'items', specsOf([{ column: 1, text: 'e' }]), 100);
       assert.ok(!('failedReason' in outcome));
       const all = (await readDuckdbTable(handle, 'items')).rows;
-      assert.deepStrictEqual(outcome.rows, all.filter((row) => row[1].toLowerCase().includes('e')));
+      assert.deepStrictEqual(outcome.rows, all.filter((row) => (row[1] ?? '').toLowerCase().includes('e')));
     }));
 
-  it('finds a whole-number DOUBLE by the text the table shows ("10", not "10.0")', () =>
+  it('finds a whole-number DOUBLE by the text the table shows ("10.0", as DuckDB prints it)', () =>
     withHandle('filter.duckdb', async (handle) => {
       const shown = (await readDuckdbTable(handle, 'whole_numbers')).rows.map((r) => r[0]);
-      assert.deepStrictEqual(shown, ['10', '20', '']);
-      const equals = await duckdbTableFilter(handle, 'whole_numbers', specsOf([{ column: 0, text: '=10' }]), 10);
+      assert.deepStrictEqual(shown, ['10.0', '20.0', null]);
+      const equals = await duckdbTableFilter(handle, 'whole_numbers', specsOf([{ column: 0, text: '=10.0' }]), 10);
       assert.ok(!('failedReason' in equals));
-      assert.deepStrictEqual(equals.rows, [['10']]);
+      assert.deepStrictEqual(equals.rows, [['10.0']]);
+      const bare = await duckdbTableFilter(handle, 'whole_numbers', specsOf([{ column: 0, text: '=10' }]), 10);
+      assert.ok(!('failedReason' in bare));
+      assert.strictEqual(bare.matchCount, 0, '= matches the text exactly; >= 10 is the numeric compare');
       const contains = await duckdbTableFilter(handle, 'whole_numbers', specsOf([{ column: 0, text: '0' }]), 10);
       assert.ok(!('failedReason' in contains));
       assert.strictEqual(contains.matchCount, 2);
@@ -1870,6 +1874,31 @@ describe('a query result kept as a table', () => {
     });
   });
 
+  it('keeps the previous result, and still shows the rows, when reading a result back fails', async () => {
+    await withResultHandle('multi-table.duckdb', async (handle) => {
+      dataOf(await runAs(handle, 1, 'SELECT id FROM customers'));
+      const original = queryHooks.readResultRows;
+      queryHooks.readResultRows = async () => {
+        throw new Error('INTERRUPT Error: Interrupted!');
+      };
+      let outcome: Awaited<ReturnType<typeof runAs>>;
+      try {
+        outcome = await runAs(handle, 2, 'SELECT 42::INTEGER AS answer');
+      } finally {
+        queryHooks.readResultRows = original;
+      }
+      const shown = dataOf(outcome);
+      assert.deepStrictEqual(shown.data.rows, [['42']], 'the rows come from the chunks instead');
+      assert.strictEqual(shown.result, undefined, 'no table behind it');
+      assert.strictEqual(currentResultSeq(handle), 1, 'the result on screen stays usable');
+      assert.ok((await duckdbResultStats(handle, 1))?.columns.length);
+      const reader = await handle.connection.runAndReadAll(
+        "SELECT count(*) FROM information_schema.tables WHERE table_name LIKE '__tablas_result_%'"
+      );
+      assert.strictEqual(Number(reader.getRowsJson()[0][0]), 1, 'the unread table was dropped');
+    });
+  });
+
   it('is dropped on request, but a newer result is left alone', async () => {
     await withResultHandle('multi-table.duckdb', async (handle) => {
       dataOf(await runAs(handle, 4, 'SELECT 1 AS x'));
@@ -1905,7 +1934,7 @@ describe('a query result kept as a table', () => {
         )
       );
       assert.strictEqual(outcome.result, 1);
-      assert.deepStrictEqual(outcome.data.rows[0].slice(0, 2), ['{"a b":1}', '[1,2]']);
+      assert.deepStrictEqual(outcome.data.rows[0].slice(0, 4), ["{'a b': 1}", '[1, 2]', 'x', null]);
       const stats = await duckdbResultStats(handle, 1);
       assert.strictEqual(stats?.columns.length, 7);
     });
