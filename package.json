@@ -2,7 +2,7 @@
   "name": "tablas",
   "displayName": "Tablas - CSV, Parquet, SQLite, DuckDB & Excel Viewer",
   "description": "Open CSV, Parquet, SQLite, DuckDB, and Excel (.xlsx) files in a pretty, theme-aware table view.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "gerardovitale",
   "license": "MIT",
   "icon": "icon.png",
@@ -212,7 +212,7 @@
     "typescript-eslint": "^8.67.0"
   },
   "dependencies": {
-    "@duckdb/node-api": "2.0.0-r.1",
+    "@duckdb/node-api": "2.0.1-r.1",
     "exceljs": "^4.4.0",
     "papaparse": "^5.5.3",
     "sql.js": "^1.14.2"

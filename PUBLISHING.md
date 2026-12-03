@@ -17,7 +17,7 @@ Tracks the release process. **0.1.0 was published on 2026-11-21 for all 8 target
 - [ ] One non-macOS `.vsix` artifact opened in a real VS Code window (the CI smoke test does not start VS Code).
 - [ ] `CHANGELOG.md` entry for the version being published (0.1.0 draft already in place).
 - [ ] `npm test` green (compile + tsc + vscode-test, unit + integration).
-- [ ] DuckDB engine: `npm view @duckdb/node-api dist-tags`; if `latest` moved past the exact pin in `package.json` (`2.0.0-r.1`), bump it and re-run `npm test` before building the `.vsix`s.
+- [ ] DuckDB engine: `npm view @duckdb/node-api dist-tags`; if `latest` moved past the exact pin in `package.json` (`2.0.1-r.1`), bump it and re-run `npm test` before building the `.vsix`s.
 
 ## Publish
 

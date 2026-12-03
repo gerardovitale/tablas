@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
 ### Changed
 - **NULL is shown as NULL.** A NULL value in a database or a Parquet file, and an empty cell in a workbook, now shows a dimmed *NULL*, so it no longer looks the same as an empty string. Copying gives an empty cell, and the `=` (empty) filter still matches both.
 - **Values show the way the source's own tool prints them.** DuckDB and Parquet values read as `duckdb` prints them (`0.1` for a FLOAT, `1.0` for a whole DOUBLE, `3 days 04:00:00` for an INTERVAL, `infinity` for an infinite date, `{'a': 1}` for a STRUCT), SQLite values as `sqlite3` prints them (`1.0` for a whole REAL, a BLOB as `X'00FF41'`). Filters match that same text.
@@ -14,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A row of a CSV with more fields than the header now widens the table instead of losing the extra values, a shorter row is padded, and the note beside the row count says how many rows differ. Header names are shown as written: no longer trimmed, and duplicates are no longer renamed (`a`, `a_1`).
 - A line under the table says how a CSV was read: its delimiter and encoding.
 - An Excel column's number format (`0%`, `00000`) is shown beside its type, since the cells show the stored value (`0.5`, `501`).
+- The bundled DuckDB engine is now 2.0.1 (was 2.0.0).
 
 ### Fixed
 - An Excel formula whose result is `0` or `FALSE` now shows it instead of an empty cell.
