@@ -92,17 +92,7 @@ export interface QueryDataMessage {
 
 /** True for a well-formed `run-query`: a non-negative integer `seq` and a string `sql`. */
 export function isRunQueryMessage(message: unknown): message is RunQueryMessage {
-  if (typeof message !== 'object' || message === null) {
-    return false;
-  }
-  const candidate = message as { type?: unknown; seq?: unknown; sql?: unknown };
-  return (
-    candidate.type === 'run-query' &&
-    typeof candidate.seq === 'number' &&
-    Number.isSafeInteger(candidate.seq) &&
-    candidate.seq >= 0 &&
-    typeof candidate.sql === 'string'
-  );
+  return isSeqMessage(message, 'run-query') && typeof (message as { sql?: unknown }).sql === 'string';
 }
 
 /** True for a well-formed `close-result`: a non-negative integer `seq`. */
@@ -145,4 +135,32 @@ export function queryPayload(message: RunQueryMessage, outcome: QueryOutcome): Q
 
 export function queryDataMessage(payload: QueryPayload): QueryDataMessage {
   return { type: 'query-data', payload };
+}
+
+/** What a panel does with the SQL box's messages (its provider's public `handle*` methods). */
+export interface QueryHandlers {
+  run(message: RunQueryMessage): Promise<QueryPayload | undefined>;
+  cancel(seq: number): void;
+  close(seq: number): Promise<void>;
+}
+
+/**
+ * Answers a `run-query` (posting its reply, if any), `cancel-query` or `close-result` message
+ * through `handlers`; any other message is ignored.
+ */
+export async function routeQueryMessage(
+  message: unknown,
+  handlers: QueryHandlers,
+  post: (reply: QueryDataMessage) => unknown
+): Promise<void> {
+  if (isRunQueryMessage(message)) {
+    const payload = await handlers.run(message);
+    if (payload) {
+      await post(queryDataMessage(payload));
+    }
+  } else if (isCancelQueryMessage(message)) {
+    handlers.cancel(message.seq);
+  } else if (isCloseResultMessage(message)) {
+    await handlers.close(message.seq);
+  }
 }

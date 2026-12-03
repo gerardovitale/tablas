@@ -182,6 +182,26 @@ export interface MultiTableData {
   hostSelected?: boolean;
 }
 
+/** Shared "nothing to show" table shape: 0-byte input and a valid-but-empty source both use it. */
+export function emptyParsedTable(): ParsedTable {
+  return { headers: [], rows: [], rowCount: 0, columnCount: 0 };
+}
+
+/** The table to show: `desired` when the source lists it, else the first one. `tables` must not be empty. */
+export function pickTable(tables: readonly TableRef[], desired: string | undefined): string {
+  return desired && tables.some((t) => t.name === desired) ? desired : tables[0].name;
+}
+
+/** The text of anything thrown: an `Error`'s message, else its string form. */
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** A multi-table source with no tables (an empty file, or a database/workbook holding none). */
+export function emptyMultiTableData(): MultiTableData {
+  return { tables: [], selectedTable: '', data: emptyParsedTable() };
+}
+
 export interface ReloadInfo {
   /** ISO timestamp of the re-read. */
   at: string;

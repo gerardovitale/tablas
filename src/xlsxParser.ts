@@ -21,6 +21,10 @@ import {
 } from './filter';
 import {
   clampMaxRows,
+  emptyMultiTableData,
+  emptyParsedTable,
+  errorMessage,
+  pickTable,
   type Cell as TableCell,
   type MultiTableData,
   type MultiTableParseOutcome,
@@ -38,10 +42,6 @@ function hasZipMagic(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b; // 'PK'
 }
 
-/** Shared "nothing to show" table shape, mirroring sqliteParser.ts's emptyParsedTable. */
-export function emptyParsedTable(): ParsedTable {
-  return { headers: [], rows: [], rowCount: 0, columnCount: 0 };
-}
 
 /**
  * Formats a Date cell as ISO text. exceljs builds these `Date`s so that the
@@ -352,10 +352,9 @@ export function readSelectedSheet(
   maxRowsInput?: number
 ): MultiTableData {
   if (tables.length === 0) {
-    return { tables: [], selectedTable: '', data: emptyParsedTable() };
+    return emptyMultiTableData();
   }
-  const target =
-    desiredSheet && tables.some((t) => t.name === desiredSheet) ? desiredSheet : tables[0].name;
+  const target = pickTable(tables, desiredSheet);
   const worksheet = workbook.getWorksheet(target);
   const data = worksheet ? readXlsxSheet(worksheet, maxRowsInput) : emptyParsedTable();
   return { tables, selectedTable: target, data };
@@ -384,10 +383,10 @@ export async function openXlsxWorkbook(
     // sidesteps the two ambient declarations fighting each other rather
     // than a real type mismatch.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await workbook.xlsx.load(Buffer.from(bytes) as any);
+    await workbook.xlsx.load(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) as any);
     return { workbook };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     return { error: { type: 'XlsxError', code: 'OpenFailed', message } };
   }
 }
@@ -407,7 +406,7 @@ export async function parseXlsx(
   if (bytes.byteLength === 0) {
     return {
       success: true,
-      data: { tables: [], selectedTable: '', data: emptyParsedTable() },
+      data: emptyMultiTableData(),
       errors: [],
     };
   }
@@ -422,7 +421,7 @@ export async function parseXlsx(
     const data = readSelectedSheet(opened.workbook, tables, selectedSheet, maxRowsInput);
     return { success: true, data, errors: [] };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     return { success: false, errors: [{ type: 'XlsxError', code: 'ReadFailed', message }] };
   }
 }

@@ -21,7 +21,7 @@ import {
   type RunQueryMessage,
 } from './queryMessage';
 import type { StatsPayload } from './statsMessage';
-import type { ParsedTable } from './tableData';
+import { errorMessage, type ParsedTable } from './tableData';
 
 /**
  * The DuckDB engine of a document that has no database of its own (a Parquet or CSV file): the
@@ -60,7 +60,7 @@ export class QuerySession {
         },
         (err): FileSqlError => {
           this.engine = undefined;
-          return { error: err instanceof Error ? err.message : String(err) };
+          return { error: errorMessage(err) };
         }
       );
       this.engine = attempt;
@@ -104,7 +104,7 @@ export class QuerySession {
       });
       return outcome === undefined ? undefined : queryPayload(message, outcome);
     } catch (err) {
-      return queryPayload(message, { error: err instanceof Error ? err.message : String(err) });
+      return queryPayload(message, { error: errorMessage(err) });
     } finally {
       if (this.run === run) {
         this.run = undefined;

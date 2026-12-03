@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
-import * as fs from 'fs';
 import { DuckdbDocument, DuckdbEditorProvider } from './duckdbEditorProvider';
 import { SqliteDocument, SqliteEditorProvider } from './sqliteEditorProvider';
-import { databaseEngineFor, sniffFormat, SNIFF_BYTES, type DatabaseEngine } from './formatSniff';
+import { databaseEngineFor, readFileHeadAt, sniffFormat, SNIFF_BYTES, type DatabaseEngine } from './formatSniff';
+import { CUSTOM_EDITOR_OPTIONS } from './webviewHtml';
 
 /**
  * The first `length` bytes of a file, to sniff its format, and the whole file when
@@ -15,14 +15,7 @@ import { databaseEngineFor, sniffFormat, SNIFF_BYTES, type DatabaseEngine } from
 async function readFileHead(uri: vscode.Uri, length: number): Promise<{ head?: Uint8Array; whole?: Uint8Array }> {
   try {
     if (uri.scheme === 'file') {
-      const handle = await fs.promises.open(uri.fsPath, 'r');
-      try {
-        const buffer = Buffer.alloc(length);
-        const { bytesRead } = await handle.read(buffer, 0, length, 0);
-        return { head: buffer.subarray(0, bytesRead) };
-      } finally {
-        await handle.close();
-      }
+      return { head: await readFileHeadAt(uri.fsPath, length) };
     }
     const whole = await vscode.workspace.fs.readFile(uri);
     return { head: whole.subarray(0, length), whole };
@@ -76,10 +69,7 @@ export function registerDatabaseEditors(context: vscode.ExtensionContext): {
 } {
   const sqlite = new SqliteEditorProvider(context);
   const duckdb = new DuckdbEditorProvider(context);
-  const options = {
-    supportsMultipleEditorsPerDocument: false,
-    webviewOptions: { retainContextWhenHidden: true },
-  };
+  const options = CUSTOM_EDITOR_OPTIONS;
   const disposable = vscode.Disposable.from(
     vscode.window.registerCustomEditorProvider(
       SqliteEditorProvider.viewType,

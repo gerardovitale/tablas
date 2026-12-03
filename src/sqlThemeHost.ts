@@ -187,3 +187,18 @@ export function watchSqlTheme(post: (message: unknown) => void): { send: () => P
   ];
   return { send, dispose: () => subscriptions.forEach((subscription) => subscription.dispose()) };
 }
+
+/** `watchSqlTheme` for `panel`'s webview: posts stop, and the watch ends, when the panel is disposed. */
+export function watchPanelSqlTheme(panel: vscode.WebviewPanel): { send: () => Promise<void> } {
+  let disposed = false;
+  const theme = watchSqlTheme((message) => {
+    if (!disposed) {
+      void panel.webview.postMessage(message).then(undefined, () => undefined);
+    }
+  });
+  panel.onDidDispose(() => {
+    disposed = true;
+    theme.dispose();
+  });
+  return theme;
+}

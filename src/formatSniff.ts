@@ -10,6 +10,8 @@
  * No `vscode` import: unit-tested directly.
  */
 
+import * as fs from 'fs';
+
 /** What the first bytes of a file look like. */
 export type SniffedFormat =
   | 'empty'
@@ -24,6 +26,18 @@ export type SniffedFormat =
 
 /** How many leading bytes `sniffFormat` looks at (more are ignored). */
 export const SNIFF_BYTES = 512;
+
+/** The first `length` bytes (fewer for a shorter file) of the local file at `fsPath`, read without reading the rest. */
+export async function readFileHeadAt(fsPath: string, length: number = SNIFF_BYTES): Promise<Uint8Array> {
+  const handle = await fs.promises.open(fsPath, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
 
 /** First 16 bytes of every SQLite database file. */
 const SQLITE_MAGIC = 'SQLite format 3\0';

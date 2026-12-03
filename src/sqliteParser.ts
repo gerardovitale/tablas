@@ -1,5 +1,6 @@
 import initSqlJs from 'sql.js';
 import { looksLikeSuffix, sniffFormat } from './formatSniff';
+import { quoteIdentifier } from './sqlNames';
 import {
   clipNativeType,
   clipStat,
@@ -26,6 +27,9 @@ import {
 } from './filter';
 import {
   clampMaxRows,
+  emptyMultiTableData,
+  errorMessage,
+  pickTable,
   type Cell,
   type ColumnKind,
   type ColumnStats,
@@ -63,13 +67,6 @@ function loadSqlJs(): Promise<SqlJsStatic> {
   return sqlJsPromise;
 }
 
-// Double-quotes an identifier for safe interpolation into SQL, doubling any
-// embedded '"' per standard SQL escaping. Table/view names always come from
-// sqlite_master (not raw external input), but SQLite technically allows any
-// character in an identifier, including '"' and spaces.
-function quoteIdentifier(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
-}
 
 /**
  * SQL for a value as SQLite itself prints it (what the `sqlite3` CLI shows): `CAST(.. AS TEXT)`,
@@ -110,10 +107,6 @@ function columnNamesOf(handle: SqliteHandle, quotedTable: string): string[] {
   }
 }
 
-/** Shared "nothing to show" table shape -- 0-byte input and a valid-but-empty database both use it. */
-export function emptyParsedTable(): ParsedTable {
-  return { headers: [], rows: [], rowCount: 0, columnCount: 0 };
-}
 
 /** Opens a SQLite database from raw file bytes, sniffing the header first. */
 export async function openSqliteDatabase(
@@ -134,7 +127,7 @@ export async function openSqliteDatabase(
     const db = new SQL.Database(bytes);
     return { db, close: () => db.close() };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     return { error: { type: 'SqliteError', code: 'OpenFailed', message } };
   }
 }
@@ -427,9 +420,6 @@ export function readSqliteTable(
   const maxRows = clampMaxRows(maxRowsInput);
   const quoted = quoteIdentifier(tableName);
 
-  const countResult = handle.db.exec(`SELECT COUNT(*) FROM ${quoted}`);
-  const totalRowCount = Number(countResult[0]?.values[0]?.[0] ?? 0);
-
   // Headers from the uncast table (a zero-row prepare keeps them for an empty table), rows as
   // SQLite's own text.
   const headers = columnNamesOf(handle, quoted);
@@ -444,6 +434,11 @@ export function readSqliteTable(
       stmt.free();
     }
   }
+  // Fewer rows than the limit (or no limit) is the whole table: no second scan to count it.
+  const totalRowCount =
+    headers.length > 0 && (maxRows === undefined || rows.length < maxRows)
+      ? rows.length
+      : Number(handle.db.exec(`SELECT COUNT(*) FROM ${quoted}`)[0]?.values[0]?.[0] ?? 0);
 
   return {
     headers,
@@ -470,10 +465,9 @@ export function readSelectedTable(
   maxRowsInput?: number
 ): MultiTableData {
   if (tables.length === 0) {
-    return { tables: [], selectedTable: '', data: emptyParsedTable() };
+    return emptyMultiTableData();
   }
-  const target =
-    desiredTable && tables.some((t) => t.name === desiredTable) ? desiredTable : tables[0].name;
+  const target = pickTable(tables, desiredTable);
   const data = readSqliteTable(handle, target, maxRowsInput);
   return { tables, selectedTable: target, data };
 }
@@ -493,7 +487,7 @@ export async function parseSqlite(
   if (bytes.byteLength === 0) {
     return {
       success: true,
-      data: { tables: [], selectedTable: '', data: emptyParsedTable() },
+      data: emptyMultiTableData(),
       errors: [],
     };
   }
@@ -508,7 +502,7 @@ export async function parseSqlite(
     const data = readSelectedTable(opened, tables, selectedTable, maxRowsInput);
     return { success: true, data, errors: [] };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     return { success: false, errors: [{ type: 'SqliteError', code: 'ReadFailed', message }] };
   } finally {
     opened.close();

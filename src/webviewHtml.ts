@@ -1,5 +1,25 @@
+import * as crypto from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
+
+/** `registerCustomEditorProvider` options every table viewer uses. */
+export const CUSTOM_EDITOR_OPTIONS = {
+  supportsMultipleEditorsPerDocument: false,
+  webviewOptions: { retainContextWhenHidden: true },
+};
+
+/**
+ * Prepares a viewer panel's webview: scripts on, local resources limited to `media/`, and the
+ * shared HTML shell with a fresh CSP nonce.
+ */
+export function initWebview(webview: vscode.Webview, extensionPath: string, title: string): void {
+  webview.options = {
+    enableScripts: true,
+    localResourceRoots: [vscode.Uri.file(path.join(extensionPath, 'media'))],
+  };
+  const nonce = crypto.randomBytes(16).toString('hex');
+  webview.html = buildWebviewHtml(webview, extensionPath, nonce, title);
+}
 
 /** HTML shell shared by every table-viewer webview; `title` is the only per-format bit. */
 export function buildWebviewHtml(

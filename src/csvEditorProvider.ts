@@ -1,6 +1,5 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import * as crypto from 'crypto';
 import {
   csvRowsForFilter,
   csvStats,
@@ -26,16 +25,14 @@ import { createFileQuerySession, queryInfoFor } from './fileSqlHost';
 import type { CsvReadOptions } from './fileSqlEngine';
 import type { QuerySession } from './querySession';
 import {
-  isCancelQueryMessage,
-  isCloseResultMessage,
-  isRunQueryMessage,
-  queryDataMessage,
   type QueryPayload,
+  routeQueryMessage,
   type RunQueryMessage,
 } from './queryMessage';
-import { watchSqlTheme } from './sqlThemeHost';
-import { buildWebviewHtml } from './webviewHtml';
+import { watchPanelSqlTheme } from './sqlThemeHost';
+import { CUSTOM_EDITOR_OPTIONS, initWebview } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
+import { errorMessage } from './tableData';
 
 /** A CSV file's text and how to read it: decoded once, the delimiter fixed for table, stats and filters alike. */
 interface CsvSource {
@@ -96,10 +93,7 @@ export class CsvEditorProvider
     const disposable = vscode.window.registerCustomEditorProvider(
       CsvEditorProvider.viewType,
       provider,
-      {
-        supportsMultipleEditorsPerDocument: false,
-        webviewOptions: { retainContextWhenHidden: true },
-      }
+      CUSTOM_EDITOR_OPTIONS
     );
     return { disposable, provider };
   }
@@ -124,33 +118,14 @@ export class CsvEditorProvider
   ): Promise<void> {
     const webview = webviewPanel.webview;
 
-    webview.options = {
-      enableScripts: true,
-      localResourceRoots: [
-        vscode.Uri.file(path.join(this.context.extensionPath, 'media')),
-      ],
-    };
-
-    // Generate a per-request nonce for CSP
-    const nonce = crypto.randomBytes(16).toString('hex');
-
-    webview.html = buildWebviewHtml(webview, this.context.extensionPath, nonce, 'CSV Viewer');
+    initWebview(webview, this.context.extensionPath, 'CSV Viewer');
 
     // Stays registered for the document's lifetime: after the 'ready'
     // handshake it also answers 'get-stats' requests (the guard keeps a
     // duplicate 'ready' from parsing the file twice).
     let hasLoadedInitial = false;
     // The SQL box colours its text with the active theme's syntax colours (see `sqlThemeHost.ts`).
-    let panelDisposed = false;
-    const theme = watchSqlTheme((themeMessage) => {
-      if (!panelDisposed) {
-        void webview.postMessage(themeMessage).then(undefined, () => undefined);
-      }
-    });
-    webviewPanel.onDidDispose(() => {
-      panelDisposed = true;
-      theme.dispose();
-    });
+    const theme = watchPanelSqlTheme(webviewPanel);
     webview.onDidReceiveMessage(async (message) => {
       if (message?.type === 'ready') {
         if (hasLoadedInitial) {
@@ -168,15 +143,16 @@ export class CsvEditorProvider
         if (payload) {
           await webview.postMessage(filterDataMessage(payload));
         }
-      } else if (isRunQueryMessage(message)) {
-        const payload = await this.handleRunQuery(document, message);
-        if (payload) {
-          await webview.postMessage(queryDataMessage(payload));
-        }
-      } else if (isCancelQueryMessage(message)) {
-        this.handleCancelQuery(document, message.seq);
-      } else if (isCloseResultMessage(message)) {
-        await this.handleCloseResult(document, message.seq);
+      } else {
+        await routeQueryMessage(
+          message,
+          {
+            run: (run) => this.handleRunQuery(document, run),
+            cancel: (seq) => this.handleCancelQuery(document, seq),
+            close: (seq) => this.handleCloseResult(document, seq),
+          },
+          (reply) => webview.postMessage(reply)
+        );
       }
     });
   }
@@ -284,7 +260,7 @@ export class CsvEditorProvider
       // The SQL box is offered next to the table (see `queryInfoFor`).
       return { ...outcome, data: { ...outcome.data, sourceNote }, ...queryInfoFor(uri, 'csv') };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       return {
         success: false as const,
         errors: [{ type: 'IOError', code: 'ReadFailed', message }],

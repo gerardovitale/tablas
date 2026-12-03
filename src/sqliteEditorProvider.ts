@@ -1,8 +1,5 @@
 import * as vscode from 'vscode';
-import * as path from 'path';
-import * as crypto from 'crypto';
 import {
-  emptyParsedTable,
   listSqliteTables,
   openSqliteDatabase,
   readSelectedTable,
@@ -20,8 +17,8 @@ import {
 } from './filter';
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
-import type { MultiTableParseOutcome } from './tableData';
-import { buildWebviewHtml } from './webviewHtml';
+import { emptyMultiTableData, errorMessage, type MultiTableParseOutcome } from './tableData';
+import { initWebview } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
 
 export class SqliteDocument implements vscode.CustomDocument {
@@ -80,17 +77,7 @@ export class SqliteEditorProvider
   ): Promise<void> {
     const webview = webviewPanel.webview;
 
-    webview.options = {
-      enableScripts: true,
-      localResourceRoots: [
-        vscode.Uri.file(path.join(this.context.extensionPath, 'media')),
-      ],
-    };
-
-    // Generate a per-request nonce for CSP
-    const nonce = crypto.randomBytes(16).toString('hex');
-
-    webview.html = buildWebviewHtml(webview, this.context.extensionPath, nonce, 'SQLite Viewer');
+    initWebview(webview, this.context.extensionPath, 'SQLite Viewer');
 
     // Unlike CSV/Parquet's one-shot 'ready' listener (which disposes
     // itself), this stays registered for the document's lifetime: it also
@@ -142,7 +129,7 @@ export class SqliteEditorProvider
       if (bytes.byteLength === 0) {
         return {
           success: true,
-          data: { tables: [], selectedTable: '', data: emptyParsedTable() },
+          data: emptyMultiTableData(),
           errors: [],
         };
       }
@@ -157,7 +144,7 @@ export class SqliteEditorProvider
       const data = readSelectedTable(opened, tables, undefined, getMaxRowsSetting());
       return { success: true, data, errors: [] };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       return {
         success: false,
         errors: [{ type: 'IOError', code: 'ReadFailed', message }],
@@ -190,7 +177,7 @@ export class SqliteEditorProvider
       const data = readSelectedTable(document.handle, tables, table, getMaxRowsSetting());
       return { success: true, data, errors: [] };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       return {
         success: false,
         errors: [{ type: 'SqliteError', code: 'ReadFailed', message }],

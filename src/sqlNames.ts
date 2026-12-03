@@ -40,6 +40,11 @@ export function quoteIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+/** `text` as a single-quoted SQL string literal (embedded quotes doubled). */
+export function quoteSqlString(text: string): string {
+  return `'${text.replace(/'/g, "''")}'`;
+}
+
 /**
  * `name` as it is written in SQL: bare when it is a plain identifier (letters, digits and
  * underscores, not starting with a digit) that is not a keyword, quoted otherwise.

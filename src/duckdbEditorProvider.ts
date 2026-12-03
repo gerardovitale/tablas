@@ -1,6 +1,5 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import {
   duckdbDropCurrentResult,
@@ -9,7 +8,6 @@ import {
   duckdbResultStats,
   duckdbTableFilter,
   duckdbTableStats,
-  emptyParsedTable,
   isRetryableReloadFailure,
   listDuckdbTables,
   openDuckdbDatabase,
@@ -31,22 +29,18 @@ import {
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
 import {
-  isCancelQueryMessage,
-  isCloseResultMessage,
-  isRunQueryMessage,
-  queryDataMessage,
-  queryPayload,
   QUERY_UNAVAILABLE_MESSAGE,
+  queryPayload,
   type QueryPayload,
+  routeQueryMessage,
   type RunQueryMessage,
 } from './queryMessage';
-import type { MultiTableData, MultiTableParseOutcome } from './tableData';
+import { emptyMultiTableData, errorMessage, type MultiTableData, type MultiTableParseOutcome } from './tableData';
 import { ReloadRunner, ReloadScheduler, retryReload } from './reloadScheduler';
 import { columnDescriptionsFor, findTableRef, type TableTarget } from './dbt';
-import { sqlThemeMessage } from './sqlTheme';
-import { loadSqlColors, SQL_THEME_SETTINGS } from './sqlThemeHost';
+import { watchSqlTheme } from './sqlThemeHost';
 import { getDbtProjectRoots } from './dbtCommands';
-import { buildWebviewHtml } from './webviewHtml';
+import { initWebview } from './webviewHtml';
 import { getAutoRefreshSetting, getMaxRowsSetting } from './config';
 
 /** Quiet period after the last file event before a changed file is re-read. */
@@ -307,15 +301,7 @@ export class DuckdbEditorProvider
   ): Promise<void> {
     const webview = webviewPanel.webview;
 
-    webview.options = {
-      enableScripts: true,
-      localResourceRoots: [vscode.Uri.file(path.join(this.context.extensionPath, 'media'))],
-    };
-
-    // Generate a per-request nonce for CSP
-    const nonce = crypto.randomBytes(16).toString('hex');
-
-    webview.html = buildWebviewHtml(webview, this.context.extensionPath, nonce, 'DuckDB Viewer');
+    initWebview(webview, this.context.extensionPath, 'DuckDB Viewer');
 
     // Unlike CSV/Parquet's one-shot 'ready' listener (which disposes
     // itself), this stays registered for the document's lifetime: it also
@@ -335,6 +321,11 @@ export class DuckdbEditorProvider
         // webview went away between the check and the call
       }
     };
+    // Every table payload goes through here, so `onDidPostDuckdbData` sees exactly what was posted.
+    const postData = (outcome: MultiTableParseOutcome): void => {
+      post({ type: 'duckdb-data', payload: outcome });
+      this._onDidPostDuckdbData.fire(outcome);
+    };
     let initialLoading: Promise<MultiTableParseOutcome> | undefined;
     // Re-reads the file and posts the result, one at a time (see `ReloadRunner`): a request
     // that lands mid-reload runs once more afterwards and cuts the running one's retries short.
@@ -351,8 +342,7 @@ export class DuckdbEditorProvider
       onStart: () => post({ type: 'reload-status', state: 'refreshing' }),
       publish: (outcome) => {
         if (outcome.success) {
-          post({ type: 'duckdb-data', payload: outcome });
-          this._onDidPostDuckdbData.fire(outcome);
+          postData(outcome);
         } else {
           // Keep what is on screen; just say why it is not up to date.
           const reason = outcome.errors.map((e) => e.message).join('\n');
@@ -393,18 +383,14 @@ export class DuckdbEditorProvider
           return 'shown';
         }
         const outcome = await this.handleSelectTable(document, ref.name);
-        if (!outcome || panelDisposed) {
-          return 'unavailable';
-        }
-        if (!outcome.success) {
-          // Not pushed: an error page would replace what the user is looking at.
+        if (!outcome || panelDisposed || !outcome.success) {
+          // A failure is not pushed: an error page would replace what the user is looking at.
           return 'unavailable';
         }
         // `hostSelected`: not the user's pick, so the webview must not drop it as a stale reply.
         // Posted whatever table it turned out to be, so the webview and the host agree.
         const pushed: MultiTableParseOutcome = { ...outcome, data: { ...outcome.data, hostSelected: true } };
-        post({ type: 'duckdb-data', payload: pushed });
-        this._onDidPostDuckdbData.fire(pushed);
+        postData(pushed);
         // A reload can swap the handle between the lookup and the read; the table asked for
         // may be gone from the new one, and the read then falls back to another. One that was
         // found but could not be read is not "shown" either: the panel has an error under the picker.
@@ -456,17 +442,7 @@ export class DuckdbEditorProvider
     }
     // The SQL box colours its text with the active theme's syntax colours, which a webview
     // is not given: send them now, and again when the theme or its customizations change.
-    const sendSqlTheme = async (): Promise<void> => {
-      post(sqlThemeMessage(await loadSqlColors()));
-    };
-    const themeSubscriptions = [
-      vscode.window.onDidChangeActiveColorTheme(() => void sendSqlTheme()),
-      vscode.workspace.onDidChangeConfiguration((event) => {
-        if (SQL_THEME_SETTINGS.some((setting) => event.affectsConfiguration(setting))) {
-          void sendSqlTheme();
-        }
-      }),
-    ];
+    const theme = watchSqlTheme(post);
     webviewPanel.onDidDispose(() => {
       panelDisposed = true;
       this.panels.delete(webviewPanel);
@@ -474,7 +450,7 @@ export class DuckdbEditorProvider
       reloader.dispose();
       scheduler?.dispose();
       watcher?.dispose();
-      themeSubscriptions.forEach((subscription) => subscription.dispose());
+      theme.dispose();
       if (this.refreshers.get(key) === runReload) {
         this.refreshers.delete(key);
       }
@@ -495,20 +471,18 @@ export class DuckdbEditorProvider
           return;
         }
         hasLoadedInitial = true;
-        void sendSqlTheme();
+        void theme.send();
         initialLoading = this.loadInitial(document);
         const outcome = await initialLoading;
         // `post`, not `webview.postMessage`: the panel may be gone by now, and an
         // unawaited async listener has nobody to catch the rejection.
-        post({ type: 'duckdb-data', payload: outcome });
-        this._onDidPostDuckdbData.fire(outcome);
+        postData(outcome);
       } else if (message?.type === 'select-table' && typeof message.table === 'string') {
         const outcome = await this.handleSelectTable(document, message.table);
         // undefined means the database isn't open yet (shouldn't happen
         // given the ready-gate above, but cheap to guard) -- no-op.
         if (outcome) {
-          post({ type: 'duckdb-data', payload: outcome });
-          this._onDidPostDuckdbData.fire(outcome);
+          postData(outcome);
         }
       } else if (message?.type === 'refresh') {
         await runReload();
@@ -522,15 +496,16 @@ export class DuckdbEditorProvider
         if (payload) {
           post(filterDataMessage(payload));
         }
-      } else if (isRunQueryMessage(message)) {
-        const payload = await this.handleRunQuery(document, message);
-        if (payload) {
-          post(queryDataMessage(payload));
-        }
-      } else if (isCancelQueryMessage(message)) {
-        this.handleCancelQuery(document, message.seq);
-      } else if (isCloseResultMessage(message)) {
-        await this.handleCloseResult(document, message.seq);
+      } else {
+        await routeQueryMessage(
+          message,
+          {
+            run: (run) => this.handleRunQuery(document, run),
+            cancel: (seq) => this.handleCancelQuery(document, seq),
+            close: (seq) => this.handleCloseResult(document, seq),
+          },
+          post
+        );
       }
     });
   }
@@ -567,7 +542,7 @@ export class DuckdbEditorProvider
       const { bytes, options } = await readDatabase(document.uri, document.takePrefetched());
       if (bytes.byteLength === 0) {
         // Still advertises refresh: the file may be about to be written.
-        const empty: MultiTableData = { tables: [], selectedTable: '', data: emptyParsedTable() };
+        const empty = emptyMultiTableData();
         return { success: true, data: this.publish(document, empty), errors: [] };
       }
 
@@ -619,7 +594,7 @@ export class DuckdbEditorProvider
       }
       return { success: true, data: this.publish(document, data), errors: [] };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       return {
         success: false,
         errors: [{ type: 'IOError', code: 'ReadFailed', message }],
@@ -754,7 +729,7 @@ export class DuckdbEditorProvider
         throw err;
       }
     } catch (err) {
-      return failed('ReloadFailed', err instanceof Error ? err.message : String(err));
+      return failed('ReloadFailed', errorMessage(err));
     }
 
     if (document.isDisposed) {
@@ -857,7 +832,7 @@ export class DuckdbEditorProvider
       }
       return { success: true, data: this.publish(document, data), errors: [] };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       // The page that shows this has no picker; a refresh is the way back to the tables.
       return {
         success: false,
@@ -931,7 +906,7 @@ export class DuckdbEditorProvider
       });
       return outcome === undefined ? undefined : queryPayload(message, outcome);
     } catch (err) {
-      return queryPayload(message, { error: err instanceof Error ? err.message : String(err) });
+      return queryPayload(message, { error: errorMessage(err) });
     } finally {
       if (document.queryRun === run) {
         document.queryRun = undefined;

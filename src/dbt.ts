@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { sniffFormat, SNIFF_BYTES } from './formatSniff';
-import { MAIN_SCHEMA, type TableRef } from './tableData';
+import { readFileHeadAt, sniffFormat } from './formatSniff';
+import { errorMessage, MAIN_SCHEMA, type TableRef } from './tableData';
 
 /**
  * Light dbt awareness, no `vscode` import (unit-tested from `test/unit/`): find a
@@ -277,7 +277,7 @@ async function readManifest(file: string, stat: fs.Stats): Promise<ManifestResul
     return { index };
   } catch (err) {
     manifestCache.delete(file);
-    return { error: 'invalid', message: `The manifest at ${file} could not be read: ${err instanceof Error ? err.message : String(err)}` };
+    return { error: 'invalid', message: `The manifest at ${file} could not be read: ${errorMessage(err)}` };
   }
 }
 
@@ -380,14 +380,7 @@ export async function isDuckdbWarehouseFile(fsPath: string): Promise<boolean> {
     return true;
   }
   try {
-    const handle = await fs.promises.open(fsPath, 'r');
-    try {
-      const head = Buffer.alloc(SNIFF_BYTES);
-      const { bytesRead } = await handle.read(head, 0, SNIFF_BYTES, 0);
-      return sniffFormat(head.subarray(0, bytesRead)) === 'duckdb';
-    } finally {
-      await handle.close();
-    }
+    return sniffFormat(await readFileHeadAt(fsPath)) === 'duckdb';
   } catch {
     return false;
   }

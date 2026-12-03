@@ -46,9 +46,13 @@ import {
 } from './filter';
 import { QUERY_CANCELLED_MESSAGE, RESULT_GONE_REASON, type QueryOutcome } from './queryMessage';
 import { describeSniffedFormat, looksLikeSuffix, sniffFormat } from './formatSniff';
-import { quoteIdentifierIfNeeded } from './sqlNames';
+import { quoteIdentifier, quoteIdentifierIfNeeded, quoteSqlString } from './sqlNames';
 import {
   clampMaxRows,
+  emptyMultiTableData,
+  emptyParsedTable,
+  errorMessage,
+  pickTable,
   type Cell,
   MAIN_SCHEMA,
   type ColumnKind,
@@ -128,14 +132,6 @@ export function tempCopyName(fileName: string | undefined): string {
   return cleaned === '' || cleaned.startsWith('.') ? DEFAULT_TEMP_NAME : cleaned.slice(0, 200);
 }
 
-// Double-quotes an identifier for safe interpolation into SQL, doubling any
-// embedded '"' per standard SQL escaping -- mirrors sqliteParser.ts's
-// quoteIdentifier. Table/view names always come from information_schema
-// (not raw external input), but DuckDB, like SQLite, allows any character
-// in a quoted identifier.
-function quoteIdentifier(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
-}
 
 /**
  * Reads `from` (a quoted table, or `table AS s(..) WHERE ..`) as the text DuckDB itself prints
@@ -172,10 +168,6 @@ export function stringifyDuckdbCell(value: Json): Cell {
   return JSON.stringify(value);
 }
 
-/** Shared "nothing to show" table shape, mirroring sqliteParser.ts/xlsxParser.ts. */
-export function emptyParsedTable(): ParsedTable {
-  return { headers: [], rows: [], rowCount: 0, columnCount: 0 };
-}
 
 /**
  * DuckDB's message when the file's storage version is newer than the bundled
@@ -253,7 +245,7 @@ async function applyFileSearchPath(connection: DuckDBConnection, searchDir: stri
     return;
   }
   try {
-    await connection.run(`SET file_search_path = '${searchDir.replace(/'/g, "''")}'`);
+    await connection.run(`SET file_search_path = ${quoteSqlString(searchDir)}`);
   } catch {
     // best-effort, as described above
   }
@@ -369,7 +361,7 @@ export async function openDuckdbDatabase(
     }
   } catch (err) {
     removeTemp();
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     return { error: { type: 'DuckdbError', code: 'OpenFailed', message } };
   }
 
@@ -379,7 +371,7 @@ export async function openDuckdbDatabase(
     ({ instance, walDropped } = await createReadOnlyInstance(tempFilePath));
   } catch (err) {
     removeTemp();
-    const raw = err instanceof Error ? err.message : String(err);
+    const raw = errorMessage(err);
     const message = withSniffedFormat(describeDuckdbOpenError(raw, version()), bytes);
     return { error: { type: 'DuckdbError', code: duckdbOpenErrorCode(raw), message } };
   }
@@ -416,7 +408,7 @@ export async function openDuckdbDatabase(
       // best-effort, as above
     }
     removeTemp();
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     return { error: { type: 'DuckdbError', code: 'OpenFailed', message } };
   }
 }
@@ -702,6 +694,25 @@ export function duckdbResultStats(handle: DuckdbHandle, resultSeq: number): Prom
   });
 }
 
+/**
+ * Interrupts the handle's running statement once `ms` have passed; `timedOut()` tells a failure
+ * caused by that apart from any other. Only call inside the handle's own `runExclusive` callback
+ * (`interrupt()` is connection-wide), and always `clear()` it in a `finally`.
+ */
+function startTimeLimit(handle: DuckdbHandle, ms: number): { timedOut: () => boolean; clear: () => void } {
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    handle.connection.interrupt();
+  }, ms);
+  return { timedOut: () => timedOut, clear: () => clearTimeout(timer) };
+}
+
+/** Drops a table the handle created (a query result), ignoring any failure. */
+function dropTable(handle: DuckdbHandle, quoted: string): Promise<unknown> {
+  return handle.connection.run(`DROP TABLE IF EXISTS ${quoted}`).catch(() => undefined);
+}
+
 /** `resolve` runs inside the queue, so a result dropped while this waited is seen as gone. */
 function statsFor(
   handle: DuckdbHandle,
@@ -716,22 +727,18 @@ function statsFor(
     if (cached.hit) {
       return cached.stats;
     }
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      handle.connection.interrupt();
-    }, statsLimits.duckdbTimeoutMs);
+    const limit = startTimeLimit(handle, statsLimits.duckdbTimeoutMs);
     let stats: TableStats | undefined;
     try {
       stats = await computeDuckdbStats(handle, target.quoted);
     } catch (err) {
-      if (timedOut) {
+      if (limit.timedOut()) {
         stats = skippedStats(STATS_TIMED_OUT_REASON);
       } else {
         reportStatsFailure(err);
       }
     } finally {
-      clearTimeout(timer);
+      limit.clear();
     }
     statsCache.store(handle, target.key, stats);
     return stats;
@@ -870,11 +877,7 @@ function filterFor(
     if (quotedTable === undefined) {
       return { failedReason: RESULT_GONE_REASON };
     }
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      handle.connection.interrupt();
-    }, filterLimits.duckdbTimeoutMs);
+    const limit = startTimeLimit(handle, filterLimits.duckdbTimeoutMs);
     try {
       const schemaReader = await handle.connection.runAndReadAll(`SELECT * FROM ${quotedTable} LIMIT 0`);
       const headers = schemaReader.columnNames();
@@ -900,13 +903,13 @@ function filterFor(
       }
       return { rows: await readTextRows(handle, from, clampMaxRows(maxRows), params, types), matchCount };
     } catch (err) {
-      if (timedOut) {
+      if (limit.timedOut()) {
         return { failedReason: FILTER_TIMED_OUT_REASON };
       }
       reportFilterFailure(err);
       return { failedReason: FILTER_FAILED_REASON };
     } finally {
-      clearTimeout(timer);
+      limit.clear();
     }
   });
 }
@@ -1005,7 +1008,7 @@ async function materializeResult(
       appender.closeSync();
     }
   } catch {
-    await handle.connection.run(`DROP TABLE IF EXISTS ${quoted}`).catch(() => undefined);
+    await dropTable(handle, quoted);
     return undefined;
   }
   return { seq, sqlName, quoted };
@@ -1016,7 +1019,7 @@ async function registerResult(handle: DuckdbHandle, table: ResultTable): Promise
   const previous = resultTables.get(handle);
   resultTables.set(handle, table);
   if (previous) {
-    await handle.connection.run(`DROP TABLE IF EXISTS ${previous.quoted}`).catch(() => undefined);
+    await dropTable(handle, previous.quoted);
   }
 }
 
@@ -1025,14 +1028,7 @@ async function registerResult(handle: DuckdbHandle, table: ResultTable): Promise
  * its table. A newer result is left alone. Never throws.
  */
 export function duckdbDropResult(handle: DuckdbHandle, seq: number): Promise<void> {
-  return runExclusive(handle, async () => {
-    const current = resultTables.get(handle);
-    if (!current || current.seq !== seq) {
-      return;
-    }
-    resultTables.delete(handle);
-    await handle.connection.run(`DROP TABLE IF EXISTS ${current.quoted}`).catch(() => undefined);
-  });
+  return dropResult(handle, seq);
 }
 
 /**
@@ -1040,13 +1036,18 @@ export function duckdbDropResult(handle: DuckdbHandle, seq: number): Promise<voi
  * a run still in flight when the user picked a table has registered its result by then.
  */
 export function duckdbDropCurrentResult(handle: DuckdbHandle): Promise<void> {
+  return dropResult(handle);
+}
+
+/** Drops the handle's result table, only if it is `seq`'s when one is given; queued. Never throws. */
+function dropResult(handle: DuckdbHandle, seq?: number): Promise<void> {
   return runExclusive(handle, async () => {
     const current = resultTables.get(handle);
-    if (!current) {
+    if (!current || (seq !== undefined && current.seq !== seq)) {
       return;
     }
     resultTables.delete(handle);
-    await handle.connection.run(`DROP TABLE IF EXISTS ${current.quoted}`).catch(() => undefined);
+    await dropTable(handle, current.quoted);
   });
 }
 
@@ -1150,11 +1151,7 @@ export function duckdbRunQuery(
       return cancelled;
     }
     const started = Date.now();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      handle.connection.interrupt();
-    }, queryLimits.duckdbTimeoutMs);
+    const limit = startTimeLimit(handle, queryLimits.duckdbTimeoutMs);
     const onAbort = (): void => handle.connection.interrupt();
     signal?.addEventListener('abort', onAbort);
     let stream: DuckDBResult | undefined;
@@ -1233,7 +1230,7 @@ export function duckdbRunQuery(
           // The read-back failed (the time limit's interrupt can land here): the query itself
           // finished, so show its rows from the chunks below, as a result without a table, and
           // keep the previous result as it was.
-          await handle.connection.run(`DROP TABLE IF EXISTS ${table.quoted}`).catch(() => undefined);
+          await dropTable(handle, table.quoted);
           table = undefined;
           rows = undefined;
         }
@@ -1268,13 +1265,13 @@ export function duckdbRunQuery(
       if (signal?.aborted) {
         return cancelled;
       }
-      if (timedOut) {
+      if (limit.timedOut()) {
         return { error: `The query was stopped after ${queryLimits.duckdbTimeoutMs / 1000} s (the limit for queries run from Tablas).` };
       }
-      const raw = err instanceof Error ? err.message : String(err);
+      const raw = errorMessage(err);
       return { error: raw.replace(/^Failed to extract statements: /, '') };
     } finally {
-      clearTimeout(timer);
+      limit.clear();
       signal?.removeEventListener('abort', onAbort);
       try {
         stream?.closeSync();
@@ -1324,17 +1321,16 @@ export async function readSelectedTable(
   maxRowsInput?: number
 ): Promise<MultiTableData> {
   if (tables.length === 0) {
-    return { tables: [], selectedTable: '', data: emptyParsedTable() };
+    return emptyMultiTableData();
   }
-  const target =
-    desiredTable && tables.some((t) => t.name === desiredTable) ? desiredTable : tables[0].name;
+  const target = pickTable(tables, desiredTable);
   try {
     const data = await readDuckdbTable(handle, target, maxRowsInput);
     return { tables, selectedTable: target, data };
   } catch (err) {
     // A view can fail on its own (e.g. `read_parquet` over files that are not
     // there). Keep the table list so the user can pick another table.
-    const tableError = err instanceof Error ? err.message : String(err);
+    const tableError = errorMessage(err);
     return { tables, selectedTable: target, data: emptyParsedTable(), tableError };
   }
 }
@@ -1355,7 +1351,7 @@ export async function parseDuckdb(
   if (bytes.byteLength === 0) {
     return {
       success: true,
-      data: { tables: [], selectedTable: '', data: emptyParsedTable() },
+      data: emptyMultiTableData(),
       errors: [],
     };
   }
@@ -1370,7 +1366,7 @@ export async function parseDuckdb(
     const data = await readSelectedTable(opened, tables, selectedTable, maxRowsInput);
     return { success: true, data, errors: [] };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     return { success: false, errors: [{ type: 'DuckdbError', code: 'ReadFailed', message }] };
   } finally {
     opened.close();

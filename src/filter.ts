@@ -188,20 +188,8 @@ export function parseColumnFilter(text: string): { filter: ColumnFilter } | { er
   return { filter: { op: 'contains', value: t } };
 }
 
-function compareNumbers(op: CompareOp, a: number, b: number): boolean {
-  switch (op) {
-    case 'gt':
-      return a > b;
-    case 'gte':
-      return a >= b;
-    case 'lt':
-      return a < b;
-    default:
-      return a <= b;
-  }
-}
-
-function compareStrings(op: CompareOp, a: string, b: string): boolean {
+/** `a <op> b`, for two numbers or two strings. */
+function compare<T extends number | string>(op: CompareOp, a: T, b: T): boolean {
   switch (op) {
     case 'gt':
       return a > b;
@@ -239,14 +227,14 @@ export function compileCellPredicate(filter: ColumnFilter): (cell: string) => bo
       if (operand !== undefined) {
         return (cell) => {
           const n = parseNumber(cell);
-          return n !== undefined && compareNumbers(op, n, operand);
+          return n !== undefined && compare(op, n, operand);
         };
       }
       if (isIsoDateOperand(value)) {
         return (cell) =>
-          ISO_DATE_PREFIX_RE.test(cell) && compareStrings(op, cell.slice(0, ISO_DAY_LENGTH), value);
+          ISO_DATE_PREFIX_RE.test(cell) && compare(op, cell.slice(0, ISO_DAY_LENGTH), value);
       }
-      return (cell) => cell.trim() !== '' && compareStrings(op, cell, value);
+      return (cell) => cell.trim() !== '' && compare(op, cell, value);
     }
   }
 }

@@ -3,8 +3,9 @@ import * as os from 'os';
 import * as path from 'path';
 import { DuckDBInstance, version } from '@duckdb/node-api';
 import { DUCKDB_INSTANCE_SETTINGS, tempCopyName, type DuckdbHandle } from './duckdbParser';
-import { quoteIdentifier, viewNameForFile } from './sqlNames';
+import { quoteIdentifier, quoteSqlString, viewNameForFile } from './sqlNames';
 import type { TextEncodingName } from './textDecode';
+import { errorMessage } from './tableData';
 
 /**
  * The DuckDB engine behind a Parquet or CSV file: an in-memory DuckDB with the file exposed as a
@@ -84,11 +85,9 @@ export interface FileSqlError {
 /** Characters DuckDB expands in a path (`*.parquet`, `data_[0-9].csv`, `{a,b}`), so such a path is copied instead. */
 const GLOB_CHARACTERS = /[*?[\]{}]/;
 
-const sqlString = (text: string): string => `'${text.replace(/'/g, "''")}'`;
-
 /** The `FROM` source of the view: how DuckDB reads the file. */
 function readerSql(format: FileSqlFormat, filePath: string, csv: CsvReadOptions = {}): string {
-  const literal = sqlString(filePath);
+  const literal = quoteSqlString(filePath);
   if (format === 'parquet') {
     return `read_parquet(${literal})`;
   }
@@ -98,8 +97,8 @@ function readerSql(format: FileSqlFormat, filePath: string, csv: CsvReadOptions 
   const encoding = csv.encoding && duckdbEncoding(csv.encoding);
   return (
     `read_csv(${literal}, header = true` +
-    (csv.delimiter ? `, delim = ${sqlString(csv.delimiter)}` : '') +
-    (encoding ? `, encoding = ${sqlString(encoding)}` : '') +
+    (csv.delimiter ? `, delim = ${quoteSqlString(csv.delimiter)}` : '') +
+    (encoding ? `, encoding = ${quoteSqlString(encoding)}` : '') +
     ')'
   );
 }
@@ -122,7 +121,7 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
   };
   const fail = (err: unknown): FileSqlError => {
     removeTemp();
-    return { error: err instanceof Error ? err.message : String(err) };
+    return { error: errorMessage(err) };
   };
 
   let filePath: string;
@@ -185,7 +184,7 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
     try {
       // Spill files go to the private folder, not the extension host's working directory; UTC so
       // timestamps print the same on every machine (a CSV timestamp has no zone of its own).
-      await connection.run(`SET temp_directory = '${(tempDir as string).replace(/'/g, "''")}'`);
+      await connection.run(`SET temp_directory = ${quoteSqlString(tempDir as string)}`);
       await connection.run(`SET TimeZone = 'UTC'`);
       await connection.run(
         `CREATE VIEW ${quoteIdentifier(viewNameForFile(source.fileName))} AS SELECT * FROM ${readerSql(source.format, filePath, source.csv)}`
@@ -212,7 +211,7 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
  */
 function describeOpenFailure(err: unknown, format: FileSqlFormat): string {
   // DuckDB appends the statement it was running (`LINE 1: CREATE VIEW ...`), which is ours, not the user's.
-  const raw = (err instanceof Error ? err.message : String(err)).replace(/\n+LINE \d+:[\s\S]*$/, '');
+  const raw = errorMessage(err).replace(/\n+LINE \d+:[\s\S]*$/, '');
   const hint =
     format === 'csv'
       ? '\n\nThe table view reads CSV more leniently than DuckDB does (rows of different lengths, other encodings, unusual delimiters).'
