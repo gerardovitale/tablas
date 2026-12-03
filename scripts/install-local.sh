@@ -34,7 +34,7 @@ Publishing is done by GitHub Actions, not from this machine (see PUBLISHING.md):
     Actions, repository gerardovitale/tablas, workflow publish.yml. No Personal
     Access Token is needed (global Azure DevOps PATs are retired on 2026-12-01).
 
-To publish a new version:
+To publish a new version (scripts/release.sh does a-e with checks: prepare, commit, tag):
   a. Bump version in package.json (e.g. 0.1.0 -> 0.2.0) and package-lock.json
   b. Move [Unreleased] in CHANGELOG.md into a dated "## [0.2.0] - YYYY-MM-DD"
   c. Push main and wait for the "Package" workflow to be green

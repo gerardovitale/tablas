@@ -23,6 +23,8 @@ Tracks the release process. **0.1.0 was published on 2026-11-21 for all 8 target
 
 Nothing is published from a laptop. A published version cannot be replaced. **A release is a pushed `vX.Y.Z` tag.**
 
+`scripts/release.sh` runs steps 1-4 below with checks between them: `prepare X.Y.Z [--bump-duckdb|--keep-duckdb]` (DuckDB pin check, version, dated changelog), `commit X.Y.Z` (full `npm test`, commit, push), `tag X.Y.Z` (waits for a green Package run, asks you to type the version, pushes the tag). In Claude Code, `/release [X.Y.Z]` (`.claude/skills/release/SKILL.md`) drives the same script and adds the changelog review and the semver choice. The manual steps:
+
 1. Bump `version` in `package.json` (and `package-lock.json`: `npm install --package-lock-only`), and turn `[Unreleased]` in `CHANGELOG.md` into a dated `## [X.Y.Z] - YYYY-MM-DD` section (the day you publish). Run `npm test`.
 2. Commit, push `main`, and wait for the **Package** workflow to be green on all 8 targets.
 3. `bash scripts/check-release.sh X.Y.Z --on-main HEAD` (the same check the workflow runs: `package.json` version, a dated changelog heading, the commit is on `origin/main`).
@@ -32,7 +34,7 @@ Nothing is published from a laptop. A published version cannot be replaced. **A 
 
 **Rehearsal / manual fallback:** Actions -> **Publish** -> *Run workflow* on `main`. With **publish unticked** it only rebuilds and smoke-tests every target (and uploads the `.vsix` files as artifacts). With **publish ticked** and **confirm_version** set to the version in `package.json` it publishes (it refuses if they differ, so a stray tick does nothing); **targets** (space-separated, e.g. `linux-x64 win32-x64`; empty means all 8) limits which targets are published. A manual run makes no GitHub Release or tag.
 
-**Trusted Publishing and tags:** the policy names `publish.yml` with no environment and no branch/tag condition, but until the first tag-triggered release it is untested that the Marketplace accepts an OIDC token whose ref is `refs/tags/vX.Y.Z` (all 0.1.0 publishes ran from `refs/heads/main`). If the first tag run's *publish* step is rejected for that reason, nothing was published: use the manual run on `main` instead (it makes no GitHub Release; create it by hand with `gh release create vX.Y.Z <the .vsix files from the run's artifacts> --notes-file <changelog section>`), and record the finding here.
+**Trusted Publishing and tags:** the policy names `publish.yml` with no environment and no branch/tag condition, and the Marketplace accepts the OIDC token of a tag-triggered run: 0.3.0 was the first release published from a tag (`v0.3.0`, run 47155892494, 2026-12-03; all 8 targets published, GitHub Release created). If a later tag run's *publish* step is ever rejected by Trusted Publishing, nothing was published: use the manual run on `main` instead (it makes no GitHub Release; create it by hand with `gh release create vX.Y.Z <the .vsix files from the run's artifacts> --notes-file <changelog section>`), and record the finding here.
 
 **Recommended GitHub setting:** a repository ruleset restricting creation, update and deletion of `v*` tags to admins, since pushing one now publishes to the Marketplace.
 
