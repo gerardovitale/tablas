@@ -68,17 +68,15 @@ const CP1252_HIGH = [
   0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x9d, 0x017e, 0x0178,
 ];
 
-function decodeWindows1252(bytes: Uint8Array): string {
-  try {
-    return new TextDecoder('windows-1252').decode(bytes);
-  } catch {
-    // Without ICU data: map it by hand (the rest of the bytes are Latin-1 code points).
-    let out = '';
-    const CHUNK = 8192;
-    for (let start = 0; start < bytes.length; start += CHUNK) {
-      const codes = Array.from(bytes.subarray(start, start + CHUNK), (b) => (b >= 0x80 && b <= 0x9f ? CP1252_HIGH[b - 0x80] : b));
-      out += String.fromCharCode(...codes);
-    }
-    return out;
-  }
+/**
+ * Not through `TextDecoder('windows-1252')`: some Node versions (seen on 20.20.2, the CI runner's)
+ * accept that label without throwing but decode it as ISO-8859-1, turning 0x80-0x9F (`€`, `“`,
+ * `”`, `–`, ...) into C1 control characters. Instead: Node's native Latin-1 decode (every byte is
+ * its own code point), then only 0x80-0x9F remapped. About as fast as the native decoder on a
+ * large file; a per-byte JS map was ~10x slower, on the shared extension-host thread.
+ */
+export function decodeWindows1252(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    .toString('latin1')
+    .replace(/[\x80-\x9f]/g, (ch) => String.fromCharCode(CP1252_HIGH[ch.charCodeAt(0) - 0x80]));
 }

@@ -4,7 +4,7 @@ import * as path from 'path';
 import { DuckDBInstance, version } from '@duckdb/node-api';
 import { DUCKDB_INSTANCE_SETTINGS, tempCopyName, type DuckdbHandle } from './duckdbParser';
 import { quoteIdentifier, quoteSqlString, viewNameForFile } from './sqlNames';
-import type { TextEncodingName } from './textDecode';
+import { decodeWindows1252, type TextEncodingName } from './textDecode';
 import { errorMessage } from './tableData';
 
 /**
@@ -45,9 +45,11 @@ export interface CsvReadOptions {
 
 /**
  * DuckDB's name for an encoding (`read_csv` knows UTF-8, UTF-16 and Latin-1 without an
- * extension). Windows-1252 is read as Latin-1, which differs only in 0x80-0x9F (`€`, curly quotes).
- * DuckDB's `utf-16` is little-endian only, so a big-endian file is first copied byte-swapped
- * (`swapUtf16Bytes`).
+ * extension). DuckDB's `utf-16` is little-endian only, so a big-endian file is first copied
+ * byte-swapped (`swapUtf16Bytes`). Windows-1252 is not read as DuckDB's `latin-1`: that refuses
+ * the whole file ("File is not latin-1 encoded") at the first byte in 0x80-0x9F (`€`, curly
+ * quotes, dashes), which Excel's "CSV" is full of, so such a file is copied as UTF-8 instead
+ * (`copyBytesFor`).
  */
 function duckdbEncoding(encoding: TextEncodingName): string | undefined {
   switch (encoding) {
@@ -57,7 +59,23 @@ function duckdbEncoding(encoding: TextEncodingName): string | undefined {
     case 'utf-16be':
       return 'utf-16';
     case 'windows-1252':
-      return 'latin-1';
+      return undefined;
+  }
+}
+
+/**
+ * The bytes DuckDB reads for a CSV whose encoding it cannot read in place, or `undefined` when the
+ * file is read as it is: UTF-16 BE byte-swapped to LE, Windows-1252 decoded as the table view
+ * decodes it (`decodeWindows1252`) and written as UTF-8, so the SQL box shows the same text.
+ */
+function copyBytesFor(encoding: TextEncodingName | undefined): ((bytes: Uint8Array) => Uint8Array) | undefined {
+  switch (encoding) {
+    case 'utf-16be':
+      return swapUtf16Bytes;
+    case 'windows-1252':
+      return (bytes) => Buffer.from(decodeWindows1252(bytes), 'utf8');
+    default:
+      return undefined;
   }
 }
 
@@ -128,16 +146,18 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
   try {
     // Private (0700) and per open: spill files and any copy of the source stay out of reach of other local users.
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-sql-'));
-    if (source.format === 'csv' && source.csv?.encoding === 'utf-16be') {
-      // DuckDB reads UTF-16 little-endian only: query a byte-swapped copy. The table view has
-      // already decoded the whole file in memory, so reading it once more here is no new cost.
+    const transcode = source.format === 'csv' ? copyBytesFor(source.csv?.encoding) : undefined;
+    if (transcode) {
+      // An encoding DuckDB cannot read as the table did (see `copyBytesFor`): query a converted
+      // copy. The table view has already decoded the whole file in memory, so reading it once
+      // more here is no new cost.
       const bytes =
         source.fsPath !== undefined ? fs.readFileSync(source.fsPath) : source.readBytes ? await source.readBytes() : undefined;
       if (bytes === undefined) {
         return fail(new Error('The file has no path or contents to query.'));
       }
       filePath = path.join(tempDir, tempCopyName(source.fileName));
-      fs.writeFileSync(filePath, swapUtf16Bytes(bytes), { mode: 0o600 });
+      fs.writeFileSync(filePath, transcode(bytes), { mode: 0o600 });
     } else if (source.fsPath !== undefined && !GLOB_CHARACTERS.test(source.fsPath)) {
       filePath = source.fsPath;
     } else if (source.fsPath !== undefined) {

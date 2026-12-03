@@ -74,7 +74,11 @@ describe('fidelity: every value shows as its source prints it', () => {
   it('CSV: a Windows-1252 file shows its accents (and says how it was read)', () => {
     const decoded = decodeTextBytes(fixture('fidelity-latin1.csv'));
     assert.deepStrictEqual([decoded.encoding, decoded.fallback], ['windows-1252', true]);
-    assert.deepStrictEqual(csvTable('fidelity-latin1.csv').rows, [['José', 'São Paulo'], ['Zoë', 'Köln']]);
+    assert.deepStrictEqual(csvTable('fidelity-latin1.csv').rows, [
+      ['José', 'São Paulo'],
+      ['Zoë', 'Köln'],
+      ['“Q” – 5€', 'Œuvre'],
+    ]);
   });
 
   it('CSV: a UTF-16 file (Excel "Unicode text") reads by its byte-order mark', () => {

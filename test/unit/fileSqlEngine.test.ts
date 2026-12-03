@@ -125,7 +125,10 @@ describe('openFileSqlEngine', () => {
         assert.deepStrictEqual((await rowsOf(latin, 'select * from "fidelity-latin1"')).rows, [
           ['José', 'São Paulo'],
           ['Zoë', 'Köln'],
+          // 0x80-0x9F: DuckDB's own `latin-1` refuses the whole file on these, so it reads a UTF-8 copy.
+          ['“Q” – 5€', 'Œuvre'],
         ]);
+        assert.deepStrictEqual((await rowsOf(latin, `select city from "fidelity-latin1" where name like '%5€'`)).rows, [['Œuvre']]);
         const data = await rowsOf(semicolon, 'select name, price from "fidelity-semicolon"');
         assert.deepStrictEqual(data.rows, [['Café', '1,5'], ['Té', '2,25']]);
       } finally {
@@ -157,6 +160,17 @@ describe('openFileSqlEngine', () => {
       } finally {
         handles.forEach((handle) => handle.close());
         fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('reads a Windows-1252 file with no local path (bytes from the file system provider)', async () => {
+      const bytes = fs.readFileSync(fixture('fidelity-latin1.csv'));
+      const handle = await open({ format: 'csv', fileName: 'remote.csv', readBytes: async () => bytes, csv: { encoding: 'windows-1252' } });
+      try {
+        const data = await rowsOf(handle, 'select name from remote order by name');
+        assert.deepStrictEqual(data.rows, [['José'], ['Zoë'], ['“Q” – 5€']]);
+      } finally {
+        handle.close();
       }
     });
 
