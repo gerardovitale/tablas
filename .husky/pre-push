@@ -1,1 +1,7 @@
-npm test
+# The integration tests start VS Code, which needs a display: on a Linux shell
+# without one (SSH, tmux, CI-like terminals) run them under a virtual X server.
+if [ "$(uname)" = "Linux" ] && [ -z "$DISPLAY" ] && command -v xvfb-run >/dev/null 2>&1; then
+  xvfb-run -a npm test
+else
+  npm test
+fi
