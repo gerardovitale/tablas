@@ -1,6 +1,7 @@
-# The integration tests start VS Code, which needs a display: on a Linux shell
-# without one (SSH, tmux, CI-like terminals) run them under a virtual X server.
-if [ "$(uname)" = "Linux" ] && [ -z "$DISPLAY" ] && command -v xvfb-run >/dev/null 2>&1; then
+# The integration tests start VS Code, which needs a working X display. On Linux, run them under a
+# virtual one whenever xvfb-run is installed: DISPLAY can be set with nothing answering on it (WSLg
+# not running, an SSH or tmux shell), and a virtual display also keeps test windows off the desktop.
+if [ "$(uname)" = "Linux" ] && command -v xvfb-run >/dev/null 2>&1; then
   xvfb-run -a npm test
 else
   npm test
