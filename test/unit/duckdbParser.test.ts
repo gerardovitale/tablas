@@ -42,6 +42,7 @@ import {
 } from '../../src/filter';
 import { QUERY_CANCELLED_MESSAGE } from '../../src/queryMessage';
 import { FILTER_CASES, idsOf } from './filterCases';
+import { SORT_CASES, TYPED_TS_SORT } from './sortCases';
 
 // Use process.cwd() (always the project root) to locate fixtures regardless
 // of whether we're running via ts-node or compiled JS in out/.
@@ -1342,6 +1343,85 @@ describe('duckdbTableFilter', () => {
       }
     ));
 
+  describe('with a sort', () => {
+    for (const c of SORT_CASES.concat(TYPED_TS_SORT)) {
+      it(c.name, () =>
+        withHandle('filter.duckdb', async (handle) => {
+          const outcome = await duckdbTableFilter(handle, 'items', specsOf(c.filters ?? []), 100, c.sort);
+          assert.ok(!('failedReason' in outcome), 'failedReason' in outcome ? outcome.failedReason : '');
+          assert.deepStrictEqual(idsOf(outcome.rows), c.ids);
+          assert.strictEqual(outcome.matchCount, c.ids.length);
+        }));
+    }
+
+    it('sorts by the typed value, not by the text it shows, for every numeric type', () =>
+      withInlineDb(
+        [
+          'CREATE TABLE t (id INTEGER, dec DECIMAL(10,2), f DOUBLE, big HUGEINT, s VARCHAR)',
+          `INSERT INTO t VALUES
+             (1, 10, 10, 10, '10'), (2, 9.5, 9, 9, '9'), (3, 100, 100, 100, '100'),
+             (4, -1, -1, -1, '-1'), (5, NULL, NULL, NULL, NULL), (6, 0.5, 1e300, 170141183460469231731687303715884105727, '')`,
+        ],
+        async (handle) => {
+          const ids = async (column: number, dir: 'asc' | 'desc') => {
+            const outcome = await duckdbTableFilter(handle, 't', [], 100, { column, dir });
+            assert.ok(!('failedReason' in outcome));
+            return idsOf(outcome.rows);
+          };
+          assert.deepStrictEqual(await ids(1, 'asc'), [4, 6, 2, 1, 3, 5]);
+          assert.deepStrictEqual(await ids(2, 'desc'), [6, 3, 1, 2, 4, 5]);
+          assert.deepStrictEqual(await ids(3, 'asc'), [4, 2, 1, 3, 6, 5]);
+          // A VARCHAR column sorts as text; '' and NULL are the same blank, last, in row order.
+          assert.deepStrictEqual(await ids(4, 'asc'), [4, 1, 3, 2, 5, 6]);
+          assert.deepStrictEqual(await ids(4, 'desc'), [2, 3, 1, 4, 5, 6]);
+        }
+      ));
+
+    it('orders VARCHAR by code point, characters above U+FFFF last', () =>
+      withInlineDb(
+        ["CREATE TABLE t AS SELECT * FROM (VALUES ('😀'), ('～'), ('z'), ('Z')) v(s)"],
+        async (handle) => {
+          const outcome = await duckdbTableFilter(handle, 't', [], 100, { column: 0, dir: 'asc' });
+          assert.ok(!('failedReason' in outcome));
+          assert.deepStrictEqual(outcome.rows.map((row) => row[0]), ['Z', 'z', '～', '😀']);
+        }
+      ));
+
+    it('keeps ties in row order across row groups, with and without a filter, in a table and a view', () =>
+      withInlineDb(
+        [
+          'CREATE TABLE t AS SELECT range + 1 AS id, range % 5 AS v FROM range(300000)',
+          'CREATE VIEW tv AS SELECT * FROM t',
+          // A column named rowid hides the table's own: these hold the opposite order.
+          'CREATE TABLE shadowed AS SELECT range + 1 AS id, range % 5 AS v, 300000 - range AS rowid FROM range(300000)',
+        ],
+        async (handle) => {
+          for (const table of ['t', 'tv', 'shadowed']) {
+            const all = await duckdbTableFilter(handle, table, [], 2000, { column: 1, dir: 'desc' });
+            assert.ok(!('failedReason' in all));
+            assert.deepStrictEqual(idsOf(all.rows), Array.from({ length: 2000 }, (_, k) => 5 * k + 5), table);
+            assert.strictEqual(all.matchCount, 300000);
+            // 50,000 rows from the last row groups: within each value they keep the table's order.
+            const some = await duckdbTableFilter(handle, table, specsOf([{ column: 0, text: '>250000' }]), 100000, {
+              column: 1,
+              dir: 'asc',
+            });
+            assert.ok(!('failedReason' in some));
+            assert.strictEqual(some.matchCount, 50000);
+            // id 250001 has v = 0, so the ids with value v are 250001 + v, + 5, + 10, ...
+            const expected = [0, 1, 2, 3, 4].flatMap((v) => Array.from({ length: 10000 }, (_, k) => 250001 + v + 5 * k));
+            assert.deepStrictEqual(idsOf(some.rows), expected, table);
+          }
+        }
+      ));
+
+    it('refuses a sort on a column the table does not have', () =>
+      withHandle('filter.duckdb', async (handle) => {
+        const outcome = await duckdbTableFilter(handle, 'items', [], 100, { column: 8, dir: 'asc' });
+        assert.deepStrictEqual(outcome, { failedReason: FILTER_UNKNOWN_COLUMN_REASON });
+      }));
+  });
+
   describe('time budget', () => {
     /** A stand-in handle whose filter queries (the only ones renaming columns to c0..) hang until interrupt(). */
     function hangingFilterHandle(handle: DuckdbHandle) {
@@ -1746,6 +1826,23 @@ describe('a query result kept as a table', () => {
         assert.deepStrictEqual(onResult, onTable, testCase.name);
         assert.ok('rows' in onResult && idsOf(onResult.rows).join() === testCase.ids.join(), testCase.name);
       }
+    });
+  });
+
+  it('sorts exactly as the same sort on a real table does, in the result\'s own row order', async () => {
+    await withResultHandle('filter.duckdb', async (handle) => {
+      dataOf(await runAs(handle, 6, 'SELECT * FROM items', 1000));
+      for (const testCase of SORT_CASES) {
+        const specs = specsOf(testCase.filters ?? []);
+        const onTable = await duckdbTableFilter(handle, 'items', specs, 1000, testCase.sort);
+        const onResult = await duckdbResultFilter(handle, 6, specs, 1000, testCase.sort);
+        assert.deepStrictEqual(onResult, onTable, testCase.name);
+      }
+      // Ties follow the result's order, which is the query's ORDER BY, not the table's.
+      dataOf(await runAs(handle, 7, 'SELECT * FROM items ORDER BY id DESC', 1000));
+      const tied = await duckdbResultFilter(handle, 7, [], 1000, { column: 5, dir: 'asc' });
+      assert.ok('rows' in tied);
+      assert.deepStrictEqual(idsOf(tied.rows), [6, 2, 1, 4, 3, 7, 5]);
     });
   });
 

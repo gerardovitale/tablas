@@ -6,6 +6,7 @@ import { statsHooks, statsLimits, STATS_TOO_LARGE_REASON } from '../../src/colum
 import { formatXlsxDate, listXlsxSheets, openXlsxWorkbook, parseXlsx, readXlsxSheet, xlsxRowsForFilter, xlsxSheetFilter, xlsxSheetStats } from '../../src/xlsxParser';
 import { filterLimits, FILTER_TOO_LARGE_REASON, FILTER_UNKNOWN_COLUMN_REASON, resolveFilters } from '../../src/filter';
 import { FILTER_CASES, idsOf } from './filterCases';
+import { SORT_CASES, TYPED_TS_SORT } from './sortCases';
 import type { TableStats } from '../../src/tableData';
 
 // Use process.cwd() (always the project root) to locate fixtures regardless
@@ -455,6 +456,17 @@ describe('xlsxSheetFilter', () => {
     assert.strictEqual(outcome.rows.length, 2);
     assert.strictEqual(outcome.matchCount, 6);
   });
+
+  for (const c of SORT_CASES.concat(TYPED_TS_SORT)) {
+    it(`sort: ${c.name}`, async () => {
+      const resolved = resolveFilters(c.filters ?? []);
+      assert.ok(!('errors' in resolved));
+      const outcome = xlsxSheetFilter(await sheet(), resolved.specs, 100, c.sort);
+      assert.ok(!('failedReason' in outcome), 'failedReason' in outcome ? outcome.failedReason : '');
+      assert.deepStrictEqual(idsOf(outcome.rows), c.ids);
+      assert.strictEqual(outcome.matchCount, c.ids.length);
+    });
+  }
 
   it('filters the text the table shows (dates formatted, formula results resolved)', async () => {
     const ws = await sheet('dates-and-formulas.xlsx');

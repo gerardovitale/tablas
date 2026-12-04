@@ -4,6 +4,7 @@ import * as path from 'path';
 import { csvFilter, csvRowsForFilter, csvStats, delimiterForFileName, guessCsvDelimiter, parseCsv } from '../../src/csvParser';
 import { filterLimits, FILTER_TOO_LARGE_REASON, FILTER_UNKNOWN_COLUMN_REASON, resolveFilters } from '../../src/filter';
 import { FILTER_CASES, idsOf } from './filterCases';
+import { CSV_TS_SORT, SORT_CASES } from './sortCases';
 import { statsHooks, statsLimits, STATS_TOO_LARGE_REASON } from '../../src/columnStats';
 
 // Use process.cwd() (always the project root) to locate fixtures regardless
@@ -345,6 +346,23 @@ describe('csvFilter', () => {
     assert.ok(!('failedReason' in outcome));
     assert.strictEqual(outcome.rows.length, 2);
     assert.strictEqual(outcome.matchCount, 6);
+  });
+
+  for (const c of SORT_CASES.concat(CSV_TS_SORT)) {
+    it(`sort: ${c.name}`, () => {
+      const resolved = resolveFilters(c.filters ?? []);
+      assert.ok(!('errors' in resolved));
+      const outcome = csvFilter(raw, resolved.specs, 100, {}, c.sort);
+      assert.ok(!('failedReason' in outcome), 'failedReason' in outcome ? outcome.failedReason : '');
+      assert.deepStrictEqual(idsOf(outcome.rows), c.ids);
+      assert.strictEqual(outcome.matchCount, c.ids.length);
+    });
+  }
+
+  it('sorts a ragged file: a short row sorts as blank in the columns it lacks', () => {
+    const outcome = csvFilter('a,b\n1,x\n2\n3,y\n', [], 10, {}, { column: 1, dir: 'desc' });
+    assert.ok(!('failedReason' in outcome));
+    assert.deepStrictEqual(idsOf(outcome.rows), [3, 1, 2]);
   });
 
   it('searches rows beyond tablas.maxRows (the whole file)', () => {

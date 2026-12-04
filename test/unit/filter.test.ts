@@ -7,7 +7,14 @@ import {
   hasUnknownColumn,
   parseColumnFilter,
   parseNumber,
+  planFilter,
   resolveFilters,
+  FILTER_FAILED_REASON,
+  FILTER_TIMED_OUT_REASON,
+  FILTER_TOO_LARGE_REASON,
+  FILTER_UNKNOWN_COLUMN_REASON,
+  FILTER_UNKNOWN_TABLE_REASON,
+  SORT_TOO_LARGE_REASON,
   type ColumnFilter,
 } from '../../src/filter';
 
@@ -260,6 +267,46 @@ describe('hasUnknownColumn', () => {
     assert.strictEqual(hasUnknownColumn([spec(0), spec(3)], 3), true);
     assert.strictEqual(hasUnknownColumn([], 0), false);
   });
+
+  it('checks the sort column too', () => {
+    assert.strictEqual(hasUnknownColumn([], 3, { column: 2, dir: 'asc' }), false);
+    assert.strictEqual(hasUnknownColumn([], 3, { column: 3, dir: 'desc' }), true);
+  });
+});
+
+describe('planFilter', () => {
+  const message = (filters: Array<{ column: number; text: string }>, sort?: { column: number; dir: 'asc' | 'desc' }) => ({
+    type: 'filter' as const,
+    seq: 1,
+    filters,
+    ...(sort && { sort }),
+  });
+
+  it('is cleared only with no filter text and no sort', () => {
+    assert.deepStrictEqual(planFilter(message([])), { kind: 'cleared' });
+    assert.deepStrictEqual(planFilter(message([{ column: 0, text: '  ' }])), { kind: 'cleared' });
+  });
+
+  it('runs a sort without filters', () => {
+    assert.deepStrictEqual(planFilter(message([], { column: 2, dir: 'desc' })), {
+      kind: 'run',
+      specs: [],
+      sort: { column: 2, dir: 'desc' },
+    });
+  });
+
+  it('runs filters with a sort, and filters alone without one', () => {
+    const plan = planFilter(message([{ column: 1, text: 'a' }], { column: 0, dir: 'asc' }));
+    assert.strictEqual(plan.kind, 'run');
+    assert.ok(plan.kind === 'run' && plan.specs.length === 1 && plan.sort?.dir === 'asc');
+    const alone = planFilter(message([{ column: 1, text: 'a' }]));
+    assert.ok(alone.kind === 'run' && !('sort' in alone));
+  });
+
+  it('reports invalid filter text even with a sort, and runs nothing', () => {
+    const plan = planFilter(message([{ column: 1, text: '>' }], { column: 0, dir: 'asc' }));
+    assert.strictEqual(plan.kind, 'invalid');
+  });
 });
 
 describe('filterStringRows', () => {
@@ -316,6 +363,12 @@ describe('filterStringRows', () => {
     filterStringRows(rows, [spec(2, 'rome')], 1);
     assert.deepStrictEqual(rows, copy);
   });
+
+  it('visits the rows in a given order, keeping the first maxRows matches of it', () => {
+    const result = filterStringRows(rows, [spec(2, '!oslo')], 2, [3, 2, 1, 0]);
+    assert.deepStrictEqual(result.rows, [rows[2], rows[1]]);
+    assert.strictEqual(result.matchCount, 3);
+  });
 });
 
 describe('filterPayload / filterErrorPayload', () => {
@@ -350,5 +403,23 @@ describe('filterPayload / filterErrorPayload', () => {
   it('survives a JSON round-trip (it crosses postMessage)', () => {
     const payload = filterPayload(message, { rows: [['a', '']], matchCount: 1 });
     assert.deepStrictEqual(JSON.parse(JSON.stringify(payload)), payload);
+  });
+
+  it('words a failure for a request that only sorts as a sort failure', () => {
+    const sortOnly = { ...message, filters: [{ column: 0, text: ' ' }], sort: { column: 0, dir: 'asc' as const } };
+    const reasonOf = (reason: string) => filterPayload(sortOnly, { failedReason: reason }).failedReason;
+    assert.strictEqual(reasonOf(FILTER_TOO_LARGE_REASON), SORT_TOO_LARGE_REASON);
+    assert.strictEqual(reasonOf(FILTER_TIMED_OUT_REASON), 'Sorting timed out.');
+    assert.strictEqual(reasonOf(FILTER_FAILED_REASON), 'Sorting failed for this table.');
+    assert.strictEqual(reasonOf(FILTER_UNKNOWN_TABLE_REASON), 'This table is not available to sort.');
+    assert.strictEqual(reasonOf(FILTER_UNKNOWN_COLUMN_REASON), 'Sort refers to a column this table does not have.');
+    assert.strictEqual(reasonOf('something else'), 'something else');
+  });
+
+  it('keeps the filter wording when a filter box is set, sort or not', () => {
+    const both = { ...message, filters: [{ column: 0, text: 'a' }], sort: { column: 0, dir: 'asc' as const } };
+    assert.strictEqual(filterPayload(both, { failedReason: FILTER_TIMED_OUT_REASON }).failedReason, FILTER_TIMED_OUT_REASON);
+    // A sort-only cap is a sort failure whoever asked.
+    assert.strictEqual(filterPayload(both, { failedReason: SORT_TOO_LARGE_REASON }).failedReason, SORT_TOO_LARGE_REASON);
   });
 });

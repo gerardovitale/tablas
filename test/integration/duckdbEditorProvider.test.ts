@@ -310,6 +310,25 @@ describe('DuckdbEditorProvider Integration', () => {
       }
     });
 
+    it('sorts the requested table when only a sort is asked for, and with a filter', async () => {
+      const { provider, document } = await openDocumentWithHandle('filter.duckdb');
+      try {
+        const sorted = await provider.handleFilter(document, { ...request(1, 'items'), sort: { column: 7, dir: 'desc' } });
+        assert.strictEqual(sorted?.table, 'items');
+        assert.deepStrictEqual(idsOf(sorted?.rows ?? []), [7, 3, 1, 4, 2, 6, 5]);
+        assert.strictEqual(sorted?.matchCount, 7);
+        const both = await provider.handleFilter(document, {
+          ...request(2, 'items', { column: 2, text: 'rome' }),
+          sort: { column: 4, dir: 'desc' },
+        });
+        assert.deepStrictEqual(idsOf(both?.rows ?? []), [4, 1]);
+        const unknown = await provider.handleFilter(document, { ...request(3, 'nope'), sort: { column: 0, dir: 'asc' } });
+        assert.deepStrictEqual(unknown, { seq: 3, table: 'nope', failedReason: 'This table is not available to sort.' });
+      } finally {
+        document.dispose();
+      }
+    });
+
     it('fails cleanly for an unknown table, or none at all', async () => {
       const { provider, document } = await openDocumentWithHandle('filter.duckdb');
       try {

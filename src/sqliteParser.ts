@@ -22,9 +22,12 @@ import {
   FILTER_TOO_LARGE_REASON,
   FILTER_UNKNOWN_COLUMN_REASON,
   reportFilterFailure,
+  SORT_TOO_LARGE_REASON,
   type ColumnFilterSpec,
   type FilterOutcome,
 } from './filter';
+import type { SortRequest } from './filterMessage';
+import { SORT_ROW_NUMBER } from './sort';
 import {
   clampMaxRows,
   emptyMultiTableData,
@@ -84,17 +87,59 @@ function textRow(values: SqlCellValue[]): Cell[] {
   return values.map((value) => (value === null ? null : String(value)));
 }
 
+/** How `textSelect` sorts: the sort, and the SQL for each row's position in the table's own order. */
+interface SqliteSortPlan {
+  sort: SortRequest;
+  rowOrder: string;
+}
+
 /**
  * `SELECT` of `table`'s rows as text, its columns renamed `c0..cN` in a CTE (so views with
  * duplicate or odd column names work, and only integers and the quoted name are interpolated).
+ * With a sort the rows come in sort.ts's order: blank cells (NULL or '') last, then SQLite's own
+ * order of the column (numbers, text, BLOBs), ties in the table's row order (`rowOrder`, taken in
+ * the CTE: SQLite's sorter is not stable). `NULLIF(c, '')` makes a NULL and an empty string the
+ * same blank, so they tie too.
  */
-function textSelect(quotedTable: string, columnCount: number, where = '', limit?: number): string {
+function textSelect(quotedTable: string, columnCount: number, where = '', limit?: number, sorted?: SqliteSortPlan): string {
   const aliases = Array.from({ length: columnCount }, (_, i) => `c${i}`);
+  const source = sorted
+    ? `WITH s(${[...aliases, SORT_ROW_NUMBER].join(', ')}) AS (SELECT *, ${sorted.rowOrder} FROM ${quotedTable}) `
+    : `WITH s(${aliases.join(', ')}) AS (SELECT * FROM ${quotedTable}) `;
+  const order = sorted
+    ? ` ORDER BY NULLIF(s.c${sorted.sort.column}, '') ${sorted.sort.dir === 'desc' ? 'DESC' : 'ASC'} NULLS LAST, s.${SORT_ROW_NUMBER}`
+    : '';
   return (
-    `WITH s(${aliases.join(', ')}) AS (SELECT * FROM ${quotedTable}) ` +
+    source +
     `SELECT ${aliases.map(sqliteTextExpr).join(', ')} FROM s${where ? ` WHERE ${where}` : ''}` +
+    order +
     (limit !== undefined && Number.isFinite(limit) ? ` LIMIT ${limit}` : '')
   );
+}
+
+/** The tie-break of a source without a rowid: its rows numbered in the CTE (see `rowOrderOf`). */
+const NUMBERED_ROWS = 'row_number() OVER ()';
+
+/**
+ * SQL for each row's position in the order `SELECT * FROM table` reads it, the tie-break of a
+ * sort. A table's own rowid is that order and costs nothing; a view (or a WITHOUT ROWID table)
+ * has none, so it numbers its rows in the CTE, which makes SQLite copy the whole table first
+ * (measured ~0.6 us a row more). The rowid is reached by whichever of its names (`rowid`,
+ * `_rowid_`, `oid`) no column of the table took. (A table with an index covering every column
+ * may be read in that index's order instead; ties then follow the rowid, still deterministic.)
+ */
+function rowOrderOf(handle: SqliteHandle, quotedTable: string, columnNames: readonly string[]): string {
+  const taken = new Set(columnNames.map((name) => name.toLowerCase()));
+  const alias = ['rowid', '_rowid_', 'oid'].find((name) => !taken.has(name));
+  if (alias !== undefined) {
+    try {
+      handle.db.prepare(`SELECT ${alias} FROM ${quotedTable} LIMIT 0`).free();
+      return alias;
+    } catch {
+      // A view or a WITHOUT ROWID table: "no such column".
+    }
+  }
+  return NUMBERED_ROWS;
 }
 
 /** The column names of `quotedTable`, from a zero-row prepare (db.exec drops them for empty results). */
@@ -355,11 +400,16 @@ function filterStateFor(handle: SqliteHandle): FilterState {
 }
 
 /**
- * Filters one table/view across all of its rows (regardless of
+ * Filters (and with `sort`, sorts) one table/view across all of its rows (regardless of
  * `tablas.maxRows`): up to `maxRows` matching rows plus the exact match count.
- * One pass; only the first `maxRows` matches are read out of the statement.
- * Synchronous and uninterruptible (sql.js), hence `filterLimits.sqliteMaxCells`.
- * Never throws -- failures come back as a `failedReason`.
+ * Without a sort, one pass; only the first `maxRows` matches are read out of the statement.
+ * With one, a sorted `LIMIT` query plus a separate `COUNT(*)` when there are filters (stepping a
+ * sorted statement to its end just to count makes SQLite hand out every sorted row, measured
+ * ~3x slower than the `LIMIT`).
+ * Synchronous and uninterruptible (sql.js), hence `filterLimits.sqliteMaxCells` and
+ * `filterLimits.sqliteMaxSortRows` (checked against the rows actually sorted: the matches of a
+ * table, every row of a view, which numbers them all first). Never throws -- failures come back
+ * as a `failedReason`.
  *
  * The query renames the table's columns to `c0..cN` in a CTE, so views with
  * duplicate column names work and nothing user-supplied is spliced into the
@@ -369,30 +419,50 @@ export function sqliteTableFilter(
   handle: SqliteHandle,
   tableName: string,
   specs: readonly ColumnFilterSpec[],
-  maxRows: number
+  maxRows: number,
+  sort?: SortRequest
 ): FilterOutcome {
   let state: FilterState | undefined;
   try {
     // Registering the UDF can throw (e.g. a closed database), so it lives inside the try.
     state = filterStateFor(handle);
     const quotedTable = quoteIdentifier(tableName);
-    const columnCount = columnNamesOf(handle, quotedTable).length;
-    if (columnCount === 0 || hasUnknownColumn(specs, columnCount)) {
+    const columnNames = columnNamesOf(handle, quotedTable);
+    const columnCount = columnNames.length;
+    if (columnCount === 0 || hasUnknownColumn(specs, columnCount, sort)) {
       return { failedReason: FILTER_UNKNOWN_COLUMN_REASON };
     }
     const totalRows = Number(handle.db.exec(`SELECT COUNT(*) FROM ${quotedTable}`)[0]?.values[0]?.[0] ?? 0);
     if (exceedsFilterCellCap(totalRows, Math.max(1, specs.length), filterLimits.sqliteMaxCells)) {
       return { failedReason: FILTER_TOO_LARGE_REASON };
     }
+    const rowOrder = sort ? rowOrderOf(handle, quotedTable, columnNames) : undefined;
+    // A view numbers every row before the WHERE, so its whole size counts, and is refused before
+    // any filter runs. A table's rowid costs nothing: only its matches are sorted (checked below).
+    if (rowOrder === NUMBERED_ROWS && totalRows > filterLimits.sqliteMaxSortRows) {
+      return { failedReason: SORT_TOO_LARGE_REASON };
+    }
 
     state.predicates = specs.map((spec) => compileCellPredicate(spec.filter));
     const where = specs.map((spec, i) => `${FILTER_FUNCTION}(${sqliteTextExpr(`c${spec.column}`)}, ${i})`).join(' AND ');
-    const stmt = handle.db.prepare(textSelect(quotedTable, columnCount, where));
+    let matchCount: number | undefined;
+    let sorted: SqliteSortPlan | undefined;
+    if (sort && rowOrder !== undefined) {
+      matchCount = specs.length === 0 ? totalRows : countWhere(handle, quotedTable, columnCount, where);
+      if (matchCount > filterLimits.sqliteMaxSortRows) {
+        return { failedReason: SORT_TOO_LARGE_REASON };
+      }
+      if (matchCount === 0) {
+        return { rows: [], matchCount };
+      }
+      sorted = { sort, rowOrder };
+    }
+    const stmt = handle.db.prepare(textSelect(quotedTable, columnCount, where, sorted ? maxRows : undefined, sorted));
     const rows: Cell[][] = [];
-    let matchCount = 0;
+    let stepped = 0;
     try {
       while (stmt.step()) {
-        matchCount++;
+        stepped++;
         if (rows.length < maxRows) {
           rows.push(textRow(stmt.get() as SqlCellValue[]));
         }
@@ -400,7 +470,7 @@ export function sqliteTableFilter(
     } finally {
       stmt.free();
     }
-    return { rows, matchCount };
+    return { rows, matchCount: matchCount ?? stepped };
   } catch (err) {
     reportFilterFailure(err);
     return { failedReason: FILTER_FAILED_REASON };
@@ -409,6 +479,13 @@ export function sqliteTableFilter(
       state.predicates = [];
     }
   }
+}
+
+/** How many rows of `quotedTable` (columns renamed `c0..cN`) satisfy `where`. */
+function countWhere(handle: SqliteHandle, quotedTable: string, columnCount: number, where: string): number {
+  const aliases = Array.from({ length: columnCount }, (_, i) => `c${i}`);
+  const sql = `WITH s(${aliases.join(', ')}) AS (SELECT * FROM ${quotedTable}) SELECT COUNT(*) FROM s WHERE ${where}`;
+  return Number(handle.db.exec(sql)[0]?.values[0]?.[0] ?? 0);
 }
 
 /** Reads one table/view's contents, honoring `maxRowsInput` the same way CSV/Parquet do. */

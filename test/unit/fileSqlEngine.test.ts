@@ -7,6 +7,7 @@ import {
   duckdbResultFilter,
   duckdbResultStats,
   duckdbRunQuery,
+  duckdbTableFilter,
   queryLimits,
   type DuckdbHandle,
 } from '../../src/duckdbParser';
@@ -93,6 +94,79 @@ describe('openFileSqlEngine', () => {
         }
       } finally {
         handle.close();
+      }
+    });
+
+    it('offers the file\'s row positions to break a sort\'s ties, and sorts the same with them', async () => {
+      const handle = await openFixture('filter.parquet', 'parquet');
+      try {
+        assert.deepStrictEqual([...(handle.positionedSources?.keys() ?? [])], ['"filter"']);
+        const withPositions = await duckdbTableFilter(handle, 'filter', [], 100, { column: 5, dir: 'desc' });
+        // Without them the view's rows are numbered instead: the same order, only slower.
+        const numbered = await duckdbTableFilter({ ...handle, positionedSources: undefined }, 'filter', [], 100, {
+          column: 5,
+          dir: 'desc',
+        });
+        assert.ok('rows' in withPositions);
+        assert.deepStrictEqual(withPositions.rows.map((r) => r[0]), ['7', '3', '4', '1', '2', '6', '5']);
+        assert.deepStrictEqual(numbered, withPositions);
+      } finally {
+        handle.close();
+      }
+    });
+
+    it('sorts a file that has a column named file_row_number by numbering its rows', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-frn-'));
+      const file = path.join(dir, 'frn.parquet');
+      const writer = await open({ format: 'csv', fileName: 'filter.csv', fsPath: fixture('filter.csv') });
+      try {
+        await writer.connection.run(
+          `COPY (SELECT range % 2 AS v, 100 - range AS file_row_number FROM range(6)) TO '${file}' (FORMAT parquet)`
+        );
+      } finally {
+        writer.close();
+      }
+      const handle = await open({ format: 'parquet', fileName: 'frn.parquet', fsPath: file });
+      try {
+        assert.strictEqual(handle.positionedSources?.size, 0);
+        const outcome = await duckdbTableFilter(handle, 'frn', [], 100, { column: 0, dir: 'asc' });
+        assert.ok('rows' in outcome);
+        assert.deepStrictEqual(outcome.rows.map((r) => r[1]), ['100', '98', '96', '99', '97', '95']);
+      } finally {
+        handle.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('sorts a file in a Hive-partitioned folder with every column in its place', async () => {
+      // DuckDB reads `year=2024/` in the path as a column, and puts it after `file_row_number`.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-hive-'));
+      fs.mkdirSync(path.join(dir, 'year=2024'));
+      const file = path.join(dir, 'year=2024', 'part-0.parquet');
+      const writer = await open({ format: 'csv', fileName: 'filter.csv', fsPath: fixture('filter.csv') });
+      try {
+        await writer.connection.run(
+          `COPY (SELECT * FROM (VALUES (1, 'b'), (2, 'a'), (3, 'b')) v(id, name)) TO '${file}' (FORMAT parquet)`
+        );
+      } finally {
+        writer.close();
+      }
+      const handle = await open({ format: 'parquet', fileName: 'part-0.parquet', fsPath: file });
+      try {
+        assert.strictEqual(handle.positionedSources?.size, 1, 'the file position is still used, last');
+        const sorted = await duckdbTableFilter(handle, 'part-0', [], 100, { column: 1, dir: 'asc' });
+        assert.ok('rows' in sorted);
+        assert.deepStrictEqual(sorted.rows, [['2', 'a', '2024'], ['1', 'b', '2024'], ['3', 'b', '2024']]);
+        const resolved = resolveFilters([{ column: 2, text: '=2024' }]);
+        assert.ok(!('errors' in resolved));
+        const filtered = await duckdbTableFilter(handle, 'part-0', resolved.specs, 100, { column: 0, dir: 'desc' });
+        assert.deepStrictEqual(filtered, {
+          rows: [['3', 'b', '2024'], ['2', 'a', '2024'], ['1', 'b', '2024']],
+          matchCount: 3,
+        });
+      } finally {
+        handle.close();
+        fs.rmSync(dir, { recursive: true, force: true });
       }
     });
   });

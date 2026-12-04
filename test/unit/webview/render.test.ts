@@ -967,6 +967,55 @@ describe('webview main.js rendering', () => {
         );
         assert.strictEqual(dom.window.document.querySelectorAll('#csv-table tbody tr').length, 5);
       });
+
+      it('re-applies a sort, with no filter, before asking for statistics', () => {
+        const { dom, postedMessages } = loadWebview();
+        sendDuckdbData(dom, payload(threeRows));
+        dom.window.document.querySelectorAll<HTMLButtonElement>('button.col-sort')[1].click();
+        const before = postedMessages.length;
+        sendDuckdbData(dom, payload(fiveRows, meta));
+        // The old view's request is released first (as for a filter that was sent), then re-applied.
+        assert.deepStrictEqual(types(postedMessages.slice(before)), ['filter', 'filter', 'get-stats']);
+        const request = postedMessages.at(-2) as { filters: unknown[]; sort?: unknown; table?: string };
+        assert.deepStrictEqual(request.filters, []);
+        assert.deepStrictEqual(request.sort, { column: 1, dir: 'asc' });
+        assert.strictEqual(request.table, 'a');
+        const th = dom.window.document.querySelectorAll('#csv-table thead tr:first-child th')[2];
+        assert.strictEqual(th.getAttribute('aria-sort'), 'ascending', 'the new header shows the sort at once');
+        assert.strictEqual(dom.window.document.querySelectorAll('#csv-table tbody tr').length, 0, 'unsorted rows are not drawn meanwhile');
+      });
+
+      it('keeps the re-applied filter, without the sort, when the sort fails after a reload', () => {
+        const { dom, postedMessages } = loadWebview();
+        sendDuckdbData(dom, payload(threeRows));
+        filterBoxes(dom)[1].value = 'Rome';
+        dom.window.document.querySelectorAll<HTMLButtonElement>('button.col-sort')[0].click();
+        sendDuckdbData(dom, payload(fiveRows, meta));
+        const rows = () => dom.window.document.querySelectorAll('#csv-table tbody tr').length;
+        const lastFilter = () => (filterRequests(postedMessages) as unknown as Array<{ seq: number; sort?: unknown }>).at(-1)!;
+        const reapplied = lastFilter();
+        assert.ok(reapplied.sort);
+        const send = (p: Record<string, unknown>) =>
+          dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data: { type: 'filter-data', payload: { table: 'a', ...p } } }));
+        send({ seq: reapplied.seq, failedReason: 'Sorting timed out.' });
+        const retry = lastFilter();
+        assert.ok(retry.seq > reapplied.seq && !('sort' in retry));
+        assert.strictEqual(rows(), 0, 'still nothing the filter would hide');
+        send({ seq: retry.seq, rows: [['1', 'Rome'], ['5', 'Rome']], matchCount: 2 });
+        assert.strictEqual(rows(), 2);
+        assert.match(dom.window.document.querySelector('.stats-bar')?.textContent ?? '', /2 of 5 rows match — sort unavailable: Sorting timed out\./);
+      });
+
+      it('drops the sort when the columns changed', () => {
+        const { dom, postedMessages } = loadWebview();
+        sendDuckdbData(dom, payload(threeRows));
+        dom.window.document.querySelectorAll<HTMLButtonElement>('button.col-sort')[1].click();
+        const before = postedMessages.length;
+        sendDuckdbData(dom, payload([['1', 'Rome', 'x']], meta, ['id', 'city', 'extra']));
+        assert.deepStrictEqual(types(postedMessages.slice(before)), ['filter', 'get-stats']);
+        assert.ok(!('sort' in (postedMessages.at(-2) as object)), 'only the release of the old view');
+        assert.strictEqual(dom.window.document.querySelector('#csv-table th[aria-sort]'), null);
+      });
     });
 
     describe('scroll position after a reload with a filter', () => {
@@ -1797,7 +1846,22 @@ describe('webview main.js rendering', () => {
         runButton(dom).click();
         sendQueryData(dom, resultOk(runQueries(postedMessages)[0].seq, {}, { result: undefined }));
         assert.strictEqual(doc(dom).querySelectorAll('.table-area input.col-filter').length, 0);
+        assert.strictEqual(doc(dom).querySelectorAll('.table-area button.col-sort').length, 0, 'nor sort buttons');
         assert.strictEqual(doc(dom).querySelector('.table-area .stats-status')?.textContent, 'Statistics and filters are not available for this result.');
+      });
+
+      it('sorts a result the host keeps as a table, addressing it by its result', () => {
+        const { dom, postedMessages, seq } = withServedResult();
+        doc(dom).querySelector<HTMLButtonElement>('.table-area button.col-sort')!.click();
+        const request = last(postedMessages, 'filter');
+        assert.strictEqual(request.result, seq);
+        assert.deepStrictEqual(request.sort, { column: 0, dir: 'asc' });
+        const rows = [['3'], ['2'], ['1']];
+        sendFilterData(dom, { seq: request.seq, result: seq, rows, matchCount: 3 });
+        assert.deepStrictEqual(
+          Array.from(doc(dom).querySelectorAll('.table-area tbody tr td:not(.row-num)')).map((td) => td.textContent),
+          ['3', '2', '1']
+        );
       });
     });
 
@@ -3889,6 +3953,221 @@ describe('webview main.js column filtering', () => {
       const last = filterMessages(postedMessages).at(-1)!;
       assert.strictEqual(last.table, 'b');
       assert.deepStrictEqual(last.filters, [{ column: 1, text: 'rome' }]);
+    });
+  });
+
+  describe('sorting', () => {
+    const sortButtons = (dom: JSDOM) => Array.from(doc(dom).querySelectorAll<HTMLButtonElement>('#csv-table thead button.col-sort'));
+    const headerCells = (dom: JSDOM) => Array.from(doc(dom).querySelectorAll<HTMLElement>('#csv-table thead tr:first-child th:not(.row-num)'));
+    const ariaSorts = (dom: JSDOM) => headerCells(dom).map((th) => th.getAttribute('aria-sort'));
+    type Sent = { filters: Array<{ column: number; text: string }>; sort?: { column: number; dir: string }; table?: string; seq: number };
+    const lastSent = (postedMessages: unknown[]) => filterMessages(postedMessages).at(-1) as Sent | undefined;
+    const sorted = [['Carol', 'rome'], ['Alice', 'Rome'], ['Bob', 'Paris']];
+
+    it('gives every column a labelled sort button that adds no text to the header', () => {
+      const { dom } = load();
+      show(dom);
+      const buttons = sortButtons(dom);
+      assert.strictEqual(buttons.length, 2);
+      assert.deepStrictEqual(buttons.map((b) => b.getAttribute('aria-label')), ['Sort by name, ascending', 'Sort by city, ascending']);
+      assert.ok(buttons.every((b) => b.type === 'button' && b.textContent === '' && b.querySelector('svg.sort-icon')));
+      assert.deepStrictEqual(ariaSorts(dom), [null, null]);
+      assert.deepStrictEqual(Array.from(doc(dom).querySelectorAll('#csv-table thead .col-name')).map((n) => n.textContent), ['name', 'city']);
+    });
+
+    it('sorts ascending on the first click, asking the host with no filters, then shows its rows', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      sortButtons(dom)[1].click();
+      const sent = lastSent(postedMessages)!;
+      assert.deepStrictEqual(sent.filters, []);
+      assert.deepStrictEqual(sent.sort, { column: 1, dir: 'asc' });
+      assert.ok(!('table' in sent));
+      assert.deepStrictEqual(ariaSorts(dom), [null, 'ascending']);
+      assert.ok(sortButtons(dom)[1].classList.contains('is-active'));
+      assert.strictEqual(sortButtons(dom)[1].getAttribute('aria-label'), 'Sorted by city, ascending. Sort descending');
+      reply(dom, { seq: sent.seq, rows: sorted, matchCount: 3 });
+      assert.deepStrictEqual(bodyRows(dom), sorted);
+      assert.strictEqual(statsBarText(dom), '3 rows × 2 columns', 'a sort alone is not a filter: no "N of M match"');
+    });
+
+    it('cycles ascending, descending, then the table\'s own order, put back locally', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      const button = sortButtons(dom)[0];
+      button.click();
+      reply(dom, { seq: lastSent(postedMessages)!.seq, rows: sorted, matchCount: 3 });
+      button.click();
+      assert.deepStrictEqual(lastSent(postedMessages)!.sort, { column: 0, dir: 'desc' });
+      assert.deepStrictEqual(ariaSorts(dom), ['descending', null]);
+      assert.strictEqual(button.getAttribute('aria-label'), 'Sorted by name, descending. Stop sorting');
+      reply(dom, { seq: lastSent(postedMessages)!.seq, rows: [...sorted].reverse(), matchCount: 3 });
+      const before = filterMessages(postedMessages).length;
+      button.click();
+      assert.deepStrictEqual(ariaSorts(dom), [null, null]);
+      assert.deepStrictEqual(bodyRows(dom).map((r) => r[0]), ['Alice', 'Bob', 'Carol'], 'original order, without a round trip');
+      const released = filterMessages(postedMessages);
+      assert.strictEqual(released.length, before + 1, 'the host is only told to release its cache');
+      assert.deepStrictEqual(released.at(-1)!.filters, []);
+      assert.ok(!('sort' in released.at(-1)!));
+      assert.ok(!button.classList.contains('is-active'));
+    });
+
+    it('starts another column at ascending, and the first one is no longer marked', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      sortButtons(dom)[0].click();
+      sortButtons(dom)[0].click();
+      sortButtons(dom)[1].click();
+      assert.deepStrictEqual(lastSent(postedMessages)!.sort, { column: 1, dir: 'asc' });
+      assert.deepStrictEqual(ariaSorts(dom), [null, 'ascending']);
+    });
+
+    it('sends the sort with the filters, and keeps it when the filters are cleared', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      sortButtons(dom)[0].click();
+      filterNow(dom, 1, 'rome');
+      const both = lastSent(postedMessages)!;
+      assert.deepStrictEqual(both.filters, [{ column: 1, text: 'rome' }]);
+      assert.deepStrictEqual(both.sort, { column: 0, dir: 'asc' });
+      reply(dom, { seq: both.seq, rows: [['Alice', 'Rome'], ['Carol', 'rome']], matchCount: 2 });
+      assert.strictEqual(statsBarText(dom), '2 of 3 rows match');
+      filterNow(dom, 1, '');
+      const sortOnly = lastSent(postedMessages)!;
+      assert.deepStrictEqual(sortOnly.filters, []);
+      assert.deepStrictEqual(sortOnly.sort, { column: 0, dir: 'asc' });
+      reply(dom, { seq: sortOnly.seq, rows: [['Alice', 'Rome'], ['Bob', 'Paris'], ['Carol', 'rome']], matchCount: 3 });
+      assert.strictEqual(statsBarText(dom), '3 rows × 2 columns');
+    });
+
+    it('keeps the filter boxes when the sort is turned off, and asks for the filter alone', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      typeInto(dom, 1, 'rome');
+      sortButtons(dom)[0].click();
+      sortButtons(dom)[0].click();
+      sortButtons(dom)[0].click();
+      const sent = lastSent(postedMessages)!;
+      assert.deepStrictEqual(sent.filters, [{ column: 1, text: 'rome' }]);
+      assert.ok(!('sort' in sent));
+      assert.strictEqual(inputs(dom)[1].value, 'rome');
+    });
+
+    it('does not select the column when its sort button is pressed', () => {
+      const { dom } = load();
+      show(dom);
+      const button = sortButtons(dom)[1];
+      button.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      button.click();
+      assert.strictEqual(doc(dom).querySelector('#csv-table .is-selected'), null);
+    });
+
+    it('says the sort is unavailable, and shows the table in its own order, when the host cannot sort', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      sortButtons(dom)[1].click();
+      reply(dom, { seq: lastSent(postedMessages)!.seq, failedReason: 'Table is too large to sort.' });
+      assert.strictEqual(statsBarText(dom), '3 rows × 2 columns — sort unavailable: Table is too large to sort.');
+      assert.deepStrictEqual(ariaSorts(dom), [null, null]);
+      assert.deepStrictEqual(bodyRows(dom).map((r) => r[0]), ['Alice', 'Bob', 'Carol']);
+      sortButtons(dom)[1].click();
+      assert.deepStrictEqual(lastSent(postedMessages)!.sort, { column: 1, dir: 'asc' }, 'a click tries again from the start');
+    });
+
+    it('keeps the filter when a sort with it fails: asks for the filter alone and says why the sort went', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      filterNow(dom, 1, 'rome');
+      reply(dom, { seq: lastSent(postedMessages)!.seq, rows: [['Alice', 'Rome'], ['Carol', 'rome']], matchCount: 2 });
+      sortButtons(dom)[0].click();
+      const both = lastSent(postedMessages)!;
+      assert.deepStrictEqual(both.sort, { column: 0, dir: 'asc' });
+      reply(dom, { seq: both.seq, failedReason: 'Table is too large to sort.' });
+      const retry = lastSent(postedMessages)!;
+      assert.ok(retry.seq > both.seq, 'a new request goes out at once');
+      assert.deepStrictEqual(retry.filters, [{ column: 1, text: 'rome' }]);
+      assert.ok(!('sort' in retry));
+      assert.deepStrictEqual(ariaSorts(dom), [null, null]);
+      assert.deepStrictEqual(bodyRows(dom), [['Alice', 'Rome'], ['Carol', 'rome']], 'the filtered rows stay meanwhile');
+      reply(dom, { seq: retry.seq, rows: [['Alice', 'Rome'], ['Carol', 'rome']], matchCount: 2 });
+      assert.strictEqual(statsBarText(dom), '2 of 3 rows match — sort unavailable: Table is too large to sort.');
+      // Said once: the next answer has its own text.
+      filterNow(dom, 1, 'paris');
+      reply(dom, { seq: lastSent(postedMessages)!.seq, rows: [['Bob', 'Paris']], matchCount: 1 });
+      assert.strictEqual(statsBarText(dom), '1 of 3 rows match');
+    });
+
+    it('calls it a filter failure when the filter alone fails too', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      typeInto(dom, 0, 'a');
+      sortButtons(dom)[1].click();
+      reply(dom, { seq: lastSent(postedMessages)!.seq, failedReason: 'Filtering timed out.' });
+      const retry = lastSent(postedMessages)!;
+      assert.ok(!('sort' in retry));
+      reply(dom, { seq: retry.seq, failedReason: 'Filtering timed out.' });
+      assert.strictEqual(statsBarText(dom), '3 rows × 2 columns — filter unavailable: Filtering timed out.');
+      assert.deepStrictEqual(bodyRows(dom).map((r) => r[0]), ['Alice', 'Bob', 'Carol']);
+      assert.strictEqual(filterMessages(postedMessages).length, 2, 'asked again once, not in a loop');
+    });
+
+    it('drops the note about the sort when the user changes something before the retry answers', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      typeInto(dom, 1, 'rome');
+      sortButtons(dom)[0].click();
+      reply(dom, { seq: lastSent(postedMessages)!.seq, failedReason: 'Sorting timed out.' });
+      filterNow(dom, 1, 'paris');
+      reply(dom, { seq: lastSent(postedMessages)!.seq, rows: [['Bob', 'Paris']], matchCount: 1 });
+      assert.strictEqual(statsBarText(dom), '1 of 3 rows match');
+    });
+
+    it('puts the header back to the order on screen when the request was not run (invalid filter text)', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      sortButtons(dom)[0].click();
+      reply(dom, { seq: lastSent(postedMessages)!.seq, rows: sorted, matchCount: 3 });
+      typeInto(dom, 1, '>');
+      sortButtons(dom)[1].click();
+      assert.deepStrictEqual(ariaSorts(dom), [null, 'ascending'], 'the click shows at once');
+      reply(dom, { seq: lastSent(postedMessages)!.seq, errors: [{ column: 1, message: 'bad' }] });
+      assert.deepStrictEqual(ariaSorts(dom), ['ascending', null], 'the rows on screen are still sorted by name');
+      assert.deepStrictEqual(bodyRows(dom), sorted);
+    });
+
+    it('drops a sorted reply overtaken by a newer click', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      sortButtons(dom)[0].click();
+      const stale = lastSent(postedMessages)!.seq;
+      sortButtons(dom)[0].click();
+      reply(dom, { seq: stale, rows: [['STALE', 'x']], matchCount: 1 });
+      assert.deepStrictEqual(bodyRows(dom).map((r) => r[0]), ['Alice', 'Bob', 'Carol']);
+    });
+
+    it('starts a new table unsorted, and tells the host to drop the old one\'s sort', () => {
+      const { dom, postedMessages } = load();
+      showMulti(dom, 'a');
+      sortButtons(dom)[0].click();
+      assert.strictEqual(lastSent(postedMessages)!.table, 'a');
+      showMulti(dom, 'b');
+      const released = lastSent(postedMessages)!;
+      assert.strictEqual(released.table, 'a');
+      assert.deepStrictEqual(released.filters, []);
+      assert.ok(!('sort' in released));
+      assert.deepStrictEqual(ariaSorts(dom), [null, null]);
+    });
+
+    it('does not say the statistics ignore a filter when the rows are only sorted', () => {
+      const { dom, postedMessages } = load();
+      show(dom);
+      sortButtons(dom)[1].click();
+      reply(dom, { seq: lastSent(postedMessages)!.seq, rows: sorted, matchCount: 3 });
+      doc(dom).querySelector<HTMLButtonElement>('#csv-table thead button.col-profile[data-col="0"]')!.click();
+      const card = doc(dom).getElementById('stats-card');
+      assert.ok(card);
+      assert.ok(!card!.textContent!.includes('ignore the active filter'));
     });
   });
 

@@ -12,13 +12,13 @@ import { decodeTextBytes, describeEncoding, type DecodedText } from './textDecod
 import { reportStatsFailure } from './columnStats';
 import {
   filterPayload,
-  filterTable,
   fitsFilterCache,
   planFilter,
   reportFilterFailure,
   FILTER_FAILED_REASON,
   type FilterableRows,
 } from './filter';
+import { filterAndSortTable } from './sort';
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
 import { createFileQuerySession, queryInfoFor } from './fileSqlHost';
@@ -51,10 +51,11 @@ class CsvDocument implements vscode.CustomDocument {
   /** `seq` of the newest `filter` request received; an older request still waiting on I/O is dropped. */
   filterSeq = 0;
   /**
-   * The file's rows as strings, kept only while a filter is active and only
+   * The file's rows as strings, kept only while a filter or a sort is active and only
    * for tables small enough to hold (`fitsFilterCache`), so typing in a filter
-   * box doesn't re-read and re-parse the file per keystroke. Released when the
-   * filters are cleared and on dispose; a file edited on disk meanwhile is
+   * box doesn't re-read and re-parse the file per keystroke (nor re-sort it: the sorted
+   * order is kept with the rows, see sort.ts). Released when the
+   * filters and the sort are cleared and on dispose; a file edited on disk meanwhile is
    * not noticed until then.
    */
   filterRows?: FilterableRows;
@@ -158,9 +159,9 @@ export class CsvEditorProvider
   }
 
   /**
-   * Filters the whole file for the webview's filter row: up to
+   * Filters (and sorts) the whole file for the webview's filter row and sort buttons: up to
    * `tablas.maxRows` matching rows plus the exact match count. Returns
-   * `undefined` (nothing to post) when the filters were cleared or a newer
+   * `undefined` (nothing to post) when the filters and the sort were cleared or a newer
    * request superseded this one. Public so an integration test can exercise it
    * without a webview.
    */
@@ -194,7 +195,7 @@ export class CsvEditorProvider
           document.filterRows = table;
         }
       }
-      return filterPayload(message, filterTable(table, plan.specs, getMaxRowsSetting()));
+      return filterPayload(message, filterAndSortTable(table, plan.specs, plan.sort, getMaxRowsSetting()));
     } catch (err) {
       reportFilterFailure(err);
       return filterPayload(message, { failedReason: FILTER_FAILED_REASON });

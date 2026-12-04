@@ -3,11 +3,13 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { csvFilter } from '../../src/csvParser';
 import { duckdbTableFilter, openDuckdbDatabase, type DuckdbHandle } from '../../src/duckdbParser';
-import { resolveFilters, type ColumnFilterSpec, type FilterOutcome } from '../../src/filter';
+import { resolveFilters, FILTER_UNKNOWN_COLUMN_REASON, type ColumnFilterSpec, type FilterOutcome } from '../../src/filter';
+import type { SortRequest } from '../../src/filterMessage';
 import { openFileSqlEngine } from '../../src/fileSqlEngine';
 import { openSqliteDatabase, sqliteTableFilter, type SqliteHandle } from '../../src/sqliteParser';
 import { openXlsxWorkbook, xlsxSheetFilter } from '../../src/xlsxParser';
-import { FILTER_CASES } from './filterCases';
+import { FILTER_CASES, idsOf } from './filterCases';
+import { CSV_TS_SORT, SORT_CASES, TYPED_TS_SORT, type SortCase } from './sortCases';
 
 const fixturesDir = path.join(process.cwd(), 'test', 'fixtures');
 const MAX_ROWS = 100;
@@ -76,14 +78,14 @@ describe('filter parity across formats', () => {
     parquet?.close();
   });
 
-  async function runAll(specs: ColumnFilterSpec[]): Promise<Record<string, FilterOutcome>> {
+  async function runAll(specs: ColumnFilterSpec[], sort?: SortRequest, maxRows = MAX_ROWS): Promise<Record<string, FilterOutcome>> {
     assert.ok(!('error' in sheet));
     return {
-      csv: csvFilter(csv, specs, MAX_ROWS),
-      parquet: await duckdbTableFilter(parquet, 'filter', specs, MAX_ROWS),
-      xlsx: xlsxSheetFilter(sheet.workbook.worksheets[0], specs, MAX_ROWS),
-      sqlite: sqliteTableFilter(sqlite, 'items', specs, MAX_ROWS),
-      duckdb: await duckdbTableFilter(duckdb, 'items', specs, MAX_ROWS),
+      csv: csvFilter(csv, specs, maxRows, {}, sort),
+      parquet: await duckdbTableFilter(parquet, 'filter', specs, maxRows, sort),
+      xlsx: xlsxSheetFilter(sheet.workbook.worksheets[0], specs, maxRows, sort),
+      sqlite: sqliteTableFilter(sqlite, 'items', specs, maxRows, sort),
+      duckdb: await duckdbTableFilter(duckdb, 'items', specs, maxRows, sort),
     };
   }
 
@@ -123,5 +125,64 @@ describe('filter parity across formats', () => {
       assert.strictEqual(outcome.matchCount, 6);
       assert.deepStrictEqual(comparable(outcome), comparable(outcomes[0]));
     }
+  });
+
+  /**
+   * Sorting: the same ids in the same order in every format (see sortCases.ts). Four engines:
+   * the JS comparator (CSV, XLSX), SQLite's and DuckDB's own ORDER BY (DuckDB file, Parquet).
+   */
+  describe('sorting', () => {
+    function specsOf(c: SortCase): ColumnFilterSpec[] {
+      const resolved = resolveFilters(c.filters ?? []);
+      assert.ok(!('errors' in resolved));
+      return resolved.specs;
+    }
+
+    for (const c of SORT_CASES) {
+      it(c.name, async () => {
+        const outcomes = await runAll(specsOf(c), c.sort);
+        for (const [format, outcome] of Object.entries(outcomes)) {
+          assert.ok(!('failedReason' in outcome), `${format}: ${'failedReason' in outcome ? outcome.failedReason : ''}`);
+          assert.deepStrictEqual(idsOf(outcome.rows), c.ids, format);
+          assert.strictEqual(outcome.matchCount, c.ids.length, format);
+          assert.deepStrictEqual(comparable(outcome), comparable(outcomes.csv), `${format} disagrees with csv`);
+        }
+      });
+    }
+
+    for (const c of TYPED_TS_SORT) {
+      it(`${c.name} (every format with typed timestamps)`, async () => {
+        const outcomes = await runAll(specsOf(c), c.sort);
+        for (const format of ['parquet', 'xlsx', 'sqlite', 'duckdb']) {
+          const outcome = outcomes[format];
+          assert.ok(!('failedReason' in outcome));
+          assert.deepStrictEqual(idsOf(outcome.rows), c.ids, format);
+        }
+      });
+    }
+
+    for (const c of CSV_TS_SORT) {
+      it(`${c.name} (the CSV orders its own text)`, async () => {
+        const outcome = csvFilter(csv, specsOf(c), MAX_ROWS, {}, c.sort);
+        assert.ok(!('failedReason' in outcome));
+        assert.deepStrictEqual(idsOf(outcome.rows), c.ids);
+      });
+    }
+
+    it('takes the first rows of the sorted table when the row cap truncates it', async () => {
+      const outcomes = await runAll([], { column: 3, dir: 'asc' }, 3);
+      for (const [format, outcome] of Object.entries(outcomes)) {
+        assert.ok(!('failedReason' in outcome));
+        assert.deepStrictEqual(idsOf(outcome.rows), [7, 5, 2], format);
+        assert.strictEqual(outcome.matchCount, 7, format);
+      }
+    });
+
+    it('refuses a sort on a column the table does not have', async () => {
+      const outcomes = await runAll([], { column: 8, dir: 'asc' });
+      for (const [format, outcome] of Object.entries(outcomes)) {
+        assert.deepStrictEqual(outcome, { failedReason: FILTER_UNKNOWN_COLUMN_REASON }, format);
+      }
+    });
   });
 });

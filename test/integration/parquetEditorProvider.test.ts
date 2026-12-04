@@ -237,6 +237,22 @@ describe('ParquetEditorProvider Integration', () => {
       const payload = await quietly(() => provider.handleFilter(document, request(1, { column: 0, text: 'x' })));
       assert.deepStrictEqual(payload, { seq: 1, failedReason: FILTER_FAILED_REASON });
     });
+
+    it('sorts the whole file through its engine, alone or with a filter', async () => {
+      const { provider, document } = providerAndDocument('filter.parquet');
+      const sorted = await provider.handleFilter(document, { ...request(1), sort: { column: 6, dir: 'asc' } });
+      assert.deepStrictEqual(idsOf(sorted?.rows ?? []), [6, 2, 1, 4, 3, 7, 5]);
+      assert.strictEqual(sorted?.matchCount, 7);
+      const both = await provider.handleFilter(document, { ...request(2, { column: 3, text: '>=10' }), sort: { column: 1, dir: 'desc' } });
+      assert.deepStrictEqual(idsOf(both?.rows ?? []), [3, 6, 1]);
+      assert.strictEqual(both?.matchCount, 3);
+    });
+
+    it('says a sort-only failure is a sort failure', async () => {
+      const { provider, document } = providerAndDocument('does-not-exist.parquet');
+      const payload = await quietly(() => provider.handleFilter(document, { ...request(1), sort: { column: 0, dir: 'asc' } }));
+      assert.deepStrictEqual(payload, { seq: 1, failedReason: 'Sorting failed for this table.' });
+    });
   });
 
   describe('SQL over the file (DuckDB, no webview involved)', () => {

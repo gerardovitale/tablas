@@ -8,7 +8,6 @@ import {
 } from './columnStats';
 import {
   exceedsFilterCellCap,
-  filterTable,
   FILTER_FAILED_REASON,
   FILTER_TOO_LARGE_REASON,
   reportFilterFailure,
@@ -16,6 +15,8 @@ import {
   type FilterableRows,
   type FilterOutcome,
 } from './filter';
+import type { SortRequest } from './filterMessage';
+import { filterAndSortTable } from './sort';
 import {
   clampMaxRows,
   type ParsedTable,
@@ -290,16 +291,17 @@ export function csvRowsForFilter(
 }
 
 /**
- * Filters the whole file: up to `maxRows` matching rows plus the exact match
- * count. Re-parses `rawContent` on every call -- the editor caches the result
- * of `csvRowsForFilter` instead when the table is small enough.
+ * Filters (and with `sort`, sorts) the whole file: up to `maxRows` matching rows
+ * plus the exact match count. Re-parses `rawContent` on every call -- the editor
+ * caches the result of `csvRowsForFilter` instead when the table is small enough.
  */
 export function csvFilter(
   rawContent: string,
   specs: readonly ColumnFilterSpec[],
   maxRows: number,
-  options: CsvOptions = {}
+  options: CsvOptions = {},
+  sort?: SortRequest
 ): FilterOutcome {
   const table = csvRowsForFilter(rawContent, options);
-  return 'failedReason' in table ? table : filterTable(table, specs, maxRows);
+  return 'failedReason' in table ? table : filterAndSortTable(table, specs, sort, maxRows);
 }

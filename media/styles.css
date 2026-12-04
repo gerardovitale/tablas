@@ -689,10 +689,62 @@ thead th {
   vertical-align: top;
 }
 
+/* The column name and its sort button, on one line. */
+.col-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .col-name {
   display: block;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* Sort button: shown on hover or focus of its header, and always while that
+   column is the sort. Opacity, not display, so it keeps its place and stays
+   reachable with Tab. */
+.col-sort {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  color: var(--vscode-descriptionForeground);
+  background: none;
+  border: 0;
+  border-radius: 3px;
+  cursor: pointer;
+  opacity: 0;
+}
+
+th:hover .col-sort,
+.col-sort:focus-visible,
+.col-sort.is-active {
+  opacity: 1;
+}
+
+.col-sort:hover {
+  color: var(--vscode-foreground);
+  background-color: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
+}
+
+.col-sort.is-active {
+  color: var(--vscode-focusBorder, var(--vscode-foreground));
+}
+
+.col-sort:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.sort-icon {
+  fill: currentColor;
 }
 
 .col-profile {

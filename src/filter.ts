@@ -1,5 +1,5 @@
 import { statsHooks } from './columnStats';
-import type { FilterError, FilterMessage, FilterPayload, FilterRequest } from './filterMessage';
+import type { FilterError, FilterMessage, FilterPayload, FilterRequest, SortRequest } from './filterMessage';
 import type { Cell } from './tableData';
 
 /**
@@ -58,7 +58,15 @@ export const filterLimits = {
    * re-runs as the user types.
    */
   sqliteMaxCells: 5_000_000,
-  /** Wall-clock budget for DuckDB's filter queries before they're interrupted. */
+  /**
+   * Rows above which SQLite refuses to sort: sql.js sorts on the shared extension-host thread and
+   * cannot be interrupted. Counted as the rows actually sorted: a table's filter matches (all its
+   * rows without a filter), every row of a view, which numbers them all before filtering. A 1M-row
+   * table sorts in ~0.15 s, but ~1.8 s when it is already in the opposite order (SQLite's top-N
+   * sorter churns), a view ~0.6 s more, and a filter adds one more pass for the count (see sort.ts).
+   */
+  sqliteMaxSortRows: 1_000_000,
+  /** Wall-clock budget for DuckDB's filter (and sort) queries before they're interrupted. */
   duckdbTimeoutMs: 15_000,
   /** Longest filter text accepted from the webview. */
   maxTextLength: 1000,
@@ -69,6 +77,19 @@ export const FILTER_TIMED_OUT_REASON = 'Filtering timed out.';
 export const FILTER_FAILED_REASON = 'Filtering failed for this table.';
 export const FILTER_UNKNOWN_TABLE_REASON = 'This table is not available to filter.';
 export const FILTER_UNKNOWN_COLUMN_REASON = 'Filter refers to a column this table does not have.';
+export const SORT_TOO_LARGE_REASON = 'Table is too large to sort.';
+
+/**
+ * The same reasons, worded for a request that only sorts (no filter box is set). `filterPayload`
+ * swaps them in, so the engines and providers report one set of constants.
+ */
+const SORT_ONLY_REASONS = new Map<string, string>([
+  [FILTER_TOO_LARGE_REASON, SORT_TOO_LARGE_REASON],
+  [FILTER_TIMED_OUT_REASON, 'Sorting timed out.'],
+  [FILTER_FAILED_REASON, 'Sorting failed for this table.'],
+  [FILTER_UNKNOWN_TABLE_REASON, 'This table is not available to sort.'],
+  [FILTER_UNKNOWN_COLUMN_REASON, 'Sort refers to a column this table does not have.'],
+]);
 
 export type FilterOp =
   | 'contains'
@@ -264,26 +285,35 @@ export function resolveFilters(
   return errors.length > 0 ? { errors } : { specs };
 }
 
-/** True when some spec names a column the table doesn't have. */
-export function hasUnknownColumn(specs: readonly ColumnFilterSpec[], columnCount: number): boolean {
-  return specs.some((spec) => spec.column >= columnCount);
+/** True when some spec (or the sort) names a column the table doesn't have. */
+export function hasUnknownColumn(
+  specs: readonly ColumnFilterSpec[],
+  columnCount: number,
+  sort?: SortRequest
+): boolean {
+  return specs.some((spec) => spec.column >= columnCount) || (sort !== undefined && sort.column >= columnCount);
 }
 
 /**
  * Filters already-stringified rows: one pass, AND across columns, keeping the
- * first `maxRows` matches and counting the rest. A spec for a column the table
+ * first `maxRows` matches and counting the rest. With `order` (a permutation of
+ * row indices, see `sortedOrder` in sort.ts) the rows are visited in that order,
+ * so the matches come out sorted. A spec for a column the table
  * doesn't have is the caller's bug to check (`hasUnknownColumn`); here it sees
  * `undefined` and so never matches.
  */
 export function filterStringRows(
   rows: readonly Cell[][],
   specs: readonly ColumnFilterSpec[],
-  maxRows: number
+  maxRows: number,
+  order?: ArrayLike<number>
 ): FilterResult {
   const tests = specs.map((spec) => ({ column: spec.column, test: compileCellPredicate(spec.filter) }));
   const matched: Cell[][] = [];
   let matchCount = 0;
-  for (const row of rows) {
+  const count = order ? order.length : rows.length;
+  for (let k = 0; k < count; k++) {
+    const row = rows[order ? order[k] : k];
     let ok = true;
     for (const { column, test } of tests) {
       if (!test(row[column] ?? '')) {
@@ -328,39 +358,38 @@ export function exceedsFilterCellCap(
   return rowCount * columnCount > maxCells;
 }
 
-/** Whether a parsed table is small enough to keep on the document between keystrokes. */
+/**
+ * Whether a parsed table is small enough to keep on the document between keystrokes (while a
+ * filter or a sort is active; its sorted order is kept with it, see sort.ts).
+ */
 export function fitsFilterCache(table: FilterableRows): boolean {
   return table.rows.length * table.columnCount <= filterLimits.maxCachedCells;
 }
 
-/** Filters a string table, refusing a filter on a column it doesn't have. */
-export function filterTable(
-  table: FilterableRows,
-  specs: readonly ColumnFilterSpec[],
-  maxRows: number
-): FilterOutcome {
-  if (hasUnknownColumn(specs, table.columnCount)) {
-    return { failedReason: FILTER_UNKNOWN_COLUMN_REASON };
-  }
-  return filterStringRows(table.rows, specs, maxRows);
-}
-
 /**
  * What a provider does with a `filter` request, decided once for all formats:
- * `cleared` (nothing to filter -- release any cache, send no reply), `invalid`
- * (some box couldn't be parsed -- send this reply, run nothing) or `run`.
+ * `cleared` (no filter and no sort -- release any cache, send no reply), `invalid`
+ * (some box couldn't be parsed -- send this reply, run nothing) or `run` (`specs` may be empty
+ * when only a sort was asked for).
  */
 export type FilterPlan =
   | { kind: 'cleared' }
   | { kind: 'invalid'; payload: FilterPayload }
-  | { kind: 'run'; specs: ColumnFilterSpec[] };
+  | { kind: 'run'; specs: ColumnFilterSpec[]; sort?: SortRequest };
 
 export function planFilter(message: FilterMessage): FilterPlan {
   const resolved = resolveFilters(message.filters);
   if ('errors' in resolved) {
     return { kind: 'invalid', payload: filterErrorPayload(message, resolved.errors) };
   }
-  return resolved.specs.length === 0 ? { kind: 'cleared' } : { kind: 'run', specs: resolved.specs };
+  if (resolved.specs.length === 0 && message.sort === undefined) {
+    return { kind: 'cleared' };
+  }
+  return {
+    kind: 'run',
+    specs: resolved.specs,
+    ...(message.sort !== undefined && { sort: { column: message.sort.column, dir: message.sort.dir } }),
+  };
 }
 
 /** What every reply echoes of its request: `seq` and whichever address it carried. */
@@ -378,9 +407,12 @@ function echoOf(message: FilterMessage): FilterPayload {
 /** Wraps an outcome into the reply for `message`, echoing its `seq` and `table` (or `result`). */
 export function filterPayload(message: FilterMessage, outcome: FilterOutcome): FilterPayload {
   const base = echoOf(message);
-  return isFailedFilter(outcome)
-    ? { ...base, failedReason: outcome.failedReason }
-    : { ...base, rows: outcome.rows, matchCount: outcome.matchCount };
+  if (!isFailedFilter(outcome)) {
+    return { ...base, rows: outcome.rows, matchCount: outcome.matchCount };
+  }
+  const sortOnly = message.sort !== undefined && message.filters.every((f) => f.text.trim() === '');
+  const failedReason = (sortOnly && SORT_ONLY_REASONS.get(outcome.failedReason)) || outcome.failedReason;
+  return { ...base, failedReason };
 }
 
 /** The reply for a request that held invalid filter texts. */

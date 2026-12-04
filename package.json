@@ -167,13 +167,13 @@
         "tablas.autoRefresh": {
           "type": "boolean",
           "default": true,
-          "description": "Re-read a DuckDB file automatically when it changes on disk (for example after `dbt build`), keeping the selected table, filters and scroll position."
+          "description": "Re-read a DuckDB file automatically when it changes on disk (for example after `dbt build`), keeping the selected table, filters, sort and scroll position."
         },
         "tablas.maxRows": {
           "type": "number",
           "default": 5000,
           "minimum": 1,
-          "description": "Maximum number of rows loaded per file, and the most rows a filter, SQL query or table switch shows. Increase to see more rows in large files, at the cost of load time."
+          "description": "Maximum number of rows loaded per file, and the most rows a filter, sort, SQL query or table switch shows. Increase to see more rows in large files, at the cost of load time."
         }
       }
     }

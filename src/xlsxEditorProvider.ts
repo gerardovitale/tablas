@@ -10,7 +10,6 @@ import {
 import { reportStatsFailure } from './columnStats';
 import {
   filterPayload,
-  filterTable,
   fitsFilterCache,
   planFilter,
   reportFilterFailure,
@@ -18,6 +17,7 @@ import {
   FILTER_UNKNOWN_TABLE_REASON,
   type FilterableRows,
 } from './filter';
+import { filterAndSortTable } from './sort';
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
 import { emptyMultiTableData, errorMessage, type MultiTableParseOutcome } from './tableData';
@@ -37,9 +37,9 @@ class XlsxDocument implements vscode.CustomDocument {
    */
   workbook?: Workbook;
   /**
-   * One sheet's rows as strings, kept only while a filter is active and only
-   * for sheets small enough to hold (`fitsFilterCache`). Released when the
-   * filters are cleared and on dispose; switching sheets replaces it.
+   * One sheet's rows as strings (and its sorted order, see sort.ts), kept only while a filter or
+   * a sort is active and only for sheets small enough to hold (`fitsFilterCache`). Released when
+   * the filters and the sort are cleared and on dispose; switching sheets replaces it.
    */
   filterRows?: { sheet: string; table: FilterableRows };
   dispose(): void {
@@ -226,10 +226,10 @@ export class XlsxEditorProvider implements vscode.CustomReadonlyEditorProvider<X
   }
 
   /**
-   * Filters one sheet of the already-parsed workbook for the webview's filter
-   * row: up to `tablas.maxRows` matching rows plus the exact match count.
+   * Filters (and sorts) one sheet of the already-parsed workbook for the webview's filter
+   * row and sort buttons: up to `tablas.maxRows` matching rows plus the exact match count.
    * Returns `undefined` (nothing to post) when the workbook isn't parsed yet
-   * or the filters were cleared. An unknown or missing sheet yields a failed
+   * or the filters and the sort were cleared. An unknown or missing sheet yields a failed
    * filter. Public so an integration test can call it without a webview.
    * Synchronous, so unlike the other providers it can't be overtaken by a newer
    * request and keeps no `filterSeq`.
@@ -260,7 +260,7 @@ export class XlsxEditorProvider implements vscode.CustomReadonlyEditorProvider<X
         table = loaded;
         document.filterRows = fitsFilterCache(table) ? { sheet: message.table, table } : undefined;
       }
-      return filterPayload(message, filterTable(table, plan.specs, getMaxRowsSetting()));
+      return filterPayload(message, filterAndSortTable(table, plan.specs, plan.sort, getMaxRowsSetting()));
     } catch (err) {
       reportFilterFailure(err);
       return filterPayload(message, { failedReason: FILTER_FAILED_REASON });

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Column sort.** An arrow beside each column name (shown when you point at the header, and always on the sorted column) sorts the whole table by that column: ascending, then descending, then back to the file's own order. It sorts every row, not just those on screen, and works together with the filters, on every format and on a SQL result. Empty cells (and NULL) go last both ways, and rows with equal values keep their order. Numbers sort by value: in a CSV or Excel sheet, numeric text sorts as a number, before other text. Text sorts by character code (`B` before `a`), the way DuckDB and SQLite do. A refresh keeps the sort.
+
 ## [0.3.0] - 2026-12-03
 
 ### Changed

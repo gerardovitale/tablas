@@ -18,9 +18,11 @@ import {
   FILTER_TOO_LARGE_REASON,
   FILTER_UNKNOWN_COLUMN_REASON,
   resolveFilters,
+  SORT_TOO_LARGE_REASON,
   type ColumnFilterSpec,
 } from '../../src/filter';
 import { FILTER_CASES, idsOf } from './filterCases';
+import { SORT_CASES } from './sortCases';
 
 // Use process.cwd() (always the project root) to locate fixtures regardless
 // of whether we're running via ts-node or compiled JS in out/.
@@ -694,4 +696,160 @@ describe('sqliteTableFilter', () => {
       assert.ok(!('failedReason' in view));
       assert.deepStrictEqual(view.rows, [['a', '2']]);
     }));
+
+  describe('with a sort', () => {
+    /** A one-off database: table `t` (id INTEGER, v untyped) holding `values` (SQL literals) in order. */
+    async function sortTable(values: string[]): Promise<SqliteHandle> {
+      const SQL = await initSqlJs();
+      const db = new SQL.Database();
+      db.run('CREATE TABLE t (id INTEGER, v)');
+      values.forEach((value, i) => db.run(`INSERT INTO t VALUES (${i + 1}, ${value})`));
+      db.run('CREATE VIEW t_view AS SELECT v, id FROM t');
+      const bytes = db.export();
+      db.close();
+      const opened = await openSqliteDatabase(bytes);
+      assert.ok(!('error' in opened));
+      return opened;
+    }
+
+    for (const c of SORT_CASES) {
+      it(c.name, () =>
+        withHandle('filter.db', (handle) => {
+          const outcome = sqliteTableFilter(handle, 'items', specsOf(c.filters ?? []), 100, c.sort);
+          assert.ok(!('failedReason' in outcome), 'failedReason' in outcome ? outcome.failedReason : '');
+          assert.deepStrictEqual(idsOf(outcome.rows), c.ids);
+          assert.strictEqual(outcome.matchCount, c.ids.length);
+        }));
+    }
+
+    it('orders mixed storage classes the SQLite way: numbers, text, BLOBs, then NULL and empty', async () => {
+      const handle = await sortTable(["'b'", '10', 'NULL', "''", '9', "'B'", '2.5', "x'00'", "'10'"]);
+      try {
+        const asc = sqliteTableFilter(handle, 't', [], 100, { column: 1, dir: 'asc' });
+        assert.ok(!('failedReason' in asc));
+        assert.deepStrictEqual(idsOf(asc.rows), [7, 5, 2, 9, 6, 1, 8, 3, 4]);
+        const desc = sqliteTableFilter(handle, 't', [], 100, { column: 1, dir: 'desc' });
+        assert.ok(!('failedReason' in desc));
+        // NULL and '' are the same blank: they tie, so they keep their row order here too.
+        assert.deepStrictEqual(idsOf(desc.rows), [8, 1, 6, 9, 2, 5, 7, 3, 4]);
+      } finally {
+        handle.close();
+      }
+    });
+
+    it('orders text by code point, characters above U+FFFF last', async () => {
+      const handle = await sortTable(["'😀'", "'～'", "'z'"]);
+      try {
+        const outcome = sqliteTableFilter(handle, 't', [], 100, { column: 1, dir: 'asc' });
+        assert.ok(!('failedReason' in outcome));
+        assert.deepStrictEqual(outcome.rows.map((row) => row[1]), ['z', '～', '😀']);
+      } finally {
+        handle.close();
+      }
+    });
+
+    it('keeps ties in the row order of a view, with and without a filter', async () => {
+      const handle = await sortTable(Array.from({ length: 300 }, (_, i) => String(i % 3)));
+      try {
+        const all = sqliteTableFilter(handle, 't_view', [], 1000, { column: 0, dir: 'desc' });
+        assert.ok(!('failedReason' in all));
+        const expected = [2, 1, 0].flatMap((v) => Array.from({ length: 100 }, (_, k) => String(k * 3 + v + 1)));
+        assert.deepStrictEqual(all.rows.map((row) => row[1]), expected);
+        const some = sqliteTableFilter(handle, 't_view', specsOf([{ column: 1, text: '>150' }]), 1000, { column: 0, dir: 'asc' });
+        assert.ok(!('failedReason' in some));
+        assert.strictEqual(some.matchCount, 150);
+        assert.deepStrictEqual(some.rows.slice(0, 3).map((row) => row[1]), ['151', '154', '157']);
+        // The table itself breaks ties by its rowid, which is the same order.
+        const table = sqliteTableFilter(handle, 't', [], 1000, { column: 1, dir: 'desc' });
+        assert.ok(!('failedReason' in table));
+        assert.deepStrictEqual(table.rows.map((row) => row[0]), expected);
+      } finally {
+        handle.close();
+      }
+    });
+
+    it('keeps ties in row order in a table without a rowid, or whose columns take its names', async () => {
+      const SQL = await initSqlJs();
+      const db = new SQL.Database();
+      db.run('CREATE TABLE no_rowid (k INTEGER PRIMARY KEY, v) WITHOUT ROWID');
+      db.run('CREATE TABLE shadowed (rowid TEXT, _rowid_ TEXT, v)');
+      for (let i = 1; i <= 60; i++) {
+        db.run(`INSERT INTO no_rowid VALUES (${i}, ${i % 2})`);
+        // The columns named like the rowid hold values in the opposite order: a tie-break on them would show.
+        db.run(`INSERT INTO shadowed VALUES ('${String(100 - i).padStart(3, '0')}', '${String(100 - i).padStart(3, '0')}', ${i % 2})`);
+      }
+      const bytes = db.export();
+      db.close();
+      const opened = await openSqliteDatabase(bytes);
+      assert.ok(!('error' in opened));
+      try {
+        const noRowid = sqliteTableFilter(opened, 'no_rowid', [], 100, { column: 1, dir: 'asc' });
+        assert.ok(!('failedReason' in noRowid));
+        assert.deepStrictEqual(idsOf(noRowid.rows).slice(0, 4), [2, 4, 6, 8]);
+        const shadowed = sqliteTableFilter(opened, 'shadowed', [], 100, { column: 2, dir: 'asc' });
+        assert.ok(!('failedReason' in shadowed));
+        assert.deepStrictEqual(shadowed.rows.slice(0, 3).map((row) => row[0]), ['098', '096', '094']);
+      } finally {
+        opened.close();
+      }
+    });
+
+    it('takes the first maxRows of the sorted rows and counts every match', () =>
+      withHandle('filter.db', (handle) => {
+        const sorted = sqliteTableFilter(handle, 'items', [], 2, { column: 4, dir: 'desc' });
+        assert.ok(!('failedReason' in sorted));
+        assert.deepStrictEqual(idsOf(sorted.rows), [4, 2]);
+        assert.strictEqual(sorted.matchCount, 7);
+        const filtered = sqliteTableFilter(handle, 'items', specsOf([{ column: 3, text: '>=1' }]), 2, { column: 3, dir: 'asc' });
+        assert.ok(!('failedReason' in filtered));
+        assert.deepStrictEqual(idsOf(filtered.rows), [7, 5]);
+        assert.strictEqual(filtered.matchCount, 6);
+      }));
+
+    it('refuses to sort a table over the sort cap', () =>
+      withHandle('filter.db', (handle) => {
+        const original = filterLimits.sqliteMaxSortRows;
+        filterLimits.sqliteMaxSortRows = 6; // 7 rows
+        try {
+          const outcome = sqliteTableFilter(handle, 'items', [], 100, { column: 1, dir: 'asc' });
+          assert.deepStrictEqual(outcome, { failedReason: SORT_TOO_LARGE_REASON });
+          // A filter alone is still fine.
+          assert.ok(!('failedReason' in sqliteTableFilter(handle, 'items', specsOf([{ column: 1, text: 'a' }]), 100)));
+        } finally {
+          filterLimits.sqliteMaxSortRows = original;
+        }
+      }));
+
+    it('counts the matches against the sort cap for a table, every row for a view', () =>
+      withHandle('filter.db', (handle) => {
+        const original = filterLimits.sqliteMaxSortRows;
+        filterLimits.sqliteMaxSortRows = 2; // 7 rows; `rome` matches 2, `o` matches more
+        try {
+          const few = sqliteTableFilter(handle, 'items', specsOf([{ column: 2, text: 'rome' }]), 100, { column: 0, dir: 'desc' });
+          assert.ok(!('failedReason' in few), 'the table sorts only its 2 matches');
+          assert.deepStrictEqual(idsOf(few.rows), [4, 1]);
+          assert.strictEqual(few.matchCount, 2);
+          const many = sqliteTableFilter(handle, 'items', specsOf([{ column: 2, text: 'o' }]), 100, { column: 0, dir: 'desc' });
+          assert.deepStrictEqual(many, { failedReason: SORT_TOO_LARGE_REASON });
+          // A view numbers all 7 rows before filtering, so the same filter does not help it.
+          const view = sqliteTableFilter(handle, 'dup_names', specsOf([{ column: 1, text: 'rome' }]), 100, { column: 0, dir: 'asc' });
+          assert.deepStrictEqual(view, { failedReason: SORT_TOO_LARGE_REASON });
+        } finally {
+          filterLimits.sqliteMaxSortRows = original;
+        }
+      }));
+
+    it('refuses a sort on a column the table does not have', () =>
+      withHandle('filter.db', (handle) => {
+        const outcome = sqliteTableFilter(handle, 'items', [], 100, { column: 8, dir: 'asc' });
+        assert.deepStrictEqual(outcome, { failedReason: FILTER_UNKNOWN_COLUMN_REASON });
+      }));
+
+    it('sorts a view whose columns share a name', () =>
+      withHandle('filter.db', (handle) => {
+        const outcome = sqliteTableFilter(handle, 'dup_names', [], 100, { column: 1, dir: 'asc' });
+        assert.ok(!('failedReason' in outcome));
+        assert.deepStrictEqual(outcome.rows.slice(0, 2), [['1', 'Alice'], ['4', 'CAROL']]);
+      }));
+  });
 });

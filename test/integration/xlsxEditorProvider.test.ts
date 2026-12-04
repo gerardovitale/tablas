@@ -254,6 +254,18 @@ describe('XlsxEditorProvider Integration', () => {
       assert.ok(!payload?.rows);
     });
 
+    it('sorts the requested sheet when only a sort is asked for, keeping its rows until cleared', async () => {
+      const { provider, document } = await openDocumentWithWorkbook('filter.xlsx');
+      const sorted = provider.handleFilter(document, { ...request(1, 'items'), sort: { column: 4, dir: 'asc' } });
+      assert.strictEqual(sorted?.table, 'items');
+      assert.deepStrictEqual(idsOf(sorted?.rows ?? []), [7, 3, 1, 6, 2, 4, 5]);
+      assert.strictEqual(document.filterRows?.sheet, 'items');
+      const both = provider.handleFilter(document, { ...request(2, 'items', { column: 2, text: 'rome' }), sort: { column: 4, dir: 'desc' } });
+      assert.deepStrictEqual(idsOf(both?.rows ?? []), [4, 1]);
+      assert.strictEqual(provider.handleFilter(document, request(3, 'items')), undefined);
+      assert.strictEqual(document.filterRows, undefined);
+    });
+
     it('fails cleanly for an unknown sheet, or none at all', async () => {
       const { provider, document } = await openDocumentWithWorkbook('filter.xlsx');
       assert.deepStrictEqual(provider.handleFilter(document, request(1, 'nope', { column: 0, text: '1' })), {

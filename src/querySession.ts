@@ -132,7 +132,7 @@ export class QuerySession {
     }
   }
 
-  /** Filters the engine's view `table` (a filter on the file itself, not on a result). */
+  /** Filters (and sorts) the engine's view `table` (the file itself, not a result). */
   public async tableFilter(message: FilterMessage, table: string, maxRows: number): Promise<FilterPayload | undefined> {
     this.filterSeq = message.seq;
     const plan = planFilter(message);
@@ -152,7 +152,7 @@ export class QuerySession {
       if (this.disposed || this.filterSeq !== message.seq) {
         return undefined;
       }
-      return filterPayload(message, await duckdbTableFilter(opened, table, plan.specs, maxRows));
+      return filterPayload(message, await duckdbTableFilter(opened, table, plan.specs, maxRows, plan.sort));
     } catch (err) {
       reportFilterFailure(err);
       return filterPayload(message, { failedReason: FILTER_FAILED_REASON });
@@ -197,7 +197,7 @@ export class QuerySession {
       if (this.disposed || this.filterSeq !== message.seq) {
         return undefined;
       }
-      return filterPayload(message, await duckdbResultFilter(handle, message.result, plan.specs, maxRows));
+      return filterPayload(message, await duckdbResultFilter(handle, message.result, plan.specs, maxRows, plan.sort));
     } catch (err) {
       reportFilterFailure(err);
       return filterPayload(message, { failedReason: FILTER_FAILED_REASON });

@@ -5,12 +5,12 @@ Open follow-ups for Tablas that are not done yet. When an item ships, delete it 
 - **Priority:** P1 = blocks the first Marketplace release, or an advertised behavior is broken or can freeze the extension host; P2 = soon after release (scale, robustness, top features); P3 = cleanup and polish.
 - **Size:** S = under an hour, M = a few hours, L = a day or more.
 
-Current milestone: **0.1.0 is published** (2026-11-21, all 8 platform targets). Next: confirm it works as installed from the Marketplace (P-3), then **T-1** column sort and **T-2** in-table find.
+Current milestone: **0.1.0 is published** (2026-11-21, all 8 platform targets). Next: confirm it works as installed from the Marketplace (P-3), then **T-2** in-table find.
 
 ## Release order
 
 1. **P-3** install the published extension on a non-macOS platform and open a file.
-2. **T-1** column sort, then **T-2** in-table find.
+2. **T-2** in-table find.
 
 The real-window smoke test (V-1) passed on 2026-11-20 in the installed extension: type icons, virtualization, selection and copy, filtering, the SQL box under the strict CSP and undo/redo all behaved. It found one bug (SQL colours taken from the wrong theme with an auto-detected colour scheme, fixed in `9011d97`) and nothing else.
 
@@ -197,15 +197,15 @@ They share the fixture project, the provider's `pendingReveals`/`selectors` and 
 
 ## Table features
 
-### T-1 · Column sort · P2 · L
+### T-8 · Sort follow-ups · P3 · S
 
-Click a header to sort asc, desc, then off. The biggest gap against DataGrip and other viewers. Host-side over the whole table, like filters (one meaning across all five engines).
-
-Acceptance:
-- Protocol: the `filter` request gains an optional `sort: {column, dir}` (or a sibling `sort` message) so sort and filters compose; the reply keeps `seq`/`table` echo rules and the first `tablas.maxRows` rows of the sorted, filtered set. Clearing the sort restores the original order locally.
-- Engines: CSV/XLSX sort the cached string rows with a comparator that treats numeric text as numbers (same grammar as `NUMBER_PATTERN` in `filter.ts`) and ISO dates as text order; SQLite/DuckDB/Parquet (DuckDB) use `ORDER BY` on typed values. NULL/empty sorts last in both directions. Ties keep original order (stable).
-- A parity test like `filterParity.test.ts` runs shared cases against all five fixtures and asserts identical row order.
-- Limits and skip reasons like filters (`filterLimits`), and the webview shows the sort state on the header (`aria-sort`), works with virtualization and selection reset (`showRows`), and statistics stay untouched.
+Column sort shipped (one column at a time; see `CLAUDE.md`, "Column sort"). Known gaps:
+- Multi-column sort (Shift+click adds a secondary key). The protocol carries one `sort`; it would become a list, in all five engines and the parity cases.
+- A text column of numbers in SQLite or DuckDB (`VARCHAR`, or an all-TEXT table imported from a CSV) sorts as text (`'10'` before `'9'`), while the same values in a CSV sort as numbers. Consistent with each engine's own order, but surprising next to the CSV. Decide whether to apply the numeric-text rule there too (a sort key in SQL, mirroring `sortedOrder`).
+- A CSV's timestamp text with mixed separators (`2024-01-01T00:00` next to `2024-01-01 10:30`) sorts by the text, as filters compare it (F-13).
+- SQLite: a 1M-row table already in the opposite order takes ~1.8 s (SQLite's top-N sort), on the extension host's thread; with filters a second pass counts the matches. `filterLimits.sqliteMaxSortRows` (1M) bounds the rows sorted (a table's matches, a view's every row, since a view numbers all of them first).
+- A failed sort with filters set is retried as the filters alone (see `CLAUDE.md`), so a filter that fails on its own costs two failed requests; with DuckDB's 15 s time limit that can be a 30 s wait.
+- Row numbers in a sorted view count 1..N (F-10); the original row numbers would say where a row sits in the file.
 
 ### T-3 · Statistics print min/max in JavaScript's number form · P3 · S
 
@@ -328,7 +328,7 @@ Acceptance for this task (design, not the full feature):
 
 ## Ideas for later (not started, ranked)
 
-Column sort and in-table find were promoted to T-1 and T-2.
+Column sort and in-table find were promoted to T-1 (shipped) and T-2.
 
 1. **Column resize and freeze**: drag the header edge, persist widths per file, freeze the first column.
 2. **Value viewer**: a side panel for long or JSON cells (cells clip at 400px today).
@@ -337,7 +337,7 @@ Column sort and in-table find were promoted to T-1 and T-2.
 ## Roadmap items (not started)
 
 Tracked in `README.md`, listed here so nothing lives in two places:
-- Column sort: see T-1. In-table find (JetBrains-style, not VS Code's text Ctrl+F): see T-2. Per-column filtering is already done.
+- Column sort: shipped (follow-ups in T-8). In-table find (JetBrains-style, not VS Code's text Ctrl+F): see T-2. Per-column filtering is already done.
 - Postgres connections (read-only): see PG-1 to PG-6.
 - Basic cell editing. This needs a real edit model (dirty state, undo/redo, save) instead of `CustomReadonlyEditorProvider`.
 - Marketplace publishing: see the release order at the top, P-3 for per-platform `.vsix` builds, `PUBLISHING.md` and the packaging notes in `CLAUDE.md`.

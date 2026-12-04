@@ -95,6 +95,11 @@
    */
 
   /**
+   * A column sort, as the `filter` request carries it (see src/filterMessage.ts).
+   * @typedef {{ column: number, dir: 'asc' | 'desc' }} SortSpec
+   */
+
+  /**
    * The rendered table plus everything the stats UI needs after the fact.
    * Reassigned on every renderTable; undefined while no table is shown.
    *
@@ -109,7 +114,13 @@
    * (the tbody shows the host's matches) | invalid (some box didn't parse; rows
    * unchanged) | failed (the host couldn't run it; original rows restored). The
    * header, the profile strips and the focused input are never re-rendered --
-   * only the tbody is swapped.
+   * only the tbody is swapped. A column sort rides on the same request (`sort`,
+   * set by the header's sort buttons): `none` means the original rows in their
+   * own order, so a sort alone also makes the view `pending`/`active`.
+   * `shownSort` is the sort of the rows on screen, which the header falls back
+   * to when a request with a new sort was not run (invalid filter text). When a
+   * request with filters and a sort fails, the filters are asked for again alone
+   * (`sortNote` says why the sort went, with that answer).
    * @type {{ wrapper: HTMLElement, thead: HTMLElement, tbody: HTMLElement, ths: HTMLElement[],
    *          gutterTh: HTMLElement, statusEl: HTMLElement, statsBar: HTMLElement,
    *          tableName: string | undefined, headers: string[], rowCount: number, totalRowCount?: number,
@@ -118,6 +129,8 @@
    *          stats: 'idle' | 'pending' | 'ready' | 'skipped' | 'failed',
    *          originalRows: Array<Array<string | null>>, baseStatsText: string,
    *          filterInputs: HTMLInputElement[], clearButton: HTMLButtonElement,
+   *          sortButtons: HTMLButtonElement[], sort?: SortSpec, shownSort?: SortSpec,
+   *          sentFilters?: boolean, sortNote?: string,
    *          filterSeq: number, filterTimer: number | undefined,
    *          pendingScroll?: { top: number, left: number },
    *          rowsHidden?: boolean, statsSeq?: number,
@@ -705,7 +718,7 @@
     closeCard(false);
     const app = document.getElementById('app');
     if (!app || !currentView) { return; }
-    const filterNote = currentView.filter !== 'none' ? 'Statistics ignore the active filter.' : undefined;
+    const filterNote = currentView.filter !== 'none' && currentView.sentFilters ? 'Statistics ignore the active filter.' : undefined;
     const note = [currentView.coverNote, filterNote].filter(Boolean).join(' ') || undefined;
     const card = buildDetailCard(model, note);
     app.appendChild(card);
@@ -1389,23 +1402,26 @@
     view.rowsHidden = false;
     view.wrapper.scrollTop = 0;
     showRows(view, view.originalRows);
+    view.shownSort = undefined;
     view.statsBar.textContent = view.baseStatsText;
   }
 
   /**
-   * Sends the boxes' current text to the host (blank boxes are dropped; the
-   * host parses what's left). With nothing left to filter the original rows
+   * Sends the boxes' current text and the sort to the host (blank boxes are dropped; the
+   * host parses what's left). With nothing left to filter or sort the original rows
    * are put back locally -- no round trip -- and the host is only told so it
    * can release anything it cached for this table.
    * @param {NonNullable<typeof currentView>} view
-   * @param {boolean=} keepPendingScroll true only for the request a reload sends on the user's behalf
+   * @param {boolean=} keepPendingScroll true only for a request sent on the user's behalf (a reload's, or the retry after a failed sort)
+   * @param {string=} sortNote why the sort was dropped, shown with this request's answer (see handleFilterData)
    */
-  function sendFilter(view, keepPendingScroll) {
+  function sendFilter(view, keepPendingScroll, sortNote) {
     cancelFilterTimer(view);
     if (currentView !== view) { return; }
     // The scroll position a reload wants back only belongs to the request the
     // reload itself sends; any filter the user changes after that starts at the top.
     if (!keepPendingScroll) { view.pendingScroll = undefined; }
+    view.sortNote = sortNote;
     for (const input of view.filterInputs) {
       input.removeAttribute('aria-invalid');
       input.title = FILTER_HELP;
@@ -1414,9 +1430,10 @@
     const filters = view.filterInputs
       .map((input, column) => ({ column, text: input.value }))
       .filter((f) => f.text.trim() !== '');
+    const sort = view.sort;
     const seq = ++filterSeqCounter;
     view.filterSeq = seq;
-    if (filters.length === 0) {
+    if (filters.length === 0 && !sort) {
       if (view.filter !== 'none') {
         view.filter = 'none';
         restoreOriginalRows(view);
@@ -1425,7 +1442,13 @@
       return;
     }
     view.filter = 'pending';
-    vscode.postMessage(withTable(view, { type: 'filter', seq, filters }));
+    view.sentFilters = filters.length > 0;
+    vscode.postMessage(withTable(view, {
+      type: 'filter',
+      seq,
+      filters,
+      ...(sort && { sort: { column: sort.column, dir: sort.dir } }),
+    }));
   }
 
   /** @param {NonNullable<typeof currentView>} view */
@@ -1468,6 +1491,8 @@
     if (Array.isArray(payload.errors) && payload.errors.length > 0) {
       // Keep whatever rows are showing; just point at the boxes that didn't parse.
       view.filter = 'invalid';
+      // Nothing ran: the header goes back to the order of the rows on screen.
+      setSort(view, view.shownSort);
       // A reload hid the rows while it waited for this answer; there is no answer, so the table comes back.
       if (view.rowsHidden) { restoreOriginalRows(view); }
       restorePendingScroll(view);
@@ -1480,12 +1505,28 @@
       }
       return;
     }
+    // Whether the request had filter text (else it only sorted): what the stats bar says.
+    const filtered = view.sentFilters !== false;
+    // Why the sort was dropped before this request, if it was (said once, with this answer).
+    const sortNote = view.sortNote;
+    view.sortNote = undefined;
     if (typeof payload.failedReason === 'string' || !Array.isArray(payload.rows) || typeof payload.matchCount !== 'number') {
+      const reason = typeof payload.failedReason === 'string' ? payload.failedReason : 'unexpected reply';
+      if (filtered && view.sort) {
+        // Filters with a sort: the sort may be what failed (SQLite's size cap, a time limit), and
+        // the filters worked on their own. Ask for them alone, keeping the rows on screen until
+        // they come, and say then why the sort went. If they fail too, the branch below says so.
+        setSort(view, undefined);
+        sendFilter(view, true, `sort unavailable: ${reason}`);
+        return;
+      }
       view.filter = 'failed';
       restoreOriginalRows(view);
+      // The rows are back in their own order: so is the header.
+      setSort(view, undefined);
       restorePendingScroll(view);
-      const reason = typeof payload.failedReason === 'string' ? payload.failedReason : 'unexpected reply';
-      view.statsBar.textContent = `${view.baseStatsText} — filter unavailable: ${reason}`;
+      const what = filtered ? 'filter' : 'sort';
+      view.statsBar.textContent = `${view.baseStatsText} — ${what} unavailable: ${reason}`;
       return;
     }
     view.filter = 'active';
@@ -1493,12 +1534,19 @@
     // After a reload the user's scroll position comes back with the filtered rows.
     view.wrapper.scrollTop = 0;
     showRows(view, payload.rows);
+    view.shownSort = view.sort;
     restorePendingScroll(view);
+    if (!filtered) {
+      // Sorted only: every row is there, in another order.
+      view.statsBar.textContent = view.baseStatsText;
+      return;
+    }
     const total = view.totalRowCount != null ? view.totalRowCount : view.rowCount;
     let text = `${payload.matchCount.toLocaleString()} of ${total.toLocaleString()} row${total !== 1 ? 's' : ''} match`;
     if (payload.matchCount > payload.rows.length) {
       text += ` (showing first ${payload.rows.length.toLocaleString()} — increase tablas.maxRows in settings to see more)`;
     }
+    if (sortNote) { text += ` — ${sortNote}`; }
     view.statsBar.textContent = text;
   }
 
@@ -1556,6 +1604,79 @@
       input.value = value;
       sendFilter(view);
     });
+  }
+
+  // ── Column sort ───────────────────────────────────────────────────────
+
+  /**
+   * A sort button's arrow: up (ascending), down (descending), or a faint pair when the
+   * column is not sorted. Filled with currentColor by `.sort-icon`.
+   * @param {'asc' | 'desc' | undefined} dir
+   */
+  function renderSortIcon(dir) {
+    const svg = svgEl('svg', { class: 'sort-icon', width: '12', height: '12', viewBox: '0 0 16 16', 'aria-hidden': 'true' });
+    if (dir === 'asc') {
+      svg.appendChild(svgEl('path', { d: 'M8 1.5 13 7H9.5v7.5h-3V7H3z' }));
+    } else if (dir === 'desc') {
+      svg.appendChild(svgEl('path', { d: 'M8 14.5 13 9H9.5V1.5h-3V9H3z' }));
+    } else {
+      svg.appendChild(svgEl('path', { d: 'M8 1.5 12 6.5H4zM8 14.5 12 9.5H4z' }));
+    }
+    return svg;
+  }
+
+  /**
+   * Shows `sort` in the header: `aria-sort` on the sorted column, and every button's arrow and
+   * label (which names what a click does next).
+   * @param {NonNullable<typeof currentView>} view
+   * @param {SortSpec | undefined} sort
+   */
+  function setSort(view, sort) {
+    view.sort = sort;
+    view.sortButtons.forEach((button, column) => {
+      const dir = sort && sort.column === column ? sort.dir : undefined;
+      const th = view.ths[column];
+      if (dir) {
+        th.setAttribute('aria-sort', dir === 'asc' ? 'ascending' : 'descending');
+      } else {
+        th.removeAttribute('aria-sort');
+      }
+      button.classList.toggle('is-active', !!dir);
+      const name = view.headers[column];
+      let label = `Sort by ${name}, ascending`;
+      let title = 'Sort ascending';
+      if (dir === 'asc') {
+        label = `Sorted by ${name}, ascending. Sort descending`;
+        title = 'Sorted ascending. Click to sort descending';
+      } else if (dir === 'desc') {
+        label = `Sorted by ${name}, descending. Stop sorting`;
+        title = 'Sorted descending. Click to stop sorting';
+      }
+      button.setAttribute('aria-label', label);
+      button.title = title;
+      button.textContent = '';
+      button.appendChild(renderSortIcon(dir));
+    });
+  }
+
+  /**
+   * A sort button was pressed: ascending, then descending, then the table's own order again.
+   * Another column starts at ascending. The host sorts the whole table (with the filters).
+   * @param {NonNullable<typeof currentView>} view
+   * @param {number} column
+   */
+  function cycleSort(view, column) {
+    if (!(column >= 0 && column < view.sortButtons.length)) { return; }
+    const current = view.sort && view.sort.column === column ? view.sort.dir : undefined;
+    /** @type {SortSpec | undefined} */
+    let next;
+    if (current === undefined) {
+      next = { column, dir: 'asc' };
+    } else if (current === 'asc') {
+      next = { column, dir: 'desc' };
+    }
+    setSort(view, next);
+    sendFilter(view);
   }
 
   // ── Table ─────────────────────────────────────────────────────────────
@@ -1658,15 +1779,26 @@
 
     /** @type {HTMLElement[]} */
     const ths = [];
+    /** @type {HTMLButtonElement[]} */
+    const sortButtons = [];
     const descriptionByName = new Map(
       Object.entries((opts && opts.columnDescriptions) || {}).map(([column, text]) => [column.toLowerCase(), text])
     );
     const descriptions = data.headers.map((header) => descriptionByName.get(header.toLowerCase()));
     data.headers.forEach((header, i) => {
       const th = el('th');
+      // The name and, when the host can sort this table, its sort button (an icon only, so the
+      // header's text stays the column name).
+      const head = el('div', { class: 'col-head' });
       const name = el('span', { class: 'col-name' });
       name.textContent = header;
-      th.appendChild(name);
+      head.appendChild(name);
+      if (addressable) {
+        const sortButton = /** @type {HTMLButtonElement} */ (el('button', { type: 'button', class: 'col-sort', 'data-col': String(i) }));
+        head.appendChild(sortButton);
+        sortButtons.push(sortButton);
+      }
+      th.appendChild(head);
       const description = descriptions[i];
       th.title = description ? `${header}\n${description}` : header;
       if (description) { th.classList.add('has-description'); }
@@ -1715,8 +1847,13 @@
     // and it reads the models from the current view at click time.
     thead.addEventListener('click', (event) => {
       const target = /** @type {Element} */ (event.target);
-      const trigger = target.closest('button.col-profile');
       const view = currentView;
+      const sortButton = target.closest('button.col-sort');
+      if (sortButton) {
+        if (view && view.thead === thead) { cycleSort(view, Number(sortButton.getAttribute('data-col'))); }
+        return;
+      }
+      const trigger = target.closest('button.col-profile');
       if (!trigger || !view || !view.models) { return; }
       const index = Number(trigger.getAttribute('data-col'));
       const wasOpen = !!openCard && openCard.trigger === trigger;
@@ -1755,12 +1892,14 @@
       baseStatsText,
       filterInputs,
       clearButton,
+      sortButtons,
       filterSeq: 0,
       filterTimer: undefined,
       filter: 'none',
     };
     // After the view exists and is in the document: a large table measures a row to size its window.
     const created = /** @type {NonNullable<typeof currentView>} */ (currentView);
+    setSort(created, undefined);
     showRows(created, data.rows);
     wrapper.addEventListener('scroll', () => queueWindowSync(created), { passive: true });
     wrapper.addEventListener('mousedown', (event) => onTableMouseDown(created, event));
@@ -2989,7 +3128,7 @@
   }
 
   /**
-   * What a reload must not lose: filter text, scroll position, and the focused
+   * What a reload must not lose: filter text, the sort, scroll position, and the focused
    * filter box (an auto-refresh can land while the user is typing).
    */
   function captureReloadState() {
@@ -3003,6 +3142,7 @@
       isResult: !!view.isResult,
       headers: view.headers,
       filters: view.filterInputs.map((input) => input.value),
+      sort: view.sort,
       top: view.wrapper.scrollTop,
       left: view.wrapper.scrollLeft,
       cellSelection: view.sel,
@@ -3025,10 +3165,12 @@
       view.headers.some((header, i) => header !== state.headers[i])
     ) { return; }
     const hasFilter = state.filters.some((text) => text.trim() !== '');
-    if (hasFilter) {
-      state.filters.forEach((text, i) => { view.filterInputs[i].value = text; });
+    const sort = state.sort && state.sort.column < view.sortButtons.length ? state.sort : undefined;
+    if (hasFilter || sort) {
+      state.filters.forEach((text, i) => { if (view.filterInputs[i]) { view.filterInputs[i].value = text; } });
+      setSort(view, sort);
       // Not the whole unfiltered table for a moment: it is not what the user was looking at, and
-      // drawing it is the costly part. The filtered rows replace this empty body when they arrive.
+      // drawing it is the costly part. The filtered (or sorted) rows replace this empty body when they arrive.
       view.win = undefined;
       view.tbody.textContent = '';
       view.rowsHidden = true;

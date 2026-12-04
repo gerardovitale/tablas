@@ -206,10 +206,10 @@ export class SqliteEditorProvider
   }
 
   /**
-   * Filters one table/view of the already-open database for the webview's
-   * filter row: up to `tablas.maxRows` matching rows plus the exact match
+   * Filters (and sorts) one table/view of the already-open database for the webview's
+   * filter row and sort buttons: up to `tablas.maxRows` matching rows plus the exact match
    * count. Returns `undefined` (nothing to post) when the database isn't open,
-   * the filters were cleared, or a newer request superseded this one. An
+   * the filters and the sort were cleared, or a newer request superseded this one. An
    * unknown table yields a failed filter. Public so an integration test can
    * call it without a real webview.
    *
@@ -238,7 +238,10 @@ export class SqliteEditorProvider
       if (table === undefined || !listSqliteTables(document.handle).some((t) => t.name === table)) {
         return filterPayload(message, { failedReason: FILTER_UNKNOWN_TABLE_REASON });
       }
-      return filterPayload(message, sqliteTableFilter(document.handle, table, plan.specs, getMaxRowsSetting()));
+      return filterPayload(
+        message,
+        sqliteTableFilter(document.handle, table, plan.specs, getMaxRowsSetting(), plan.sort)
+      );
     } catch (err) {
       reportFilterFailure(err);
       return filterPayload(message, { failedReason: FILTER_FAILED_REASON });

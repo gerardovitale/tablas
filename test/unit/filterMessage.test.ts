@@ -82,6 +82,32 @@ describe('isFilterMessage', () => {
       assert.strictEqual(isFilterMessage(message), false, JSON.stringify(message));
     }
   });
+
+  it('accepts a sort, alone or with filters, on a table or a result', () => {
+    assert.strictEqual(isFilterMessage({ ...valid, sort: { column: 0, dir: 'asc' } }), true);
+    assert.strictEqual(isFilterMessage({ ...valid, filters: [], sort: { column: 3, dir: 'desc' } }), true);
+    assert.strictEqual(isFilterMessage({ ...valid, table: 't', sort: { column: 1, dir: 'asc' } }), true);
+    assert.strictEqual(isFilterMessage({ ...valid, result: 2, sort: { column: 1, dir: 'desc' } }), true);
+  });
+
+  it('rejects a malformed sort', () => {
+    const bad: unknown[] = [
+      null,
+      'asc',
+      {},
+      { column: 0 },
+      { dir: 'asc' },
+      { column: -1, dir: 'asc' },
+      { column: 1.5, dir: 'asc' },
+      { column: '0', dir: 'asc' },
+      { column: 0, dir: 'up' },
+      { column: 0, dir: 'ASC' },
+      { column: 2 ** 60, dir: 'asc' },
+    ];
+    for (const sort of bad) {
+      assert.strictEqual(isFilterMessage({ ...valid, sort }), false, JSON.stringify(sort));
+    }
+  });
 });
 
 describe('filterDataMessage', () => {

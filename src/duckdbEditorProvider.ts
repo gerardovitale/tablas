@@ -936,10 +936,10 @@ export class DuckdbEditorProvider
   }
 
   /**
-   * Filters one table/view of the already-open database for the webview's
-   * filter row: up to `tablas.maxRows` matching rows plus the exact match
+   * Filters (and sorts) one table/view of the already-open database for the webview's
+   * filter row and sort buttons: up to `tablas.maxRows` matching rows plus the exact match
    * count. Returns `undefined` (nothing to post) when the database isn't open,
-   * the filters were cleared, or a newer request superseded this one. An
+   * the filters and the sort were cleared, or a newer request superseded this one. An
    * unknown table yields a failed filter. Public so an integration test can
    * call it without a real webview.
    *
@@ -970,7 +970,10 @@ export class DuckdbEditorProvider
         if (document.filterSeq !== message.seq) {
           return undefined;
         }
-        return filterPayload(message, await duckdbResultFilter(handle, message.result, plan.specs, getMaxRowsSetting()));
+        return filterPayload(
+          message,
+          await duckdbResultFilter(handle, message.result, plan.specs, getMaxRowsSetting(), plan.sort)
+        );
       } catch (err) {
         reportFilterFailure(err);
         return filterPayload(message, { failedReason: FILTER_FAILED_REASON });
@@ -985,7 +988,10 @@ export class DuckdbEditorProvider
       if (!known || table === undefined) {
         return filterPayload(message, { failedReason: FILTER_UNKNOWN_TABLE_REASON });
       }
-      return filterPayload(message, await duckdbTableFilter(document.handle, table, plan.specs, getMaxRowsSetting()));
+      return filterPayload(
+        message,
+        await duckdbTableFilter(document.handle, table, plan.specs, getMaxRowsSetting(), plan.sort)
+      );
     } catch (err) {
       reportFilterFailure(err);
       return filterPayload(message, { failedReason: FILTER_FAILED_REASON });

@@ -130,6 +130,20 @@ describe('QuerySession', () => {
     }
   });
 
+  it('sorts a result, and the file\'s own view, when only a sort is asked for', async () => {
+    const s = session();
+    try {
+      await s.runQuery(run(1, 'select * from filter'), 100);
+      const sorted = await s.resultFilter({ type: 'filter', seq: 1, result: 1, filters: [], sort: { column: 3, dir: 'desc' } }, 3);
+      assert.deepStrictEqual(sorted?.rows?.map((r) => r[0]), ['3', '6', '1']);
+      assert.strictEqual(sorted?.matchCount, 7);
+      const view = await s.tableFilter({ type: 'filter', seq: 2, filters: [{ column: 2, text: 'rome' }], sort: { column: 0, dir: 'desc' } }, 'filter', 10);
+      assert.deepStrictEqual(view?.rows?.map((r) => r[0]), ['4', '1']);
+    } finally {
+      s.dispose();
+    }
+  });
+
   describe('a file that cannot be queried', () => {
     it('answers with the error text, and tries again on the next query (the file may have been fixed)', async () => {
       let attempts = 0;

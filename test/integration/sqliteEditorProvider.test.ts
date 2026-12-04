@@ -281,6 +281,24 @@ describe('SqliteEditorProvider Integration', () => {
       }
     });
 
+    it('sorts the requested table when only a sort is asked for, and with a filter', async () => {
+      const { provider, document } = await openDocumentWithHandle('filter.db');
+      try {
+        const sorted = await provider.handleFilter(document, { ...request(1, 'items'), sort: { column: 2, dir: 'desc' } });
+        assert.strictEqual(sorted?.table, 'items');
+        assert.deepStrictEqual(idsOf(sorted?.rows ?? []), [4, 1, 2, 3, 7, 6, 5]);
+        assert.strictEqual(sorted?.matchCount, 7);
+        const both = await provider.handleFilter(document, {
+          ...request(2, 'items', { column: 2, text: '!rome' }),
+          sort: { column: 2, dir: 'asc' },
+        });
+        assert.deepStrictEqual(idsOf(both?.rows ?? []), [6, 7, 3, 2, 5]);
+        assert.strictEqual(both?.matchCount, 5);
+      } finally {
+        document.dispose();
+      }
+    });
+
     it('fails cleanly for an unknown table, or none at all', async () => {
       const { provider, document } = await openDocumentWithHandle('filter.db');
       try {

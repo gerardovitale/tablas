@@ -11,7 +11,6 @@ import {
 } from './columnStats';
 import {
   exceedsFilterCellCap,
-  filterTable,
   FILTER_FAILED_REASON,
   FILTER_TOO_LARGE_REASON,
   reportFilterFailure,
@@ -19,6 +18,8 @@ import {
   type FilterableRows,
   type FilterOutcome,
 } from './filter';
+import type { SortRequest } from './filterMessage';
+import { filterAndSortTable } from './sort';
 import {
   clampMaxRows,
   emptyMultiTableData,
@@ -329,14 +330,15 @@ export function xlsxRowsForFilter(worksheet: Worksheet): FilterableRows | { fail
   }
 }
 
-/** Filters a whole sheet: up to `maxRows` matching rows plus the exact match count. */
+/** Filters (and with `sort`, sorts) a whole sheet: up to `maxRows` matching rows plus the exact match count. */
 export function xlsxSheetFilter(
   worksheet: Worksheet,
   specs: readonly ColumnFilterSpec[],
-  maxRows: number
+  maxRows: number,
+  sort?: SortRequest
 ): FilterOutcome {
   const table = xlsxRowsForFilter(worksheet);
-  return 'failedReason' in table ? table : filterTable(table, specs, maxRows);
+  return 'failedReason' in table ? table : filterAndSortTable(table, specs, sort, maxRows);
 }
 
 /**

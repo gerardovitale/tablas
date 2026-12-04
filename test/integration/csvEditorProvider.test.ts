@@ -250,6 +250,24 @@ describe('CsvEditorProvider Integration', () => {
       const payload = await quietly(() => provider.handleFilter(document, request(1, { column: 0, text: 'x' })));
       assert.deepStrictEqual(payload, { seq: 1, failedReason: FILTER_FAILED_REASON });
     });
+
+    it('sorts the whole file when only a sort is asked for, and keeps the rows until it is cleared', async () => {
+      const { provider, document } = providerAndDocument('filter.csv');
+      const sorted = await provider.handleFilter(document, { ...request(1), sort: { column: 3, dir: 'desc' } });
+      assert.deepStrictEqual(idsOf(sorted?.rows ?? []), [3, 6, 1, 2, 5, 7, 4]);
+      assert.strictEqual(sorted?.matchCount, 7);
+      assert.ok(document.filterRows, 'the rows (and their order) are kept while sorted');
+      const both = await provider.handleFilter(document, { ...request(2, { column: 2, text: 'rome' }), sort: { column: 0, dir: 'desc' } });
+      assert.deepStrictEqual(idsOf(both?.rows ?? []), [4, 1]);
+      assert.strictEqual(await provider.handleFilter(document, request(3)), undefined);
+      assert.strictEqual(document.filterRows, undefined);
+    });
+
+    it('says a sort on a column the file does not have is a sort failure', async () => {
+      const { provider, document } = providerAndDocument('filter.csv');
+      const payload = await provider.handleFilter(document, { ...request(1), sort: { column: 9, dir: 'asc' } });
+      assert.deepStrictEqual(payload, { seq: 1, failedReason: 'Sort refers to a column this table does not have.' });
+    });
   });
 
   describe('SQL over the file (DuckDB, no webview involved)', () => {

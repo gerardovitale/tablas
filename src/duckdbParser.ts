@@ -44,6 +44,8 @@ import {
   type CompareOp,
   type FilterOutcome,
 } from './filter';
+import type { SortRequest } from './filterMessage';
+import { SORT_ROW_NUMBER } from './sort';
 import { QUERY_CANCELLED_MESSAGE, RESULT_GONE_REASON, type QueryOutcome } from './queryMessage';
 import { describeSniffedFormat, looksLikeSuffix, sniffFormat } from './formatSniff';
 import { quoteIdentifier, quoteIdentifierIfNeeded, quoteSqlString } from './sqlNames';
@@ -97,6 +99,13 @@ export interface DuckdbHandle {
    * treats that as a failure worth retrying, since the file was changing.
    */
   readonly walDropped?: boolean;
+  /**
+   * Views whose rows can be read with their position in the view's own order attached, more
+   * cheaply than numbering them (a Parquet file's view: `read_parquet(.., file_row_number = true)`),
+   * keyed by the view's quoted name: a `FROM` source with the view's columns followed by that
+   * position. A sort uses it to break ties (see `filterFor`).
+   */
+  readonly positionedSources?: ReadonlyMap<string, string>;
   close(): void;
 }
 
@@ -138,16 +147,23 @@ export function tempCopyName(fileName: string | undefined): string {
  * for each value: every column cast to VARCHAR in SQL, the same text the `duckdb` CLI shows
  * (`0.1` for a FLOAT, `1.0` for a whole DOUBLE, `3 days 04:00:00` for an INTERVAL, `infinity`
  * for an infinite DATE, `{k=1}` for a MAP). NULL stays `null`. Column *names* must come from an
- * uncast query: `COLUMNS(*)` renames duplicate names (`a`, `a_1`).
+ * uncast query: `COLUMNS(*)` renames duplicate names (`a`, `a_1`). `shape.exclude` leaves a helper
+ * column of `from` out of the rows; `shape.orderBy` goes before the `LIMIT` (it must name `from`'s
+ * columns qualified, `s.c1`: a bare `c1` would bind to the cast text of the select list).
  */
 async function readTextRows(
   handle: DuckdbHandle,
   from: string,
   limit: number | undefined,
   params?: Array<string | number>,
-  types?: DuckDBType[]
+  types?: DuckDBType[],
+  shape: { exclude?: string; orderBy?: string } = {}
 ): Promise<Cell[][]> {
-  const sql = `SELECT COLUMNS(*)::VARCHAR FROM ${from}${limit !== undefined && Number.isFinite(limit) ? ` LIMIT ${limit}` : ''}`;
+  const columns = shape.exclude !== undefined ? `COLUMNS(* EXCLUDE (${shape.exclude}))` : 'COLUMNS(*)';
+  const sql =
+    `SELECT ${columns}::VARCHAR FROM ${from}` +
+    (shape.orderBy !== undefined ? ` ORDER BY ${shape.orderBy}` : '') +
+    (limit !== undefined && Number.isFinite(limit) ? ` LIMIT ${limit}` : '');
   const reader = await handle.connection.runAndReadAll(sql, params, types);
   return reader.getRowsJson().map((row) => row.map((value) => (value === null ? null : String(value))));
 }
@@ -823,8 +839,8 @@ function filterPredicateSql(
 }
 
 /**
- * Filters one table/view across all of its rows (regardless of
- * `tablas.maxRows`) with a native SQL `WHERE`: up to `maxRows` matching rows
+ * Filters (and with `sort`, sorts) one table/view across all of its rows (regardless of
+ * `tablas.maxRows`) with a native SQL `WHERE` and `ORDER BY`: up to `maxRows` matching rows
  * plus the exact match count (two queries, one `COUNT(*)` and one `LIMIT`).
  * Runs under `runExclusive` with the same wall-clock budget mechanism as
  * stats (`filterLimits.duckdbTimeoutMs`, enforced with `interrupt()`); hitting
@@ -832,27 +848,29 @@ function filterPredicateSql(
  *
  * Columns are renamed to `c0..cN` (`FROM "t" AS s(c0, ...)`) so the SQL never
  * depends on user-visible names. See `filterTextExpr` for where the text DuckDB
- * filters on can differ from the table's cell text.
+ * filters on can differ from the table's cell text, and `sortOrderSql` for the order.
  */
 export function duckdbTableFilter(
   handle: DuckdbHandle,
   tableName: string,
   specs: readonly ColumnFilterSpec[],
-  maxRows: number
+  maxRows: number,
+  sort?: SortRequest
 ): Promise<FilterOutcome> {
-  return filterFor(handle, () => quotedTableName(handle, tableName), specs, maxRows);
+  return filterFor(handle, () => quotedTableName(handle, tableName), specs, maxRows, sort);
 }
 
 /**
  * `duckdbTableFilter` for the query result kept under `resultSeq`: the same SQL
- * over the result's table, so a filter means the same thing as on a real table.
+ * over the result's table, so a filter (or sort) means the same thing as on a real table.
  * A result that is gone yields a `failedReason`.
  */
 export function duckdbResultFilter(
   handle: DuckdbHandle,
   resultSeq: number,
   specs: readonly ColumnFilterSpec[],
-  maxRows: number
+  maxRows: number,
+  sort?: SortRequest
 ): Promise<FilterOutcome> {
   return filterFor(
     handle,
@@ -861,8 +879,39 @@ export function duckdbResultFilter(
       return result && result.seq === resultSeq ? result.quoted : undefined;
     },
     specs,
-    maxRows
+    maxRows,
+    sort
   );
+}
+
+/**
+ * The `ORDER BY` of a sort (see sort.ts), over the columns of `s` (`c0..cN`) and `rowOrder`, each
+ * row's position in the table's own order: blank cells last, then the column's typed order, ties
+ * in that row order (DuckDB's sort is not stable). A VARCHAR can be `''`, which `NULLIF` makes the
+ * same blank as NULL, so the two tie. Every column is qualified with `s.`: a bare `c1` would bind
+ * to the `::VARCHAR` text of the select list and sort `10` before `9`.
+ */
+function sortOrderSql(sort: SortRequest, typeId: DuckDBTypeId, rowOrder: string): string {
+  const column = `s.c${sort.column}`;
+  const key = typeId === DuckDBTypeId.VARCHAR ? `NULLIF(${column}, '')` : column;
+  return `${key} ${sort.dir === 'desc' ? 'DESC' : 'ASC'} NULLS LAST, ${rowOrder}`;
+}
+
+/**
+ * Whether `quotedTable` is a table whose `rowid` gives each row's position in the order
+ * `SELECT *` reads it (a table, or a query result's temp table): the cheap tie-break for a sort.
+ * A view has none, and a column named `rowid` takes the name.
+ */
+async function hasRowid(handle: DuckdbHandle, quotedTable: string, headers: readonly string[]): Promise<boolean> {
+  if (headers.some((name) => name.toLowerCase() === 'rowid')) {
+    return false;
+  }
+  try {
+    await handle.connection.runAndReadAll(`SELECT rowid FROM ${quotedTable} LIMIT 0`);
+    return true;
+  } catch {
+    return false; // a view: "Referenced column rowid not found"
+  }
 }
 
 /** `resolve` runs inside the queue, so a result dropped while this waited is seen as gone. */
@@ -870,7 +919,8 @@ function filterFor(
   handle: DuckdbHandle,
   resolve: () => string | undefined,
   specs: readonly ColumnFilterSpec[],
-  maxRows: number
+  maxRows: number,
+  sort?: SortRequest
 ): Promise<FilterOutcome> {
   return runExclusive(handle, async (): Promise<FilterOutcome> => {
     const quotedTable = resolve();
@@ -881,7 +931,7 @@ function filterFor(
     try {
       const schemaReader = await handle.connection.runAndReadAll(`SELECT * FROM ${quotedTable} LIMIT 0`);
       const headers = schemaReader.columnNames();
-      if (headers.length === 0 || hasUnknownColumn(specs, headers.length)) {
+      if (headers.length === 0 || hasUnknownColumn(specs, headers.length, sort)) {
         return { failedReason: FILTER_UNKNOWN_COLUMN_REASON };
       }
       const typeIds = headers.map((_, i) => schemaReader.columnTypeId(i));
@@ -901,7 +951,37 @@ function filterFor(
       if (matchCount === 0) {
         return { rows: [], matchCount };
       }
-      return { rows: await readTextRows(handle, from, clampMaxRows(maxRows), params, types), matchCount };
+      if (!sort) {
+        return { rows: await readTextRows(handle, from, clampMaxRows(maxRows), params, types), matchCount };
+      }
+      // Ties go in the table's own row order. The cheapest way to know it: a Parquet file's row
+      // position, then a table's rowid, else (a view) numbering the rows.
+      const typeId = typeIds[sort.column];
+      const positioned = handle.positionedSources?.get(quotedTable);
+      if (positioned !== undefined) {
+        const source = `${positioned} AS s(${aliases}, ${SORT_ROW_NUMBER})${where ? ` WHERE ${where}` : ''}`;
+        const rows = await readTextRows(handle, source, clampMaxRows(maxRows), params, types, {
+          exclude: SORT_ROW_NUMBER,
+          orderBy: sortOrderSql(sort, typeId, `s.${SORT_ROW_NUMBER}`),
+        });
+        return { rows, matchCount };
+      }
+      if (await hasRowid(handle, quotedTable, headers)) {
+        const rows = await readTextRows(handle, from, clampMaxRows(maxRows), params, types, {
+          orderBy: sortOrderSql(sort, typeId, 's.rowid'),
+        });
+        return { rows, matchCount };
+      }
+      // The number is taken after the WHERE (so a filter is still pushed down into the scan),
+      // over the matches in the table's own order, which orders ties the same as their positions
+      // in the table would. It costs: DuckDB numbers rows on one thread (measured ~2-4 s for 10M
+      // Parquet rows, against ~0.5 s for the same sort by file position).
+      const numbered = `(SELECT *, row_number() OVER () AS ${SORT_ROW_NUMBER} FROM ${from}) AS s`;
+      const rows = await readTextRows(handle, numbered, clampMaxRows(maxRows), params, types, {
+        exclude: SORT_ROW_NUMBER,
+        orderBy: sortOrderSql(sort, typeId, `s.${SORT_ROW_NUMBER}`),
+      });
+      return { rows, matchCount };
     } catch (err) {
       if (limit.timedOut()) {
         return { failedReason: FILTER_TIMED_OUT_REASON };

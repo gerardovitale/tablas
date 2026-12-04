@@ -103,11 +103,18 @@ export interface FileSqlError {
 /** Characters DuckDB expands in a path (`*.parquet`, `data_[0-9].csv`, `{a,b}`), so such a path is copied instead. */
 const GLOB_CHARACTERS = /[*?[\]{}]/;
 
-/** The `FROM` source of the view: how DuckDB reads the file. */
-function readerSql(format: FileSqlFormat, filePath: string, csv: CsvReadOptions = {}): string {
+/**
+ * The `FROM` source of the view: how DuckDB reads the file. `positioned` adds each row's position
+ * in the file (Parquet only; see `DuckdbHandle.positionedSources`), moved explicitly to the last
+ * column: `read_parquet` itself puts it before any Hive partition columns (`year=2024/` in the
+ * path), which would shift every column after it.
+ */
+function readerSql(format: FileSqlFormat, filePath: string, csv: CsvReadOptions = {}, positioned = false): string {
   const literal = quoteSqlString(filePath);
   if (format === 'parquet') {
-    return `read_parquet(${literal})`;
+    return positioned
+      ? `(SELECT * EXCLUDE (file_row_number), file_row_number FROM read_parquet(${literal}, file_row_number = true))`
+      : `read_parquet(${literal})`;
   }
   // header = true: PapaParse (the table view) always takes the first row as the header, so the
   // sniffer must not decide otherwise; the delimiter and encoding are the ones the table used.
@@ -185,8 +192,10 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
   }
   try {
     const connection = await instance.connect();
+    const positionedSources = new Map<string, string>();
     const handle: DuckdbHandle = {
       connection,
+      positionedSources,
       close: () => {
         try {
           connection.closeSync();
@@ -201,17 +210,19 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
         removeTemp();
       },
     };
+    const viewName = quoteIdentifier(viewNameForFile(source.fileName));
     try {
       // Spill files go to the private folder, not the extension host's working directory; UTC so
       // timestamps print the same on every machine (a CSV timestamp has no zone of its own).
       await connection.run(`SET temp_directory = ${quoteSqlString(tempDir as string)}`);
       await connection.run(`SET TimeZone = 'UTC'`);
-      await connection.run(
-        `CREATE VIEW ${quoteIdentifier(viewNameForFile(source.fileName))} AS SELECT * FROM ${readerSql(source.format, filePath, source.csv)}`
-      );
+      await connection.run(`CREATE VIEW ${viewName} AS SELECT * FROM ${readerSql(source.format, filePath, source.csv)}`);
     } catch (err) {
       handle.close();
       return { error: describeOpenFailure(err, source.format) };
+    }
+    if (source.format === 'parquet') {
+      await addPositionedSource(handle, positionedSources, viewName, readerSql('parquet', filePath, {}, true));
     }
     return handle;
   } catch (err) {
@@ -221,6 +232,34 @@ export async function openFileSqlEngine(source: FileSqlSource): Promise<DuckdbHa
       // best-effort, as above
     }
     return fail(err);
+  }
+}
+
+/**
+ * Offers `positioned` (the view's columns plus each row's position in the file) as the view's
+ * sort tie-break, if it reads exactly the view's columns, by name and in order, followed by the
+ * position: anything else would make the positional `AS s(c0.., __tablas_rn)` rename the wrong
+ * column. A file that has a column of that name already fails to bind it, and then sorts number
+ * the view's rows instead.
+ */
+async function addPositionedSource(
+  handle: DuckdbHandle,
+  sources: Map<string, string>,
+  viewName: string,
+  positioned: string
+): Promise<void> {
+  try {
+    const view = (await handle.connection.runAndReadAll(`SELECT * FROM ${viewName} LIMIT 0`)).columnNames();
+    const withPosition = (await handle.connection.runAndReadAll(`SELECT * FROM ${positioned} LIMIT 0`)).columnNames();
+    const matches =
+      withPosition.length === view.length + 1 &&
+      withPosition[view.length] === 'file_row_number' &&
+      view.every((name, i) => withPosition[i] === name);
+    if (matches) {
+      sources.set(viewName, positioned);
+    }
+  } catch {
+    // "a column with this name is also in the file": no cheap position, which only costs speed.
   }
 }
 
