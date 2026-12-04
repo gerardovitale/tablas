@@ -43,5 +43,6 @@ coverage/**
 .c8rc.json
 .nvmrc
 CLAUDE.md
+AGENTS.md
 eslint.config.js
 scripts/**
