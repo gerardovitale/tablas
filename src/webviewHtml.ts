@@ -35,9 +35,12 @@ export function buildWebviewHtml(
     vscode.Uri.file(path.join(extensionPath, 'media', 'styles.css'))
   );
   const csp = webview.cspSource;
+  // VS Code's display language: the page's `lang`, which the Accounting format reads for its
+  // separators. Only a plain language tag goes into the markup.
+  const lang = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/.test(vscode.env.language) ? vscode.env.language : 'en';
 
   return /* html */ `<!DOCTYPE html>
-<html lang="en">
+<html lang="${lang}">
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy"

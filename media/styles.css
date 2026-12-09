@@ -1202,6 +1202,95 @@ td {
   vertical-align: top;
 }
 
+/* A column in the Accounting format (Excel's): ticked per column in its detail card, numeric
+   columns only. Display only, so everything the format adds is generated content (`::before`,
+   which copy, the tooltip and filters never see) and everything it hides stays in the cell, in
+   a zero-width box (`.acc-raw`, the stored minus sign, point and zero). Tabular digits give
+   every digit the same width; `.acc-pad` draws the missing fraction digits invisibly and
+   `.acc-ghost` an invisible decimal mark, so the points line up; `.acc-close` always takes
+   the room of a closing parenthesis (visible only for a negative), so positives line up with
+   negatives. The separators are the language's own (`--acc-group`, `--acc-decimal`, set by
+   the webview from `Intl`). */
+td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+td.num .acc-raw {
+  display: inline-block;
+  width: 0;
+  overflow: hidden;
+  vertical-align: top;
+}
+
+td.num .grp::before {
+  content: var(--acc-group, ',');
+}
+
+td.num .acc-dec::before {
+  content: var(--acc-decimal, '.');
+}
+
+td.num .acc-open::before {
+  content: '(';
+}
+
+td.num .acc-close::before {
+  content: ')';
+}
+
+td.num .acc-dash::before {
+  content: '-';
+}
+
+td.num .acc-gen::after {
+  content: attr(data-t);
+}
+
+td.num .acc-fill::before {
+  content: attr(data-pad);
+}
+
+td.num .acc-pad::before {
+  content: attr(data-pad);
+}
+
+td.num .acc-pad,
+td.num .acc-ghost,
+td.num .acc-close:not(.is-shown) {
+  visibility: hidden;
+}
+
+.card-format {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  cursor: pointer;
+}
+
+.card-decimals-input {
+  width: 4.5em;
+  color: var(--vscode-input-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent);
+  padding: 1px 4px;
+  font: inherit;
+}
+
+.card-decimals-input:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.card-decimals-input:disabled {
+  opacity: 0.5;
+}
+
+th.is-num .col-name {
+  text-align: right;
+}
+
 /* NULL, as opposed to an empty string. Drawn by CSS so the cell itself holds no text. */
 td.is-null::before {
   content: 'NULL';

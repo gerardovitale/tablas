@@ -2986,10 +2986,25 @@ describe('webview main.js statistics', () => {
     it('closes when Tab leaves it, handing focus back to the trigger', () => {
       const { dom } = loadWebview();
       send(dom, table());
-      profile(dom, 0)!.click();
+      profile(dom, 1)!.click(); // a text column: the close button is the card's last control
       const close = cardOf(dom)!.querySelector('.card-close') as HTMLButtonElement;
       close.focus();
       press(dom, 'Tab', close);
+      assert.strictEqual(cardOf(dom), null);
+      assert.strictEqual(doc(dom).activeElement, profile(dom, 1));
+    });
+
+    it('counts the numeric-format checkbox as the last control of a numeric column\'s card', () => {
+      const { dom } = loadWebview();
+      send(dom, table());
+      profile(dom, 0)!.click();
+      const close = cardOf(dom)!.querySelector('.card-close') as HTMLButtonElement;
+      const box = cardOf(dom)!.querySelector('.card-format input') as HTMLInputElement;
+      close.focus();
+      press(dom, 'Tab', close);
+      assert.ok(cardOf(dom), 'Tab from the close button moves on to the checkbox');
+      box.focus();
+      press(dom, 'Tab', box);
       assert.strictEqual(cardOf(dom), null);
       assert.strictEqual(doc(dom).activeElement, profile(dom, 0));
     });
@@ -6918,6 +6933,543 @@ describe('webview main.js sql completion', () => {
       assert.ok(labels(dom).includes(`${evil}.${evil}`), JSON.stringify(labels(dom)));
       assert.strictEqual(popup(dom).querySelector('img'), null);
       assert.ok(options(dom).every((o) => o.querySelector('*:not(span):not(mark)') === null));
+    });
+  });
+});
+
+describe('webview main.js Accounting format', () => {
+  afterEach(closeWebviews);
+
+  const doc = (dom: JSDOM) => dom.window.document;
+  const kinds = (...types: ColumnStats['type'][]): TableStats => ({
+    columns: types.map((type) => ({ type, nullCount: 0, distinctCount: 1 })),
+  });
+
+  /** Ticks "Accounting format" in a column's detail card (and closes the card). */
+  function tick(dom: JSDOM, col: number, on = true, decimals?: string): void {
+    const strip = doc(dom).querySelector<HTMLButtonElement>(`#csv-table thead button.col-profile[data-col="${col}"]`)!;
+    strip.click();
+    const box = doc(dom).querySelector<HTMLInputElement>('#stats-card .card-format input')!;
+    box.checked = on;
+    box.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    if (decimals !== undefined) { typeDecimals(dom, decimals); }
+    doc(dom).dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  }
+
+  /** Types into the open card's decimals box ('' = every stored digit). */
+  function typeDecimals(dom: JSDOM, value: string): void {
+    const input = doc(dom).querySelector<HTMLInputElement>('#stats-card .card-decimals-input')!;
+    input.value = value;
+    input.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  }
+
+  /**
+   * Shows a table; every column the statistics call numeric is ticked unless `ticked` names the
+   * ones. They show every stored digit unless `decimals` says otherwise (`null` = the card's default).
+   */
+  function show(
+    dom: JSDOM,
+    headers: string[],
+    rows: Array<Array<string | null>>,
+    stats: TableStats | undefined,
+    ticked?: number[],
+    decimals: string | null = ''
+  ): void {
+    replyStats = stats;
+    sendCsvData(dom, { success: true, errors: [], data: { headers, rows, rowCount: rows.length, columnCount: headers.length } });
+    const numeric = (stats?.columns ?? []).flatMap((c, i) => (c.type === 'integer' || c.type === 'float' ? [i] : []));
+    for (const col of ticked ?? numeric) { tick(dom, col, true, decimals ?? undefined); }
+  }
+
+  /** The body cells of column `c` (0 = first data column), in row order. */
+  const column = (dom: JSDOM, c: number): HTMLElement[] =>
+    Array.from(doc(dom).querySelectorAll<HTMLElement>('#csv-table tbody tr')).map(
+      (tr) => tr.querySelectorAll<HTMLElement>('td:not(.row-num)')[c]
+    );
+
+  it('does nothing until a column is ticked', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['1234567.5'], ['3']], kinds('float'), []);
+    assert.strictEqual(doc(dom).querySelectorAll('td.num').length, 0);
+    assert.strictEqual(doc(dom).querySelectorAll('th.is-num').length, 0);
+    assert.strictEqual(doc(dom).querySelectorAll('.grp').length, 0);
+  });
+
+  it('offers the checkbox in a numeric column\'s card only, unticked at first', () => {
+    const { dom } = loadWebview();
+    show(dom, ['i', 't'], [['1', 'a']], kinds('integer', 'text'), []);
+    const strip = (c: number) => doc(dom).querySelector<HTMLButtonElement>(`button.col-profile[data-col="${c}"]`)!;
+    strip(0).click();
+    const box = doc(dom).querySelector<HTMLInputElement>('#stats-card .card-format input');
+    assert.ok(box && !box.checked);
+    strip(1).click();
+    assert.strictEqual(doc(dom).querySelector('#stats-card .card-format'), null);
+  });
+
+  it('aligns only the ticked column, and ticking again takes it back, text unchanged', () => {
+    const { dom } = loadWebview();
+    show(dom, ['a', 'b'], [['1234', '5678']], kinds('integer', 'integer'), [1]);
+    assert.deepStrictEqual([column(dom, 0)[0].classList.contains('num'), column(dom, 1)[0].classList.contains('num')], [false, true]);
+    assert.strictEqual(column(dom, 1)[0].textContent, '5678');
+    tick(dom, 1, false);
+    assert.strictEqual(doc(dom).querySelectorAll('td.num, th.is-num, .grp').length, 0);
+    assert.strictEqual(column(dom, 1)[0].textContent, '5678');
+  });
+
+  it('shows the box as ticked when the card is opened again', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['1234']], kinds('integer'));
+    doc(dom).querySelector<HTMLButtonElement>('button.col-profile')!.click();
+    assert.ok(doc(dom).querySelector<HTMLInputElement>('#stats-card .card-format input')!.checked);
+  });
+
+  it('marks the columns the statistics call integer or float, and only those', () => {
+    const { dom } = loadWebview();
+    show(dom, ['i', 'f', 't', 'd', 'b', 'm'], [['1', '1.5', 'a', '2024-01-01', 'true', '1']],
+      kinds('integer', 'float', 'text', 'date', 'boolean', 'mixed'));
+    const flags = [0, 1, 2, 3, 4, 5].map((c) => column(dom, c)[0].classList.contains('num'));
+    assert.deepStrictEqual(flags, [true, true, false, false, false, false]);
+    const heads = Array.from(doc(dom).querySelectorAll('#csv-table thead tr:first-child th:not(.row-num)'));
+    assert.deepStrictEqual(heads.map((th) => th.classList.contains('is-num')), flags);
+  });
+
+  it('leaves every column alone when the statistics are unavailable', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['1'], ['2']], undefined);
+    assert.strictEqual(doc(dom).querySelectorAll('td.num').length, 0);
+    assert.strictEqual(doc(dom).querySelectorAll('th.is-num').length, 0);
+  });
+
+  it('does not decide from the cells: digits in a text column stay left', () => {
+    const { dom } = loadWebview();
+    show(dom, ['zip'], [['007'], ['10001']], kinds('text'));
+    assert.strictEqual(doc(dom).querySelectorAll('td.num').length, 0);
+  });
+
+  /**
+   * What a cell looks like in the Accounting format: its text nodes plus the characters CSS
+   * generates (separators, parentheses, dash), minus what it hides. With `reserved`, what is
+   * drawn invisibly to keep the columns lined up shows as `_` (and an invisible decimal mark as `.`).
+   */
+  function look(td: Element, reserved = false): string {
+    let out = '';
+    td.childNodes.forEach((node) => {
+      if (node.nodeType === 3) { out += node.textContent; return; }
+      const el = node as Element;
+      const has = (name: string) => el.classList.contains(name);
+      if (has('acc-raw')) { return; }
+      if (has('acc-gen')) { out += (has('grp') ? ',' : '') + el.getAttribute('data-t'); }
+      else if (has('acc-fill')) { out += el.getAttribute('data-pad'); }
+      else if (has('grp')) { out += ',' + el.textContent; }
+      else if (has('acc-open')) { out += '('; }
+      else if (has('acc-dash')) { out += '-'; }
+      else if (has('acc-dec')) { out += has('acc-ghost') ? (reserved ? '.' : '') : '.'; }
+      else if (has('acc-pad')) { out += reserved ? '_'.repeat((el.getAttribute('data-pad') ?? '').length) : ''; }
+      else if (has('acc-close')) { out += has('is-shown') ? ')' : reserved ? '_' : ''; }
+    });
+    return out;
+  }
+  const pads = (cells: Element[]) => cells.map((td) => td.querySelector('.acc-pad')?.getAttribute('data-pad') ?? null);
+
+  it('groups the integer digits by three with the language\'s separator, without changing the text', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['1234567.5'], ['1234'], ['12'], ['123456']], kinds('float'));
+    const cells = column(dom, 0);
+    assert.deepStrictEqual(cells.map((td) => td.textContent), ['1234567.5', '1234', '12', '123456']);
+    assert.deepStrictEqual(cells.map((td) => look(td)), ['1,234,567.5', '1,234', '12', '123,456']);
+    assert.deepStrictEqual(cells.map((td) => td.title), ['1234567.5', '1234', '12', '123456']);
+  });
+
+  it('takes the separators from the language of the page', () => {
+    const marks = (lang?: string) => {
+      const { dom } = loadWebview();
+      if (lang) { doc(dom).documentElement.lang = lang; }
+      show(dom, ['n'], [['1234.5']], kinds('float'));
+      const style = doc(dom).documentElement.style;
+      return [style.getPropertyValue('--acc-group'), style.getPropertyValue('--acc-decimal')];
+    };
+    assert.deepStrictEqual(marks(), ['","', '"."']);
+    assert.deepStrictEqual(marks('de-DE'), ['"."', '","']);
+    assert.deepStrictEqual(marks('not a language tag'), ['","', '"."']);
+  });
+
+  it('draws a negative in parentheses and zero as a dash, keeping the stored text', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['-1234.50'], ['0.00'], ['-0'], ['5'], ['-0.5']], kinds('float'));
+    const cells = column(dom, 0);
+    assert.deepStrictEqual(cells.map((td) => td.textContent), ['-1234.50', '0.00', '-0', '5', '-0.5']);
+    assert.deepStrictEqual(cells.map((td) => look(td)), ['(1,234.50)', '-', '-', '5', '(0.5)']);
+    // the closing parenthesis is only drawn for a negative (zero is not one, even as -0)
+    assert.deepStrictEqual(cells.map((td) => td.querySelector('.acc-close')!.classList.contains('is-shown')), [true, false, false, false, true]);
+  });
+
+  it('lines the decimal points up: every cell has the same width after its point', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['3'], ['3.25'], ['10.5'], ['7.'], ['-2.125'], ['0']], kinds('float'));
+    const cells = column(dom, 0);
+    assert.deepStrictEqual(cells.map((td) => td.textContent), ['3', '3.25', '10.5', '7.', '-2.125', '0']);
+    const looks = cells.map((td) => look(td, true));
+    const widthAfterPoint = looks.map((text) => text.length - text.indexOf('.'));
+    assert.strictEqual(new Set(widthAfterPoint).size, 1, `widths differ: ${looks.join(' | ')}`);
+    assert.deepStrictEqual(pads(cells), ['000', '0', '00', '000', null, '000']);
+  });
+
+  describe('decimals', () => {
+    const shownWith = (value: string, decimals?: string, kind: ColumnStats['type'] = 'float') => {
+      const { dom } = loadWebview();
+      show(dom, ['n'], [[value], ['1']], kinds(kind), undefined, decimals ?? null);
+      const td = column(dom, 0)[0];
+      return { shown: look(td), stored: td.textContent, dom };
+    };
+
+    it('shows 2 decimals by default, like Excel, and 0 for an integer column', () => {
+      assert.strictEqual(shownWith('1234567890.0123456789', undefined).shown, '1,234,567,890.01');
+      assert.strictEqual(shownWith('3', undefined).shown, '3.00');
+      assert.strictEqual(shownWith('3.5', undefined).shown, '3.50');
+      assert.strictEqual(shownWith('1234', undefined, 'integer').shown, '1,234');
+    });
+
+    it('rounds half away from zero, on the digits\' text, and carries into the integer part', () => {
+      const cases: Array<[string, string]> = [
+        ['2.675', '2.68'], ['2.674', '2.67'], ['0.995', '1.00'], ['999.999', '1,000.00'],
+        ['9.994', '9.99'], ['1.005', '1.01'], ['0.004', '0.00'], ['99999999999999999.999', '100,000,000,000,000,000.00'],
+        ['-2.675', '(2.68)'], ['-0.005', '(0.01)'], ['-0.004', '(0.00)'], ['.999', '1.00'],
+      ];
+      for (const [stored, shown] of cases) {
+        assert.strictEqual(shownWith(stored, undefined).shown, shown, stored);
+      }
+    });
+
+    it('keeps the stored text, rounded or not, in the cell', () => {
+      for (const stored of ['1234567890.0123456789', '3', '3.5', '-2.675', '0.00', '.999']) {
+        assert.strictEqual(shownWith(stored, undefined).stored, stored);
+      }
+    });
+
+    it('shows the digits as stored when they are as many as the decimals, and fills fewer with zeros', () => {
+      assert.strictEqual(shownWith('3.25', undefined).shown, '3.25');
+      const { dom } = loadWebview();
+      show(dom, ['n'], [['3.5']], kinds('float'), undefined, null);
+      const td = column(dom, 0)[0];
+      assert.ok(td.querySelector('.acc-fill'), 'the missing zero is drawn, not stored');
+      assert.strictEqual(td.textContent, '3.5');
+    });
+
+    it('draws zero as a dash and keeps the points of a fixed number of decimals lined up', () => {
+      const { dom } = loadWebview();
+      show(dom, ['n'], [['3'], ['3.5'], ['-1234.567'], ['0'], ['0.001']], kinds('float'), undefined, null);
+      const cells = column(dom, 0);
+      assert.deepStrictEqual(cells.map((td) => look(td)), ['3.00', '3.50', '(1,234.57)', '-', '0.00']);
+      const widths = cells.map((td) => { const text = look(td, true); return text.length - text.indexOf('.'); });
+      assert.strictEqual(new Set(widths).size, 1, cells.map((td) => look(td, true)).join(' | '));
+    });
+
+    it('is changed per column by the number box in the card', () => {
+      const { dom } = loadWebview();
+      show(dom, ['n', 'm'], [['1234.5678', '1234.5678']], kinds('float', 'float'), undefined, null);
+      assert.deepStrictEqual([look(column(dom, 0)[0]), look(column(dom, 1)[0])], ['1,234.57', '1,234.57']);
+      const setBox = (col: number, value: string) => {
+        doc(dom).querySelector<HTMLButtonElement>(`button.col-profile[data-col="${col}"]`)!.click();
+        typeDecimals(dom, value);
+        doc(dom).dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      };
+      setBox(0, '3');
+      assert.deepStrictEqual([look(column(dom, 0)[0]), look(column(dom, 1)[0])], ['1,234.568', '1,234.57']);
+      setBox(0, '0');
+      assert.strictEqual(look(column(dom, 0)[0]), '1,235');
+      setBox(0, '');
+      assert.strictEqual(look(column(dom, 0)[0]), '1,234.5678', 'empty: every stored digit');
+      setBox(0, '99');
+      assert.strictEqual(look(column(dom, 0)[0]), '1,234.5678000000', 'clamped to 10, the zeros filled in');
+      assert.strictEqual(column(dom, 0)[0].textContent, '1234.5678');
+    });
+
+    it('applies the decimals as they are typed, without waiting for the box to lose focus', () => {
+      const { dom } = loadWebview();
+      show(dom, ['n'], [['1234.5678']], kinds('float'), undefined, null);
+      doc(dom).querySelector<HTMLButtonElement>('button.col-profile')!.click();
+      const input = doc(dom).querySelector<HTMLInputElement>('#stats-card .card-decimals-input')!;
+      input.value = '3';
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true })); // no `change`: the card is closed first
+      doc(dom).dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      assert.strictEqual(look(column(dom, 0)[0]), '1,234.568');
+    });
+
+    it('hides what CSS draws from assistive technology, leaving the stored text', () => {
+      const { dom } = loadWebview();
+      show(dom, ['n'], [['-1234.567']], kinds('float'), undefined, null);
+      const td = column(dom, 0)[0];
+      const hidden = Array.from(td.querySelectorAll('span[aria-hidden="true"]'));
+      assert.ok(hidden.length > 0);
+      assert.ok(hidden.every((span) => span.textContent === ''), 'nothing that carries stored text is hidden');
+      assert.strictEqual(td.textContent, '-1234.567');
+    });
+
+    it('shows the current decimals in the box, disabled until the column is ticked', () => {
+      const { dom } = loadWebview();
+      show(dom, ['f', 'i'], [['1.5', '2']], kinds('float', 'integer'), []);
+      const open = (col: number) => {
+        doc(dom).querySelector<HTMLButtonElement>(`button.col-profile[data-col="${col}"]`)!.click();
+        return doc(dom).querySelector<HTMLInputElement>('#stats-card .card-decimals-input')!;
+      };
+      const first = open(0);
+      assert.strictEqual(first.disabled, true);
+      assert.strictEqual(first.value, '2');
+      doc(dom).dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      assert.strictEqual(open(1).value, '0');
+      doc(dom).dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      open(0);
+      const box = doc(dom).querySelector<HTMLInputElement>('#stats-card .card-format input')!;
+      box.checked = true;
+      box.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+      assert.strictEqual(doc(dom).querySelector<HTMLInputElement>('#stats-card .card-decimals-input')!.disabled, false);
+    });
+
+    it('is kept by a refresh of the same columns', () => {
+      const { dom } = loadWebview(undefined, (request) => ({ table: request.table, seq: request.seq, stats: kinds('float') }));
+      const send = (extra = {}) => sendDuckdbData(dom, {
+        success: true, errors: [],
+        data: {
+          tables: [{ name: 'a', type: 'table' }], selectedTable: 'a',
+          data: { headers: ['n'], rows: [['1.23456']], rowCount: 1, columnCount: 1 },
+          capabilities: { refresh: true }, ...extra,
+        },
+      });
+      send();
+      tick(dom, 0, true, '4');
+      assert.strictEqual(look(column(dom, 0)[0]), '1.2346');
+      send({ reload: { at: '2026-11-19T10:00:00.000Z' } });
+      assert.strictEqual(look(column(dom, 0)[0]), '1.2346');
+    });
+  });
+
+  it('pads and marks nothing in a column without fractions', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['1'], ['22'], ['333']], kinds('integer'));
+    assert.strictEqual(doc(dom).querySelectorAll('td.num .acc-pad, td.num .acc-dec').length, 0);
+  });
+
+  it('accepts a leading point and a sign', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['.5'], ['+1.25']], kinds('float'));
+    assert.deepStrictEqual(column(dom, 0).map((td) => look(td)), ['0.5', '1.25']);
+    assert.deepStrictEqual(column(dom, 0).map((td) => td.textContent), ['.5', '+1.25']);
+  });
+
+  it('right-aligns what it cannot split (exponents, infinity) without grouping or marks', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['1e+20'], ['infinity'], ['2.5'], ['12345678']], kinds('float'));
+    const cells = column(dom, 0);
+    assert.ok(cells.every((td) => td.classList.contains('num')));
+    assert.deepStrictEqual(cells.map((td) => td.textContent), ['1e+20', 'infinity', '2.5', '12345678']);
+    assert.deepStrictEqual(cells.slice(0, 2).map((td) => look(td)), ['1e+20', 'infinity']);
+    assert.ok(cells.slice(0, 2).every((td) => !td.querySelector('.grp, .acc-dec, .acc-pad') && td.querySelector('.acc-close')));
+  });
+
+  it('keeps NULL a text-less cell, now on the right', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [[null], ['1.5']], kinds('float'));
+    const cell = column(dom, 0)[0];
+    assert.ok(cell.classList.contains('is-null') && cell.classList.contains('num'));
+    assert.strictEqual(cell.textContent, '');
+    assert.ok(cell.querySelector('.acc-close'), 'it keeps the room of the closing parenthesis, like the numbers');
+  });
+
+  it('draws a number with text nodes and spans only (no markup from the data)', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['1234567']], kinds('integer'));
+    const cell = column(dom, 0)[0];
+    assert.deepStrictEqual(Array.from(cell.children).map((c) => c.tagName), ['SPAN', 'SPAN', 'SPAN']);
+    assert.strictEqual(
+      cell.innerHTML,
+      '1<span class="grp">234</span><span class="grp">567</span><span class="acc-close" aria-hidden="true"></span>'
+    );
+  });
+
+  it('copies the stored text, not what the format draws', () => {
+    const copyFrom = (value: string) => {
+      const { dom } = loadWebview();
+      show(dom, ['n'], [[value], ['3']], kinds('float'));
+      column(dom, 0)[0].dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      let copied = '';
+      const event = new dom.window.Event('copy', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+      event.clipboardData = { setData: (_type: string, text: string) => { copied = text; } };
+      doc(dom).dispatchEvent(event);
+      return copied;
+    };
+    assert.strictEqual(copyFrom('1234567.5'), '1234567.5');
+    assert.strictEqual(copyFrom('-1234.50'), '-1234.50');
+    assert.strictEqual(copyFrom('0.00'), '0.00');
+  });
+
+  it('measures the fraction again over the rows a filter reply shows', () => {
+    const { dom, postedMessages } = loadWebview();
+    show(dom, ['n'], [['1.123'], ['2']], kinds('float'));
+    assert.deepStrictEqual(pads(column(dom, 0)), [null, '000']);
+    const input = doc(dom).querySelector<HTMLInputElement>('#csv-table input.col-filter')!;
+    input.value = '2';
+    input.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    const seq = (postedMessages.filter((m) => (m as { type: string }).type === 'filter').at(-1) as { seq: number }).seq;
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', {
+      data: { type: 'filter-data', payload: { seq, rows: [['2'], ['2.5']], matchCount: 2 } },
+    }));
+    assert.deepStrictEqual(pads(column(dom, 0)), ['0', null]);
+  });
+
+  it('keeps the alignment when the original rows come back', () => {
+    const { dom } = loadWebview();
+    show(dom, ['n'], [['1234'], ['2']], kinds('integer'));
+    const input = doc(dom).querySelector<HTMLInputElement>('#csv-table input.col-filter')!;
+    input.value = '1';
+    input.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    input.value = '';
+    input.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    assert.ok(column(dom, 0).every((td) => td.classList.contains('num')));
+    assert.strictEqual(column(dom, 0).length, 2);
+  });
+
+  describe('in a table drawn as a window of rows (more than 500)', () => {
+    const ROW_HEIGHT = 20;
+
+    /** A DOM with "layout": a tbody is as tall as its rows, the scroll wrapper is 400px high. */
+    function loadWithLayout() {
+      const loaded = loadWebview();
+      const win = loaded.dom.window as unknown as {
+        Element: { prototype: { getBoundingClientRect: () => unknown } };
+        HTMLElement: { prototype: object };
+      };
+      win.Element.prototype.getBoundingClientRect = function (this: Element) {
+        const height = this.tagName === 'TBODY' ? this.children.length * ROW_HEIGHT : 0;
+        return { height, width: 0, top: 0, left: 0, right: 0, bottom: height, x: 0, y: 0 };
+      };
+      Object.defineProperty(win.HTMLElement.prototype, 'clientHeight', {
+        configurable: true,
+        get(this: HTMLElement) {
+          return this.classList.contains('scroll-wrapper') ? 400 : 0;
+        },
+      });
+      return loaded;
+    }
+
+    const rows = Array.from({ length: 5000 }, (_, i) => [String((i + 1) * 1000), `row ${i + 1}`]);
+    const wrapper = (dom: JSDOM) => doc(dom).querySelector<HTMLElement>('.scroll-wrapper')!;
+    const drawnCells = (dom: JSDOM) =>
+      Array.from(doc(dom).querySelectorAll<HTMLElement>('#csv-table tbody tr:not(.row-spacer) td:nth-child(2)'));
+
+    it('draws the window with the alignment once ticked, and every window scrolled to', async () => {
+      const { dom } = loadWithLayout();
+      show(dom, ['n', 'label'], rows, kinds('integer', 'text'), []);
+      assert.ok(drawnCells(dom).length < 100, 'a window, not the whole table');
+      assert.ok(drawnCells(dom).every((td) => !td.classList.contains('num')));
+
+      tick(dom, 0);
+      assert.ok(drawnCells(dom).length < 100);
+      assert.ok(drawnCells(dom).every((td) => td.classList.contains('num')));
+      assert.strictEqual(drawnCells(dom)[0].querySelectorAll('.grp').length, 1);
+      assert.strictEqual(drawnCells(dom)[0].textContent, '1000');
+
+      wrapper(dom).scrollTop = 50000;
+      wrapper(dom).dispatchEvent(new dom.window.Event('scroll'));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const scrolled = drawnCells(dom);
+      assert.ok(scrolled.every((td) => td.classList.contains('num')), 'rows drawn by scrolling are aligned too');
+      assert.ok(Number(scrolled[0].textContent) > 2000 * 1000);
+    });
+
+    it('keeps the scroll position and the selection when the box is ticked', async () => {
+      const { dom } = loadWithLayout();
+      show(dom, ['n', 'label'], rows, kinds('integer', 'text'), []);
+      wrapper(dom).scrollTop = 50000;
+      wrapper(dom).dispatchEvent(new dom.window.Event('scroll'));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const target = drawnCells(dom)[5];
+      target.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      assert.ok(doc(dom).querySelector('td.is-selected'));
+
+      tick(dom, 0);
+      assert.strictEqual(wrapper(dom).scrollTop, 50000);
+      assert.ok(doc(dom).querySelector('td.is-selected'), 'the selection is drawn again');
+    });
+
+    it('lines up a window whose rows were just replaced by a filter reply', () => {
+      const { dom, postedMessages } = loadWithLayout();
+      show(dom, ['n', 'label'], rows, kinds('integer', 'text'));
+      const input = doc(dom).querySelector<HTMLInputElement>('#csv-table input.col-filter')!;
+      input.value = '>0';
+      input.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const seq = (postedMessages.filter((m) => (m as { type: string }).type === 'filter').at(-1) as { seq: number }).seq;
+      const matches = Array.from({ length: 800 }, (_, i) => [String(i + 1), 'x']);
+      dom.window.dispatchEvent(new dom.window.MessageEvent('message', {
+        data: { type: 'filter-data', payload: { seq, rows: matches, matchCount: 800 } },
+      }));
+      assert.ok(drawnCells(dom).length < 100 && drawnCells(dom).length > 0);
+      assert.ok(drawnCells(dom).every((td) => td.classList.contains('num')));
+    });
+  });
+
+  describe('after a refresh', () => {
+    const payload = (headers: string[], rows: string[][], extra: Partial<MultiTableData> = {}): MultiTableParseOutcome => ({
+      success: true,
+      errors: [],
+      data: {
+        tables: [{ name: 'a', type: 'table' }],
+        selectedTable: 'a',
+        data: { headers, rows, rowCount: rows.length, columnCount: headers.length },
+        capabilities: { refresh: true },
+        ...extra,
+      },
+    });
+
+    it('is on before the new statistics arrive, for the same columns', () => {
+      let answer = true;
+      const { dom } = loadWebview(undefined, (request) =>
+        answer ? { table: request.table, seq: request.seq, stats: kinds('integer', 'text') } : undefined);
+      sendDuckdbData(dom, payload(['n', 't'], [['1234', 'a']]));
+      tick(dom, 0);
+      assert.ok(column(dom, 0)[0].classList.contains('num'));
+      answer = false; // the new handle's scan is still running
+      sendDuckdbData(dom, payload(['n', 't'], [['5678', 'b']], { reload: { at: '2026-11-19T10:00:00.000Z' } }));
+      assert.strictEqual(column(dom, 0)[0].textContent, '5678');
+      assert.ok(column(dom, 0)[0].classList.contains('num'));
+      assert.ok(!column(dom, 1)[0].classList.contains('num'));
+      assert.ok(doc(dom).querySelector('#csv-table thead th.is-num'));
+    });
+
+    it('is dropped when the columns changed', () => {
+      let answer = true;
+      const { dom } = loadWebview(undefined, (request) =>
+        answer ? { table: request.table, seq: request.seq, stats: kinds('integer', 'text') } : undefined);
+      sendDuckdbData(dom, payload(['n', 't'], [['1234', 'a']]));
+      tick(dom, 0);
+      answer = false;
+      sendDuckdbData(dom, payload(['m', 't'], [['5678', 'b']], { reload: { at: '2026-11-19T10:00:00.000Z' } }));
+      assert.strictEqual(doc(dom).querySelectorAll('td.num').length, 0);
+    });
+
+    it('is taken back when the new statistics are skipped or fail (the type is unknown)', () => {
+      for (const later of [{ skippedReason: 'too big' }, undefined]) {
+        let first = true;
+        const { dom } = loadWebview(undefined, (request) => {
+          const stats = first ? kinds('integer') : later;
+          first = false;
+          return { table: request.table, seq: request.seq, stats };
+        });
+        sendDuckdbData(dom, payload(['n'], [['1234']]));
+        tick(dom, 0);
+        assert.ok(column(dom, 0)[0].classList.contains('num'));
+        sendDuckdbData(dom, payload(['n'], [['5678']], { reload: { at: '2026-11-19T10:00:00.000Z' } }));
+        assert.strictEqual(column(dom, 0)[0].textContent, '5678');
+        assert.strictEqual(doc(dom).querySelectorAll('td.num, th.is-num, .grp').length, 0);
+      }
+    });
+
+    it('keeps the choice, and draws nothing new, when the same statistics come back', () => {
+      const { dom } = loadWebview(undefined, (request) => ({ table: request.table, seq: request.seq, stats: kinds('integer') }));
+      sendDuckdbData(dom, payload(['n'], [['1234']]));
+      tick(dom, 0);
+      sendDuckdbData(dom, payload(['n'], [['5678']], { reload: { at: '2026-11-19T10:00:00.000Z' } }));
+      assert.ok(column(dom, 0)[0].classList.contains('num'));
+      assert.strictEqual(column(dom, 0)[0].querySelectorAll('.grp').length, 1);
     });
   });
 });

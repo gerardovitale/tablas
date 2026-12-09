@@ -140,6 +140,10 @@
    *          filterSeq: number, filterTimer: number | undefined,
    *          pendingScroll?: { top: number, left: number },
    *          rowsHidden?: boolean, statsSeq?: number,
+   *          numEligible?: Array<'integer' | 'float' | undefined>, numChosen?: boolean[],
+   *          numDecimals?: Array<number | null | undefined>, numKey?: string,
+   *          numFormat?: Array<{ decimals: number | null } | null>,
+   *          numCols?: Array<{ fracWidth: number, decimals: number | null } | null>,
    *          resultSeq?: number, isResult?: boolean,
    *          rowHeight?: number, scrollQueued?: boolean,
    *          shownRows?: Array<Array<string | null>>, sel?: Selection, selectionEl?: HTMLElement,
@@ -573,9 +577,11 @@
     const stats = payload.stats;
     if (!stats || (!stats.skippedReason && (!Array.isArray(stats.columns) || stats.columns.length !== view.headers.length))) {
       view.stats = 'failed';
+      clearNumericEligibility(view);
     } else if (stats.skippedReason) {
       view.stats = 'skipped';
       view.skippedReason = stats.skippedReason;
+      clearNumericEligibility(view);
     } else {
       attachStats(view, stats);
     }
@@ -593,6 +599,316 @@
     view.models = models;
     view.stats = 'ready';
     models.forEach((model, i) => view.ths[i].appendChild(renderProfileStrip(model)));
+    // The column types are known: the numeric ones can be aligned (if the user ticked them).
+    view.numEligible = stats.columns.map((column) =>
+      column.type === 'integer' ? 'integer' : column.type === 'float' ? 'float' : undefined);
+    applyNumericFormat(view, true);
+  }
+
+  /**
+   * Statistics that are skipped or failed (also on a refresh) say nothing about the types, so a
+   * column the old statistics called numeric is drawn as text again.
+   * @param {NonNullable<typeof currentView>} view
+   */
+  function clearNumericEligibility(view) {
+    view.numEligible = undefined;
+    applyNumericFormat(view, true);
+  }
+
+  /**
+   * The user's choice for one column (the checkbox in its detail card).
+   * @param {NonNullable<typeof currentView>} view
+   * @param {number} column
+   * @param {boolean} on
+   */
+  function setNumericChosen(view, column, on) {
+    const chosen = view.numChosen ? view.numChosen.slice() : [];
+    chosen[column] = on;
+    view.numChosen = chosen;
+    applyNumericFormat(view, true);
+  }
+
+  /** Most digits after the point the card offers (a stored value has at most `MAX_NUMBER_PART`). */
+  const MAX_ACCOUNTING_DECIMALS = 10;
+
+  /**
+   * How many digits after the point a column in the Accounting format shows: the user's setting
+   * (`null` = every stored digit), else Excel's 2 for a decimal column and 0 for an integer one.
+   * @param {NonNullable<typeof currentView>} view
+   * @param {number} column
+   * @returns {number | null}
+   */
+  function effectiveDecimals(view, column) {
+    const chosen = view.numDecimals ? view.numDecimals[column] : undefined;
+    if (chosen !== undefined) { return chosen; }
+    return view.numEligible && view.numEligible[column] === 'integer' ? 0 : 2;
+  }
+
+  /**
+   * The user's decimals for one column (the box in its detail card); null = every stored digit.
+   * @param {NonNullable<typeof currentView>} view
+   * @param {number} column
+   * @param {number | null} decimals
+   */
+  function setNumericDecimals(view, column, decimals) {
+    const all = view.numDecimals ? view.numDecimals.slice() : [];
+    all[column] = decimals;
+    view.numDecimals = all;
+    applyNumericFormat(view, true);
+  }
+
+  /**
+   * Draws the Accounting format for the columns that are numeric by the statistics' type (never by
+   * sniffing the shown cells: `007` in a text column must stay left) AND that the user ticked.
+   * It is drawing only (see `buildRows`); the cell text is never changed. With `redraw` the rows
+   * on screen are drawn again, but only when what the columns show changed.
+   * @param {NonNullable<typeof currentView>} view
+   * @param {boolean} redraw
+   */
+  function applyNumericFormat(view, redraw) {
+    const eligible = view.numEligible || [];
+    const chosen = view.numChosen || [];
+    const format = view.headers.map((_, i) => (eligible[i] && chosen[i] ? { decimals: effectiveDecimals(view, i) } : null));
+    const key = format.some(Boolean) ? JSON.stringify(format) : '';
+    if (key === (view.numKey || '')) { return; }
+    view.numKey = key;
+    view.numFormat = format;
+    if (key !== '') { applyNumberMarks(); }
+    format.forEach((f, i) => { if (view.ths[i]) { view.ths[i].classList.toggle('is-num', !!f); } });
+    if (!view.shownRows) { return; }
+    view.numCols = key !== '' ? computeNumCols(format, view.shownRows) : undefined;
+    // Rows hidden for a pending filter reply are drawn by that reply (`showRows`).
+    if (!redraw || view.rowsHidden) { return; }
+    if (view.win) {
+      syncWindow(view, true);
+    } else {
+      renderRows(view.tbody, view.shownRows, view.numCols);
+      paintSelection(view);
+    }
+  }
+
+  const NUMBER_PARTS = /^([+-]?)(\d*)(\.\d*)?$/;
+  // Longer runs are drawn as plain right-aligned text: the ghost padding below is one attribute per cell.
+  const MAX_NUMBER_PART = 40;
+
+  /**
+   * A plain decimal number's parts (`-1234.5` -> `-`, `1234`, `.5`), or undefined for anything
+   * else (an exponent, `infinity`, spaces, a very long run of digits).
+   * @param {string} text
+   * @returns {{ sign: string, int: string, frac: string } | undefined}
+   */
+  function splitNumber(text) {
+    const m = NUMBER_PARTS.exec(text);
+    if (!m) { return undefined; }
+    const int = m[2];
+    const frac = m[3] || '';
+    if ((int.length === 0 && frac.length < 2) || int.length > MAX_NUMBER_PART || frac.length > MAX_NUMBER_PART) {
+      return undefined;
+    }
+    return { sign: m[1], int, frac };
+  }
+
+  /**
+   * Per column: null for a column that is not in the Accounting format, else the width of its
+   * fractions (the point included) that every cell is filled up to so the points line up: the
+   * chosen decimals plus the point, or, for every stored digit (`decimals` null), the widest
+   * fraction among the rows being shown.
+   * @param {Array<{ decimals: number | null } | null>} format
+   * @param {Array<Array<string | null>>} rows
+   */
+  function computeNumCols(format, rows) {
+    return format.map((f, c) => {
+      if (!f) { return null; }
+      if (f.decimals !== null) { return { fracWidth: f.decimals === 0 ? 0 : f.decimals + 1, decimals: f.decimals }; }
+      let fracWidth = 0;
+      for (const row of rows) {
+        const cell = row[c];
+        if (cell == null) { continue; }
+        const parts = splitNumber(cell);
+        if (parts && parts.frac.length > fracWidth) { fracWidth = parts.frac.length; }
+      }
+      return { fracWidth, decimals: null };
+    });
+  }
+
+  // ── Accounting format ─────────────────────────────────────────────────
+  //
+  // Excel's Accounting number format, as a display-only layer over the stored text: digits in
+  // groups of three with the language's separators, the decimal points lined up, a negative in
+  // parentheses, zero as a dash, and room kept on the right for the closing parenthesis so
+  // positives line up with negatives. A column shows a number of decimals (Excel's 2 by default,
+  // adjustable in its card, or every stored digit): a value with more is rounded half away from
+  // zero for display, one with fewer is filled with zeros. Every character the format adds or
+  // changes is generated by CSS (`::before`/`::after`), and every stored character it hides stays
+  // in the cell inside a zero-width `span.acc-raw`, so `textContent`, copy, Alt+click, the
+  // tooltip, the filters and the selection sum read the stored value. Text nodes and spans only.
+
+  /**
+   * The thousands and decimal marks of the webview's language (VS Code's display language, which
+   * the host puts in `<html lang>`; grouping is always by three, whatever the language's own pattern),
+   * as CSS strings on the root: `--acc-group` / `--acc-decimal`, read by `.grp::before` and
+   * `.acc-dec::before`. Values come from `Intl`, never from the data.
+   */
+  function applyNumberMarks() {
+    const root = document.documentElement;
+    let group = ',';
+    let decimal = '.';
+    try {
+      const lang = root.lang || window.navigator.language || 'en-US';
+      for (const part of new Intl.NumberFormat(lang).formatToParts(1234567.5)) {
+        if (part.type === 'group') { group = part.value; }
+        if (part.type === 'decimal') { decimal = part.value; }
+      }
+    } catch {
+      // An unknown language tag: the en-US marks.
+    }
+    // CSSOM, not a style attribute: the CSP has no 'unsafe-inline' for styles.
+    root.style.setProperty('--acc-group', JSON.stringify(group));
+    root.style.setProperty('--acc-decimal', JSON.stringify(decimal));
+  }
+
+  /**
+   * @param {string} classes
+   * @param {string=} text
+   */
+  function accSpan(classes, text) {
+    const span = el('span', { class: classes });
+    // What CSS draws (marks, filler, rounded digits) is not the cell's value: a screen reader
+    // gets the stored text, which stays in the cell.
+    if (/\bacc-(open|close|dash|dec|gen|fill|pad)\b/.test(classes)) { span.setAttribute('aria-hidden', 'true'); }
+    if (text !== undefined) { span.textContent = text; }
+    return span;
+  }
+
+  /** The room a closing parenthesis takes, drawn only for a negative number. @param {boolean} negative */
+  function accClose(negative) {
+    return accSpan(negative ? 'acc-close is-shown' : 'acc-close');
+  }
+
+  /**
+   * The zeros that fill a cell's fraction up to the column's widest one (`data-pad`, drawn
+   * invisibly by CSS), so the points line up. @param {number} zeros
+   */
+  function accPad(zeros) {
+    const pad = accSpan('acc-pad');
+    pad.setAttribute('data-pad', '0'.repeat(zeros));
+    return pad;
+  }
+
+  /**
+   * A span whose text CSS draws from `data-t` (`.acc-gen::after`): what is shown is not the
+   * stored text, so it must not be part of the cell's text.
+   * @param {string} classes
+   * @param {string} text
+   */
+  function accGen(classes, text) {
+    const span = accSpan(classes);
+    span.setAttribute('data-t', text);
+    return span;
+  }
+
+  /** Zeros after the stored digits, up to the column's decimals. Visible, unlike `accPad`. @param {number} zeros */
+  function accFill(zeros) {
+    const fill = accSpan('acc-fill');
+    fill.setAttribute('data-pad', '0'.repeat(zeros));
+    return fill;
+  }
+
+  /**
+   * `digits` rounded to `n` places after the point, half away from zero, with the carry into
+   * `int`. On the digits' text, never through a float. Only for a fraction longer than `n`.
+   * @param {string} int
+   * @param {string} digits
+   * @param {number} n
+   * @returns {{ int: string, digits: string }}
+   */
+  function roundDigits(int, digits, n) {
+    const keep = digits.slice(0, n);
+    if (digits.charCodeAt(n) < 53) { return { int, digits: keep }; } // the next digit is 0-4
+    const all = (int + keep).split('');
+    let i = all.length - 1;
+    while (i >= 0 && all[i] === '9') { all[i] = '0'; i--; }
+    if (i >= 0) { all[i] = String(Number(all[i]) + 1); } else { all.unshift('1'); }
+    const joined = all.join('');
+    return { int: joined.slice(0, joined.length - n), digits: joined.slice(joined.length - n) };
+  }
+
+  /**
+   * The integer digits in groups of three (`span.grp`, whose separator CSS draws). Real text, or
+   * with `generated` drawn from `data-t` (a rounded value).
+   * @param {HTMLElement} td
+   * @param {string} int
+   * @param {boolean} generated
+   */
+  function appendGroups(td, int, generated) {
+    if (int === '') { td.appendChild(accGen('acc-gen', '0')); return; }
+    const head = int.length % 3 || 3;
+    td.appendChild(generated ? accGen('acc-gen', int.slice(0, head)) : document.createTextNode(int.slice(0, head)));
+    for (let i = head; i < int.length; i += 3) {
+      const group = int.slice(i, i + 3);
+      td.appendChild(generated ? accGen('grp acc-gen', group) : accSpan('grp', group));
+    }
+  }
+
+  /**
+   * Draws a plain decimal number (see `splitNumber`) in the Accounting format.
+   * @param {HTMLElement} td
+   * @param {{ sign: string, int: string, frac: string }} parts
+   * @param {{ fracWidth: number, decimals: number | null }} num the column's decimals, and the
+   *   width of its fractions with the point (0 = none)
+   */
+  function appendAccountingNumber(td, parts, num) {
+    const { sign, int, frac } = parts;
+    const { fracWidth, decimals } = num;
+    const digits = frac.slice(1);
+    const isZero = /^0*$/.test(int) && /^0*$/.test(digits);
+    const negative = sign === '-' && !isZero;
+    if (isZero) {
+      // The stored text stays, unseen; a dash stands where the point would be.
+      td.appendChild(accSpan('acc-raw', sign + int + frac));
+      td.appendChild(accSpan('acc-dash'));
+      if (fracWidth > 0) {
+        td.appendChild(accSpan('acc-dec acc-ghost'));
+        if (fracWidth > 1) { td.appendChild(accPad(fracWidth - 1)); }
+      }
+      td.appendChild(accClose(false));
+      return;
+    }
+    if (sign !== '') { td.appendChild(accSpan('acc-raw', sign)); }
+    if (negative) { td.appendChild(accSpan('acc-open')); }
+    if (decimals !== null && digits.length > decimals) {
+      // Rounded: what is shown is not the stored digits, so it is all generated and the stored
+      // text stays, unseen.
+      td.appendChild(accSpan('acc-raw', int + frac));
+      const rounded = roundDigits(int, digits, decimals);
+      appendGroups(td, rounded.int, true);
+      if (decimals > 0) {
+        td.appendChild(accSpan('acc-dec'));
+        td.appendChild(accGen('acc-gen', rounded.digits));
+      }
+    } else if (decimals !== null) {
+      // The stored digits as they are, filled with zeros up to the decimals.
+      appendGroups(td, int, false);
+      if (frac !== '') { td.appendChild(accSpan('acc-raw', '.')); }
+      if (decimals > 0) {
+        td.appendChild(accSpan('acc-dec'));
+        if (digits !== '') { td.appendChild(document.createTextNode(digits)); }
+        if (digits.length < decimals) { td.appendChild(accFill(decimals - digits.length)); }
+      }
+    } else {
+      // Every stored digit, the points lined up by invisible zeros.
+      appendGroups(td, int, false);
+      if (frac !== '') {
+        td.appendChild(accSpan('acc-raw', '.'));
+        td.appendChild(accSpan('acc-dec'));
+        if (digits !== '') { td.appendChild(document.createTextNode(digits)); }
+        if (fracWidth > frac.length) { td.appendChild(accPad(fracWidth - frac.length)); }
+      } else if (fracWidth > 0) {
+        td.appendChild(accSpan('acc-dec acc-ghost'));
+        if (fracWidth > 1) { td.appendChild(accPad(fracWidth - 1)); }
+      }
+    }
+    td.appendChild(accClose(negative));
   }
 
   // ── Statistics: detail card ───────────────────────────────────────────
@@ -670,6 +986,58 @@
       axis.appendChild(hi);
       hist.appendChild(axis);
       card.appendChild(hist);
+    }
+    const view = currentView;
+    if (view && (column.type === 'integer' || column.type === 'float')) {
+      // Opt-in, per column: right-aligns on the decimal point and leaves a gap every three digits.
+      const label = el('label', {
+        class: 'card-format',
+        title: "Like Excel's Accounting format: thousands separators, decimal points lined up, negatives in parentheses, zero as a dash. Display only: the values, copying and filters are not changed.",
+      });
+      const box = /** @type {HTMLInputElement} */ (el('input', { type: 'checkbox' }));
+      box.checked = !!(view.numChosen && view.numChosen[model.index]);
+      const caption = el('span');
+      caption.textContent = 'Accounting format';
+      label.appendChild(box);
+      label.appendChild(caption);
+      card.appendChild(label);
+
+      // How many digits after the point it shows (Excel's 2 by default); empty = every stored digit.
+      const decimalsLabel = el('label', {
+        class: 'card-format card-decimals',
+        title: 'Digits after the decimal point, rounded for display only. Empty: every stored digit.',
+      });
+      const decimalsText = el('span');
+      decimalsText.textContent = 'Decimals';
+      const decimalsBox = /** @type {HTMLInputElement} */ (el('input', {
+        type: 'number', min: '0', max: String(MAX_ACCOUNTING_DECIMALS), step: '1', placeholder: 'all',
+        class: 'card-decimals-input', 'aria-label': 'Decimals shown, empty for all digits',
+      }));
+      const current = effectiveDecimals(view, model.index);
+      decimalsBox.value = current === null ? '' : String(current);
+      decimalsBox.disabled = !box.checked;
+      // Applied as it is typed (not only on Enter/blur): a click on the table or Tab closes this
+      // card, and the browser may not send `change` for a box that is removed with it.
+      /** @param {boolean} normalize rewrite the box with the value that was applied */
+      const commitDecimals = (normalize) => {
+        const text = decimalsBox.value.trim();
+        const typed = Math.round(Number(text));
+        if (text !== '' && !Number.isFinite(typed)) { return; }
+        const decimals = text === '' ? null : Math.min(MAX_ACCOUNTING_DECIMALS, Math.max(0, typed));
+        if (normalize) { decimalsBox.value = decimals === null ? '' : String(decimals); }
+        setNumericDecimals(view, model.index, decimals);
+        positionCard(); // the column may now be wider or narrower
+      };
+      decimalsBox.addEventListener('input', () => commitDecimals(false));
+      decimalsBox.addEventListener('change', () => commitDecimals(true));
+      box.addEventListener('change', () => {
+        decimalsBox.disabled = !box.checked;
+        setNumericChosen(view, model.index, box.checked);
+        positionCard();
+      });
+      decimalsLabel.appendChild(decimalsText);
+      decimalsLabel.appendChild(decimalsBox);
+      card.appendChild(decimalsLabel);
     }
     if (coverNote) {
       const note = el('p', { class: 'card-note' });
@@ -772,7 +1140,7 @@
       // Non-modal dialog: tabbing out of it closes it and hands focus back to
       // its trigger, so the next Tab continues from where the user was.
       const { card } = openCard;
-      const focusables = Array.from(card.querySelectorAll('button'));
+      const focusables = Array.from(card.querySelectorAll('button:not(:disabled), input:not(:disabled)'));
       const active = document.activeElement;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
@@ -1240,10 +1608,11 @@
    * stay exactly as they are.
    * @param {HTMLElement} tbody
    * @param {Array<Array<string | null>>} rows
+   * @param {Array<{ fracWidth: number, decimals: number | null } | null>=} numCols see `buildRows`
    */
-  function renderRows(tbody, rows) {
+  function renderRows(tbody, rows, numCols) {
     tbody.textContent = '';
-    tbody.appendChild(buildRows(rows, 0, rows.length));
+    tbody.appendChild(buildRows(rows, 0, rows.length, numCols));
   }
 
   /**
@@ -1253,8 +1622,11 @@
    * @param {Array<Array<string | null>>} rows
    * @param {number} start
    * @param {number} end
+   * @param {Array<{ fracWidth: number, decimals: number | null } | null>=} numCols per column: null (or absent) for a
+   *   column drawn as text, else what the numeric columns need to line up on their decimal point
+   *   (see `applyNumericFormat`)
    */
-  function buildRows(rows, start, end) {
+  function buildRows(rows, start, end, numCols) {
     const fragment = document.createDocumentFragment();
     for (let i = start; i < end; i++) {
       const tr = el('tr', i % 2 === 1 ? { class: 'alt' } : undefined);
@@ -1264,15 +1636,31 @@
       rnCell.textContent = String(i + 1);
       tr.appendChild(rnCell);
 
-      for (const cell of rows[i]) {
+      const cells = rows[i];
+      for (let c = 0; c < cells.length; c++) {
+        const cell = cells[c];
         const td = el('td');
+        const num = numCols ? numCols[c] : null;
         if (cell === null) {
           // NULL, unlike an empty string: the word is drawn by CSS (`td.is-null::before`), so the
           // cell holds no text and copy and filters see the data, not the label.
-          td.className = 'is-null';
+          td.className = num ? 'is-null num' : 'is-null';
           td.title = 'NULL';
+          if (num) { td.appendChild(accClose(false)); }
         } else {
-          appendCellText(td, cell);
+          if (num) {
+            // A column in the Accounting format (see "Accounting format"): drawn around the text, never instead of it.
+            td.className = 'num';
+            const parts = splitNumber(cell);
+            if (parts) {
+              appendAccountingNumber(td, parts, num);
+            } else {
+              appendCellText(td, cell);
+              td.appendChild(accClose(false));
+            }
+          } else {
+            appendCellText(td, cell);
+          }
           td.title = cell.length > MAX_CELL_TITLE ? cell.slice(0, MAX_CELL_TITLE) + '…' : cell;
         }
         tr.appendChild(td);
@@ -1304,18 +1692,20 @@
     // New rows: what was selected by index no longer means anything.
     view.sel = undefined;
     view.shownRows = rows;
+    // The widest fraction depends on the rows being shown (a filter's matches, a sort's first rows).
+    view.numCols = view.numFormat && view.numFormat.some(Boolean) ? computeNumCols(view.numFormat, rows) : undefined;
     if (rows.length <= VIRTUALIZE_ABOVE_ROWS) {
-      renderRows(view.tbody, rows);
+      renderRows(view.tbody, rows, view.numCols);
       paintSelection(view);
       return;
     }
     let rowHeight = view.rowHeight;
     if (!rowHeight) {
       const sample = Math.min(rows.length, ROW_MEASURE_SAMPLE);
-      renderRows(view.tbody, rows.slice(0, sample));
+      renderRows(view.tbody, rows.slice(0, sample), view.numCols);
       const measured = view.tbody.getBoundingClientRect().height / sample;
       if (!(measured > 0)) {
-        renderRows(view.tbody, rows);
+        renderRows(view.tbody, rows, view.numCols);
         paintSelection(view);
         return;
       }
@@ -1361,7 +1751,7 @@
     /** @type {HTMLElement} */ (win.bottom.firstElementChild).style.height = `${(total - last) * win.rowHeight}px`;
     view.tbody.textContent = '';
     view.tbody.appendChild(win.top);
-    view.tbody.appendChild(buildRows(win.rows, first, last));
+    view.tbody.appendChild(buildRows(win.rows, first, last, view.numCols));
     view.tbody.appendChild(win.bottom);
     paintSelection(view);
   }
@@ -4659,6 +5049,9 @@
       headers: view.headers,
       filters: view.filterInputs.map((input) => input.value),
       sort: view.sort,
+      numEligible: view.numEligible,
+      numChosen: view.numChosen,
+      numDecimals: view.numDecimals,
       top: view.wrapper.scrollTop,
       left: view.wrapper.scrollLeft,
       cellSelection: view.sel,
@@ -4682,6 +5075,19 @@
     ) { return; }
     const hasFilter = state.filters.some((text) => text.trim() !== '');
     const sort = state.sort && state.sort.column < view.sortButtons.length ? state.sort : undefined;
+    // Same columns: keep the ticked Accounting format until the new statistics arrive (they say
+    // otherwise), so a refresh does not flip the numbers to the left and back. The scroll goes
+    // first so a redraw of a long table is the one for the final position; a pending filter reply
+    // draws the rows itself.
+    const filtering = hasFilter || !!sort;
+    if (!filtering) {
+      view.wrapper.scrollTop = state.top;
+      view.wrapper.scrollLeft = state.left;
+    }
+    view.numChosen = state.numChosen;
+    view.numDecimals = state.numDecimals;
+    view.numEligible = state.numEligible;
+    applyNumericFormat(view, !filtering);
     if (hasFilter || sort) {
       state.filters.forEach((text, i) => { if (view.filterInputs[i]) { view.filterInputs[i].value = text; } });
       setSort(view, sort);
@@ -4693,8 +5099,6 @@
       view.pendingScroll = { top: state.top, left: state.left };
       sendFilter(view, true);
     } else {
-      view.wrapper.scrollTop = state.top;
-      view.wrapper.scrollLeft = state.left;
       syncWindow(view);
       restoreSelection(view, state.cellSelection);
     }
