@@ -275,6 +275,21 @@ export function listXlsxSheets(workbook: Workbook): TableRef[] {
   return workbook.worksheets.map((ws) => ({ name: ws.name, type: 'table' as const }));
 }
 
+/**
+ * One row of a sheet as display text. findRow/findCell (not getRow/getCell), because those
+ * create an empty Row/Cell for every gap and keep it on the retained `Workbook`; a missing
+ * cell is `null`, like a cell with no value.
+ */
+function readXlsxRow(worksheet: Worksheet, rowNumber: number, columnCount: number): TableCell[] {
+  const row = worksheet.findRow(rowNumber);
+  const cells: TableCell[] = [];
+  for (let col = 1; col <= columnCount; col++) {
+    const cell = row?.findCell(col);
+    cells.push(cell ? stringifyXlsxCell(cell) : null);
+  }
+  return cells;
+}
+
 /** Reads one sheet's contents, honoring `maxRowsInput` the same way CSV/Parquet/SQLite do. */
 export function readXlsxSheet(worksheet: Worksheet, maxRowsInput?: number): ParsedTable {
   const maxRows = clampMaxRows(maxRowsInput);
@@ -283,11 +298,7 @@ export function readXlsxSheet(worksheet: Worksheet, maxRowsInput?: number): Pars
     return emptyParsedTable();
   }
 
-  const headerRow = worksheet.getRow(1);
-  const headers: string[] = [];
-  for (let col = 1; col <= columnCount; col++) {
-    headers.push(stringifyXlsxCell(headerRow.getCell(col)) ?? '');
-  }
+  const headers = readXlsxRow(worksheet, 1, columnCount).map((header) => header ?? '');
 
   // worksheet.rowCount is the row number of the last row with values,
   // including the header -- subtract 1 for the data-row total.
@@ -297,12 +308,7 @@ export function readXlsxSheet(worksheet: Worksheet, maxRowsInput?: number): Pars
 
   const rows: TableCell[][] = [];
   for (let r = 2; r <= lastRow; r++) {
-    const row = worksheet.getRow(r);
-    const cells: TableCell[] = [];
-    for (let col = 1; col <= columnCount; col++) {
-      cells.push(stringifyXlsxCell(row.getCell(col)));
-    }
-    rows.push(cells);
+    rows.push(readXlsxRow(worksheet, r, columnCount));
   }
 
   return { headers, rows, rowCount: rows.length, columnCount, totalRowCount };

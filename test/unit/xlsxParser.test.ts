@@ -515,6 +515,84 @@ describe('xlsxSheetFilter', () => {
   });
 });
 
+describe('reading a sparse sheet', () => {
+  // Rows and cells the sheet actually holds. findRows/findCell never create one, unlike getRow/getCell.
+  function held(ws: Worksheet): { rows: number; cells: number } {
+    let rows = 0;
+    let cells = 0;
+    for (const row of ws.findRows(1, ws.rowCount) ?? []) {
+      if (!row) {
+        continue;
+      }
+      rows++;
+      for (let col = 1; col <= row.cellCount; col++) {
+        if (row.findCell(col)) {
+          cells++;
+        }
+      }
+    }
+    return { rows, cells };
+  }
+
+  // Only A1, J1, A2 and J50 hold a value; everything between is a gap.
+  async function sparseSheet(): Promise<Worksheet> {
+    const workbook = new Workbook();
+    const ws = workbook.addWorksheet('sparse');
+    ws.getCell('A1').value = 'id';
+    ws.getCell('J1').value = 'last';
+    ws.getCell('A2').value = 1;
+    ws.getCell('J50').value = 'far';
+    const saved = new Uint8Array((await workbook.xlsx.writeBuffer()) as ArrayBuffer);
+    const opened = await openXlsxWorkbook(saved);
+    if ('error' in opened) {
+      assert.fail(opened.error.message);
+    }
+    return opened.workbook.worksheets[0];
+  }
+
+  it('shows a gap as NULL, and a missing header cell as an empty name', async () => {
+    const table = readXlsxSheet(await sparseSheet());
+    assert.deepStrictEqual(table.headers, ['id', '', '', '', '', '', '', '', '', 'last']);
+    assert.strictEqual(table.rows.length, 49);
+    assert.deepStrictEqual(table.rows[0], ['1', ...Array(9).fill(null)]);
+    assert.deepStrictEqual(table.rows[1], Array(10).fill(null));
+    assert.deepStrictEqual(table.rows[48], [...Array(9).fill(null), 'far']);
+  });
+
+  it('does not add rows or cells to the workbook when reading, filtering, sorting or computing stats', async () => {
+    const ws = await sparseSheet();
+    const before = held(ws);
+    assert.deepStrictEqual(before, { rows: 3, cells: 4 });
+
+    readXlsxSheet(ws, 5);
+    assert.deepStrictEqual(held(ws), before, 'after reading the table');
+
+    const resolved = resolveFilters([{ column: 0, text: '=1' }]);
+    assert.ok(!('errors' in resolved));
+    const filtered = xlsxSheetFilter(ws, resolved.specs, 100);
+    assert.ok(!('failedReason' in filtered));
+    assert.strictEqual(filtered.matchCount, 1);
+    assert.deepStrictEqual(held(ws), before, 'after filtering');
+
+    const sorted = xlsxSheetFilter(ws, [], 100, { column: 9, dir: 'desc' });
+    assert.ok(!('failedReason' in sorted));
+    assert.strictEqual(sorted.matchCount, 49);
+    assert.deepStrictEqual(held(ws), before, 'after sorting');
+
+    xlsxSheetStats(ws);
+    assert.deepStrictEqual(held(ws), before, 'after computing stats');
+  });
+
+  it('matches a gap with the empty filter', async () => {
+    const ws = await sparseSheet();
+    const resolved = resolveFilters([{ column: 0, text: '=' }]);
+    assert.ok(!('errors' in resolved));
+    const outcome = xlsxSheetFilter(ws, resolved.specs, 100);
+    assert.ok(!('failedReason' in outcome));
+    assert.strictEqual(outcome.matchCount, 48);
+  });
+});
+
 describe('formatXlsxDate', () => {
   const midnight = new Date(Date.UTC(2024, 0, 1));
   const morning = new Date(Date.UTC(2024, 0, 1, 10, 30));

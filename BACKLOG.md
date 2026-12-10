@@ -29,14 +29,6 @@ Progress: 2026-12-01, Windows with WSL2 (a WSL window, so the **linux-x64** buil
 
 These come from the code review of the column-filtering work. The feature itself is shipped (see `CLAUDE.md`, "Column filtering"); everything below is a gap in it.
 
-### F-5 · XLSX filtering allocates empty cells for sparse sheets · P2 · S
-
-`xlsxRowsForFilter` reuses `readXlsxSheet`, which uses `getRow`/`getCell`. Those create an empty Row/Cell for every gap, and they stay on the retained `Workbook` for the document's lifetime. The stats code uses `findRow`/`findCell` for exactly this reason.
-
-Acceptance:
-- A filter-specific reader uses `findRow`/`findCell` and treats a missing cell as `''`, with the same text as `stringifyXlsxCell` for existing cells.
-- A test on a sparse sheet shows the workbook's cell count is unchanged after filtering.
-
 ### F-7 · DuckDB filtering runs four statements and scans twice · P3 · M
 
 Per request: list tables, a `LIMIT 0` schema probe, a full `COUNT(*)`, then the row query. The same `WHERE` is evaluated in two separate scans, all inside the per-handle queue that also blocks stats and table switches.

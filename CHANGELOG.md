@@ -10,6 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Find in the table.** Cmd/Ctrl+F opens a find bar above the table (VS Code's own find does nothing here). It highlights every cell that contains the text, case-insensitive unless you turn on `Aa` (Alt+C), and goes to the first match as you type. Enter and Shift+Enter (or F3 and Shift+F3, Cmd+G on macOS) move to the next and previous match, wrapping round, and select the cell, scrolling to it even in a large table. Column names match too and select the column. It searches the rows on screen, so it follows the filters and the sort, and works on a SQL result; when the table has more rows than `tablas.maxRows` the bar says it searched only the first rows. Esc closes it, and the text and options survive a refresh and a table switch.
 - **Column sort.** An arrow beside each column name (shown when you point at the header, and always on the sorted column) sorts the whole table by that column: ascending, then descending, then back to the file's own order. It sorts every row, not just those on screen, and works together with the filters, on every format and on a SQL result. Empty cells (and NULL) go last both ways, and rows with equal values keep their order. Numbers sort by value: in a CSV or Excel sheet, numeric text sorts as a number, before other text. Text sorts by character code (`B` before `a`), the way DuckDB and SQLite do. A refresh keeps the sort.
 
+### Fixed
+- Viewing, filtering or sorting an Excel sheet with gaps (empty rows or cells between the data) no longer fills those gaps in memory for as long as the file stays open.
+
 ## [0.3.0] - 2026-12-03
 
 ### Changed
