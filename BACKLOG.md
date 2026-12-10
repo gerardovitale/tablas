@@ -5,12 +5,11 @@ Open follow-ups for Tablas that are not done yet. When an item ships, delete it 
 - **Priority:** P1 = blocks the first Marketplace release, or an advertised behavior is broken or can freeze the extension host; P2 = soon after release (scale, robustness, top features); P3 = cleanup and polish.
 - **Size:** S = under an hour, M = a few hours, L = a day or more.
 
-Current milestone: **0.1.0 is published** (2026-11-21, all 8 platform targets). Next: confirm it works as installed from the Marketplace (P-3), then **T-2** in-table find.
+Current milestone: **0.1.0 is published** (2026-11-21, all 8 platform targets). Next: confirm it works as installed from the Marketplace (P-3). In-table find is done and waits in `[Unreleased]` for the next release.
 
 ## Release order
 
 1. **P-3** install the published extension on a non-macOS platform and open a file.
-2. **T-2** in-table find.
 
 The real-window smoke test (V-1) passed on 2026-11-20 in the installed extension: type icons, virtualization, selection and copy, filtering, the SQL box under the strict CSP and undo/redo all behaved. It found one bug (SQL colours taken from the wrong theme with an auto-detected colour scheme, fixed in `9011d97`) and nothing else.
 
@@ -227,15 +226,16 @@ Row 1 is always the header and column A the first column, so a sheet with a titl
 
 Cells show stored values (`0.5` for a `0%` cell, `501` for a `00000` zip code), with the column's format named beside its type. Some users will want what Excel shows. Acceptance: a toggle that renders numbers through their number format (an SSF-style formatter, no network/CVE-laden dependency), with filters and copy following the shown text.
 
-### T-2 · In-table find · P2 · L
+### T-9 · In-table find only sees the rows that are loaded · P3 · L
 
-Cmd/Ctrl+F inside the table (not VS Code's text find): a find bar that highlights matching cells across the whole table and jumps between them.
+Find shipped (see `CLAUDE.md`, "In-table find"): it searches the rows on screen, which are the first `tablas.maxRows` of the table, of a filter's matches or of a query result, and the bar says "in the first N rows" when more exist. Matches in the rows that were never sent are neither counted nor reachable.
 
 Acceptance:
-- V-1 found that Cmd/Ctrl+F does nothing in the installed viewer (no VS Code find widget opens over the table or the SQL box), so the key is free to use. Not yet confirmed: whether the webview's own `keydown` receives it (log it from the Webview Developer Tools before relying on it), and the same for Cmd+G / F3 for next/previous.
-- Host-side search over the whole table, reusing the filter engines' "contains" semantics (`compileCellPredicate`, `filterPredicateSql`); the reply is the match count and the first N positions (row index in the shown rows + column), capped.
-- Next/previous (Enter / Shift+Enter) moves the selection cursor and scrolls with `revealCell`; highlighting is painted only on drawn cells (virtualization), like `paintSelection`.
-- Works together with active filters and sort (positions are indices into the rows being shown). Esc closes the bar.
+- A host-side count over the whole filtered table: a `find` request (text, Match case, the table's filters, `seq`, `table`/`result`) answered by a match count, with the same `seq`/`table`/`result` echo rules as `filter`, so the status can say "3 of 12 · 41,000 in the whole table". Message guard and unit tests in a vscode-free `src/findMessage.ts`.
+- The meaning is the one the webview uses: contains, case-insensitive unless Match case, no trimming, NULL never matches. Mirrored per engine like the filter's `contains` (`compileCellPredicate`, DuckDB's `contains(lower(..), ?)` without `lower` for Match case, SQLite's UDF), with cases in `FILTER_CASES` and `filterParity.test.ts` across all five formats. Column names are not counted (the webview has them all).
+- Decide whether to also let the user reach a match beyond the loaded rows (the host would send the page of rows around it), or only say how many there are.
+
+Smaller gaps in the shipped find, decide with it: Cmd/Ctrl+F does not take the selected cell's text as the search text; no whole-word or regex option (deliberate, as for filters); the count is of cells, not rows.
 
 ## Postgres (first remote source)
 
@@ -328,7 +328,7 @@ Acceptance for this task (design, not the full feature):
 
 ## Ideas for later (not started, ranked)
 
-Column sort and in-table find were promoted to T-1 (shipped) and T-2.
+Column sort and in-table find were promoted to T-1 and T-2 (both shipped; follow-ups in T-8 and T-9).
 
 1. **Column resize and freeze**: drag the header edge, persist widths per file, freeze the first column.
 2. **Value viewer**: a side panel for long or JSON cells (cells clip at 400px today).
@@ -337,7 +337,7 @@ Column sort and in-table find were promoted to T-1 (shipped) and T-2.
 ## Roadmap items (not started)
 
 Tracked in `README.md`, listed here so nothing lives in two places:
-- Column sort: shipped (follow-ups in T-8). In-table find (JetBrains-style, not VS Code's text Ctrl+F): see T-2. Per-column filtering is already done.
+- Column sort: shipped (follow-ups in T-8). In-table find (JetBrains-style, not VS Code's text Ctrl+F): shipped (follow-up in T-9). Per-column filtering is already done.
 - Postgres connections (read-only): see PG-1 to PG-6.
 - Basic cell editing. This needs a real edit model (dirty state, undo/redo, save) instead of `CustomReadonlyEditorProvider`.
 - Marketplace publishing: see the release order at the top, P-3 for per-platform `.vsix` builds, `PUBLISHING.md` and the packaging notes in `CLAUDE.md`.

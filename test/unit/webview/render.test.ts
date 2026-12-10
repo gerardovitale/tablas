@@ -5114,3 +5114,696 @@ describe('webview main.js column filtering', () => {
     });
   });
 });
+
+describe('webview main.js in-table find', () => {
+  afterEach(closeWebviews);
+
+  const doc = (dom: JSDOM) => dom.window.document;
+  const people = (): ParsedTable => ({
+    headers: ['name', 'city'],
+    rows: [
+      ['Alice', 'Rome'],
+      ['Bob', 'Paris'],
+      ['Carol', 'rome'],
+    ],
+    rowCount: 3,
+    columnCount: 2,
+  });
+
+  /** Statistics are never answered: they are not what is under test. */
+  function open(data: ParsedTable = people()) {
+    const loaded = loadWebview(undefined, null);
+    sendCsvData(loaded.dom, { success: true, errors: [], data });
+    return loaded;
+  }
+
+  const bar = (dom: JSDOM) => doc(dom).querySelector<HTMLElement>('.find-bar')!;
+  const box = (dom: JSDOM) => doc(dom).querySelector<HTMLInputElement>('.find-input')!;
+  const status = (dom: JSDOM) => doc(dom).querySelector('.find-status')!.textContent;
+  const wrapper = (dom: JSDOM) => doc(dom).querySelector<HTMLElement>('.scroll-wrapper')!;
+  const caseButton = (dom: JSDOM) => doc(dom).querySelector<HTMLButtonElement>('.find-case')!;
+  const body = (dom: JSDOM) => doc(dom).querySelector<HTMLTableSectionElement>('#csv-table tbody')!;
+  const cell = (dom: JSDOM, r: number, c: number) => body(dom).rows[r].cells[c + 1];
+  /** The text of every highlighted match, column names first, then rows in order. */
+  const matches = (dom: JSDOM) =>
+    Array.from(doc(dom).querySelectorAll('#csv-table th.is-find-match, #csv-table td.is-find-match')).map((e) => e.textContent);
+  const current = (dom: JSDOM) => doc(dom).querySelector('#csv-table .is-find-current')?.textContent;
+  const press = (dom: JSDOM, target: EventTarget, k: string, init: KeyboardEventInit = {}) => {
+    const event = new dom.window.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(event);
+    return event;
+  };
+  const openBar = (dom: JSDOM) => press(dom, wrapper(dom), 'f', { ctrlKey: true });
+  const typeInBox = (dom: JSDOM, text: string) => {
+    box(dom).value = text;
+    box(dom).dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+  /** Opens the bar if need be, types and presses Enter, which does not wait for the typing pause. */
+  const search = (dom: JSDOM, text: string) => {
+    if (bar(dom).hidden) { openBar(dom); }
+    typeInBox(dom, text);
+    press(dom, box(dom), 'Enter');
+  };
+  const click = (dom: JSDOM, target: Element) =>
+    target.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+  const filterRequests = (posted: unknown[]) =>
+    posted.filter((m) => (m as { type: string }).type === 'filter') as Array<{ seq: number }>;
+  const replyFilter = (dom: JSDOM, payload: unknown) =>
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data: { type: 'filter-data', payload } }));
+
+  describe('the bar', () => {
+    it('sits between the stats line and the grid, hidden, labelled and empty', () => {
+      const { dom } = open();
+      assert.strictEqual(bar(dom).hidden, true);
+      assert.strictEqual(bar(dom).previousElementSibling, doc(dom).querySelector('.stats-header'));
+      assert.strictEqual(bar(dom).nextElementSibling, wrapper(dom));
+      assert.strictEqual(bar(dom).getAttribute('role'), 'search');
+      assert.strictEqual(box(dom).getAttribute('aria-label'), 'Find in table');
+      assert.strictEqual(caseButton(dom).getAttribute('aria-pressed'), 'false');
+      assert.strictEqual(status(dom), '');
+      assert.strictEqual(doc(dom).querySelector('.find-status')!.getAttribute('role'), 'status');
+    });
+
+    it('opens on Ctrl+F or Cmd+F, focuses the box, and keeps the key from the page', () => {
+      const { dom } = open();
+      const seen: string[] = [];
+      dom.window.addEventListener('keydown', (e) => seen.push((e as KeyboardEvent).key));
+      for (const init of [{ ctrlKey: true }, { metaKey: true }]) {
+        const event = press(dom, wrapper(dom), 'f', init);
+        assert.strictEqual(event.defaultPrevented, true);
+        assert.strictEqual(bar(dom).hidden, false);
+        assert.strictEqual(doc(dom).activeElement, box(dom));
+        wrapper(dom).focus();
+        bar(dom).hidden = true;
+      }
+      assert.deepStrictEqual(seen, [], 'VS Code, which listens on the window, never sees it');
+    });
+
+    it('selects the text already in the box when it is opened again', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      wrapper(dom).focus();
+      openBar(dom);
+      assert.strictEqual(doc(dom).activeElement, box(dom));
+      assert.strictEqual(box(dom).selectionStart, 0);
+      assert.strictEqual(box(dom).selectionEnd, 4);
+    });
+
+    it('leaves other keys alone: Ctrl+G, Ctrl+Shift+F, Alt+Ctrl+F', () => {
+      const { dom } = open();
+      const seen: string[] = [];
+      dom.window.addEventListener('keydown', (e) => seen.push((e as KeyboardEvent).key));
+      for (const [k, init] of [['g', { ctrlKey: true }], ['f', { ctrlKey: true, shiftKey: true }], ['f', { ctrlKey: true, altKey: true }]] as const) {
+        assert.strictEqual(press(dom, wrapper(dom), k, init).defaultPrevented, false);
+      }
+      assert.strictEqual(bar(dom).hidden, true);
+      assert.strictEqual(seen.length, 3);
+    });
+
+    it('does nothing from the SQL box, whose text is not the table', () => {
+      const { dom } = loadWebview(undefined, null);
+      sendDuckdbData(dom, {
+        success: true,
+        errors: [],
+        data: {
+          tables: [{ name: 'a', type: 'table' }],
+          selectedTable: 'a',
+          data: people(),
+          capabilities: { query: true },
+          querySuggestion: 'select 1',
+        },
+      });
+      const sql = doc(dom).querySelector<HTMLElement>('.query-input')!;
+      assert.strictEqual(press(dom, sql, 'f', { ctrlKey: true }).defaultPrevented, false);
+      assert.strictEqual(bar(dom).hidden, true);
+      assert.strictEqual(press(dom, wrapper(dom), 'f', { ctrlKey: true }).defaultPrevented, true);
+      assert.strictEqual(bar(dom).hidden, false);
+    });
+
+    it('closes an open table picker, so one popup is not left over the bar', () => {
+      const { dom } = loadWebview(undefined, null);
+      sendSqliteData(dom, {
+        success: true,
+        errors: [],
+        data: { tables: [{ name: 'a', type: 'table' }, { name: 'b', type: 'table' }], selectedTable: 'a', data: people() },
+      });
+      const app = doc(dom).getElementById('app')!;
+      const popup = openPickerPopup(app);
+      assert.strictEqual(press(dom, pickerSearch(popup), 'f', { ctrlKey: true }).defaultPrevented, true);
+      assert.strictEqual(app.querySelector('.table-picker-popup'), null);
+      assert.strictEqual(bar(dom).hidden, false);
+      assert.strictEqual(doc(dom).activeElement, box(dom));
+    });
+
+    it('is not there when there is no table to search', () => {
+      const { dom } = loadWebview(undefined, null);
+      sendCsvData(dom, { success: false, errors: [{ message: 'bad file' } as never] });
+      assert.strictEqual(press(dom, doc(dom).body, 'f', { ctrlKey: true }).defaultPrevented, false);
+      assert.strictEqual(doc(dom).querySelector('.find-bar'), null);
+    });
+  });
+
+  describe('matching', () => {
+    it('finds text anywhere in a cell, whatever its case, and selects the first match', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      assert.deepStrictEqual(matches(dom), ['Rome', 'rome']);
+      assert.strictEqual(current(dom), 'Rome');
+      assert.strictEqual(status(dom), '1 of 2');
+      assert.ok(cell(dom, 0, 1).classList.contains('is-cursor'));
+      assert.ok(cell(dom, 0, 1).classList.contains('is-selected'));
+      search(dom, 'ar');
+      assert.deepStrictEqual(matches(dom), ['Paris', 'Carol']);
+    });
+
+    it('matches case only with Match case, by button or Alt+C', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      caseButton(dom).click();
+      assert.strictEqual(caseButton(dom).getAttribute('aria-pressed'), 'true');
+      assert.deepStrictEqual(matches(dom), ['rome']);
+      assert.strictEqual(status(dom), '1 of 1');
+      const event = press(dom, box(dom), 'ç', { altKey: true, code: 'KeyC' });
+      assert.strictEqual(event.defaultPrevented, true);
+      assert.strictEqual(caseButton(dom).getAttribute('aria-pressed'), 'false');
+      assert.deepStrictEqual(matches(dom), ['Rome', 'rome']);
+      assert.strictEqual(status(dom), '2 of 2', 'from the match it was on');
+    });
+
+    it('takes the text as typed: not trimmed, and a NULL cell never matches', () => {
+      const { dom } = open({
+        headers: ['name', 'city'],
+        rows: [
+          [null, 'a b'],
+          ['x', null],
+        ],
+        rowCount: 2,
+        columnCount: 2,
+      });
+      search(dom, 'a ');
+      assert.deepStrictEqual(matches(dom), ['a b']);
+      search(dom, 'null');
+      assert.strictEqual(status(dom), 'No results');
+      search(dom, '  ');
+      assert.strictEqual(status(dom), 'No results', 'two spaces are not "blank": they are searched for');
+    });
+
+    it('finds column names first, and selects the column', () => {
+      const { dom } = open();
+      search(dom, 'e');
+      assert.strictEqual(status(dom), '1 of 4');
+      assert.strictEqual(current(dom), 'name');
+      const th = doc(dom).querySelector('#csv-table thead tr:first-child th:nth-child(2)')!;
+      assert.ok(th.classList.contains('is-find-current'));
+      assert.ok(th.classList.contains('is-selected'), 'the whole column is selected');
+      press(dom, box(dom), 'Enter');
+      assert.strictEqual(status(dom), '2 of 4');
+      assert.strictEqual(current(dom), 'Alice');
+      assert.ok(!th.classList.contains('is-selected'));
+      assert.ok(th.classList.contains('is-find-match'), 'still marked as a match');
+    });
+
+    it('shows "No results", marks the box, and disables the arrows', () => {
+      const { dom } = open();
+      search(dom, 'zzz');
+      assert.strictEqual(status(dom), 'No results');
+      assert.ok(box(dom).classList.contains('is-no-match'));
+      assert.strictEqual(doc(dom).querySelector<HTMLButtonElement>('.find-next')!.disabled, true);
+      assert.strictEqual(doc(dom).querySelector<HTMLButtonElement>('.find-prev')!.disabled, true);
+      assert.deepStrictEqual(matches(dom), []);
+      press(dom, box(dom), 'Enter');
+      assert.strictEqual(doc(dom).querySelector('#csv-table .is-selected'), null, 'nothing to go to');
+      search(dom, 'rome');
+      assert.ok(!box(dom).classList.contains('is-no-match'));
+      assert.strictEqual(doc(dom).querySelector<HTMLButtonElement>('.find-next')!.disabled, false);
+    });
+
+    it('treats what is typed and what is found as text, never as markup', () => {
+      const { dom } = open({ headers: ['a', 'b'], rows: [['<b>bold</b>', 'x']], rowCount: 1, columnCount: 2 });
+      search(dom, '<b>');
+      assert.deepStrictEqual(matches(dom), ['<b>bold</b>']);
+      assert.strictEqual(doc(dom).querySelectorAll('td b').length, 0);
+      search(dom, '<img src=x onerror=alert(1)>');
+      assert.strictEqual(status(dom), 'No results');
+      assert.strictEqual(doc(dom).querySelectorAll('img').length, 0);
+    });
+
+    it('searches after a short pause in typing, and clears at once when the box is emptied', async () => {
+      const { dom } = open();
+      openBar(dom);
+      typeInBox(dom, 'rome');
+      assert.strictEqual(status(dom), '', 'not yet');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.strictEqual(status(dom), '1 of 2');
+      typeInBox(dom, '');
+      assert.strictEqual(status(dom), '');
+      assert.deepStrictEqual(matches(dom), []);
+    });
+  });
+
+  describe('moving between matches', () => {
+    it('goes forward on Enter and back on Shift+Enter, wrapping at the ends', () => {
+      const { dom } = open();
+      search(dom, 'e');
+      assert.deepStrictEqual(matches(dom), ['name', 'Alice', 'Rome', 'rome']);
+      press(dom, box(dom), 'Enter');
+      press(dom, box(dom), 'Enter');
+      press(dom, box(dom), 'Enter');
+      assert.strictEqual(status(dom), '4 of 4');
+      assert.strictEqual(current(dom), 'rome');
+      press(dom, box(dom), 'Enter');
+      assert.strictEqual(status(dom), '1 of 4', 'wraps to the first');
+      press(dom, box(dom), 'Enter', { shiftKey: true });
+      assert.strictEqual(status(dom), '4 of 4', 'and back to the last');
+      press(dom, box(dom), 'Enter', { shiftKey: true });
+      assert.strictEqual(status(dom), '3 of 4');
+    });
+
+    it('goes to the first match on Enter right after typing, not the second', () => {
+      const { dom } = open();
+      openBar(dom);
+      typeInBox(dom, 'rome');
+      press(dom, box(dom), 'Enter');
+      assert.strictEqual(status(dom), '1 of 2');
+      press(dom, box(dom), 'Enter');
+      assert.strictEqual(status(dom), '2 of 2');
+    });
+
+    it('does not move on Enter that only confirms an IME composition', () => {
+      const { dom } = open();
+      search(dom, 'e');
+      press(dom, box(dom), 'Enter', { isComposing: true });
+      assert.strictEqual(status(dom), '1 of 4');
+    });
+
+    it('has arrow buttons that do the same', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      doc(dom).querySelector<HTMLButtonElement>('.find-next')!.click();
+      assert.strictEqual(status(dom), '2 of 2');
+      doc(dom).querySelector<HTMLButtonElement>('.find-prev')!.click();
+      assert.strictEqual(status(dom), '1 of 2');
+    });
+
+    it('steps with F3 and Shift+F3 from the table, and with Cmd+G, but not Ctrl+G', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      wrapper(dom).focus();
+      assert.strictEqual(press(dom, wrapper(dom), 'F3').defaultPrevented, true);
+      assert.strictEqual(status(dom), '2 of 2');
+      press(dom, wrapper(dom), 'F3', { shiftKey: true });
+      assert.strictEqual(status(dom), '1 of 2');
+      press(dom, wrapper(dom), 'g', { metaKey: true });
+      assert.strictEqual(status(dom), '2 of 2');
+      press(dom, wrapper(dom), 'g', { metaKey: true, shiftKey: true });
+      assert.strictEqual(status(dom), '1 of 2');
+      assert.strictEqual(press(dom, wrapper(dom), 'g', { ctrlKey: true }).defaultPrevented, false);
+      assert.strictEqual(status(dom), '1 of 2');
+    });
+
+    it('starts from the cell the user selected, not from where the last search left off', () => {
+      const { dom } = open();
+      click(dom, cell(dom, 2, 0));
+      search(dom, 'o');
+      assert.deepStrictEqual(matches(dom), ['Rome', 'Bob', 'Carol', 'rome']);
+      assert.strictEqual(current(dom), 'Carol', 'the first match at or after the selected cell');
+      click(dom, cell(dom, 1, 0));
+      press(dom, box(dom), 'Enter', { shiftKey: true });
+      assert.strictEqual(current(dom), 'Rome', 'the one before the new selection');
+      assert.strictEqual(status(dom), '1 of 4');
+    });
+
+    it('opens on the last text and steps when F3 is pressed with the bar closed', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      press(dom, box(dom), 'Escape');
+      assert.strictEqual(bar(dom).hidden, true);
+      press(dom, wrapper(dom), 'F3');
+      assert.strictEqual(bar(dom).hidden, false);
+      assert.strictEqual(box(dom).value, 'rome');
+      assert.notStrictEqual(doc(dom).activeElement, box(dom), 'the focus stays on the table');
+      assert.strictEqual(status(dom), '2 of 2');
+    });
+
+    it('opens and focuses the bar on F3 when there is nothing to look for yet', () => {
+      const { dom } = open();
+      press(dom, wrapper(dom), 'F3');
+      assert.strictEqual(bar(dom).hidden, false);
+      assert.strictEqual(doc(dom).activeElement, box(dom));
+    });
+  });
+
+  describe('closing', () => {
+    it('closes on Escape, clears the highlights, returns to the table and keeps the selection', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      const seen: string[] = [];
+      dom.window.addEventListener('keydown', (e) => seen.push((e as KeyboardEvent).key));
+      const event = press(dom, box(dom), 'Escape');
+      assert.strictEqual(event.defaultPrevented, true);
+      assert.deepStrictEqual(seen, []);
+      assert.strictEqual(bar(dom).hidden, true);
+      assert.deepStrictEqual(matches(dom), []);
+      assert.strictEqual(doc(dom).querySelector('.is-find-current'), null);
+      assert.strictEqual(doc(dom).activeElement, wrapper(dom));
+      assert.ok(cell(dom, 0, 1).classList.contains('is-cursor'), 'the last match stays selected');
+    });
+
+    it('closes with its button, and clears a highlighted column name too', () => {
+      const { dom } = open();
+      search(dom, 'name');
+      assert.ok(doc(dom).querySelector('#csv-table thead .is-find-match'));
+      doc(dom).querySelector<HTMLButtonElement>('.find-close')!.click();
+      assert.strictEqual(bar(dom).hidden, true);
+      assert.strictEqual(doc(dom).querySelector('.is-find-match'), null);
+      assert.strictEqual(doc(dom).activeElement, wrapper(dom));
+    });
+
+    it('remembers the text, and counts again without moving, when it is reopened', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      press(dom, box(dom), 'Escape');
+      openBar(dom);
+      assert.strictEqual(box(dom).value, 'rome');
+      assert.strictEqual(status(dom), '2 matches');
+      assert.deepStrictEqual(matches(dom), ['Rome', 'rome']);
+    });
+
+    it('stops highlighting and counting once closed, whatever the rows do', () => {
+      const { dom, postedMessages } = open();
+      search(dom, 'rome');
+      press(dom, box(dom), 'Escape');
+      doc(dom).querySelectorAll<HTMLButtonElement>('#csv-table thead button.col-sort')[0].click();
+      replyFilter(dom, { seq: filterRequests(postedMessages).at(-1)!.seq, rows: [['Carol', 'rome']], matchCount: 3 });
+      assert.deepStrictEqual(matches(dom), []);
+    });
+  });
+
+  describe('when the rows change', () => {
+    it('searches the rows a filter or sort reply brings, without moving the selection', () => {
+      const { dom, postedMessages } = open();
+      search(dom, 'rome');
+      doc(dom).querySelectorAll<HTMLButtonElement>('#csv-table thead button.col-sort')[1].click();
+      replyFilter(dom, {
+        seq: filterRequests(postedMessages).at(-1)!.seq,
+        rows: [['Bob', 'Paris'], ['Carol', 'rome'], ['Alice', 'Rome']],
+        matchCount: 3,
+      });
+      assert.deepStrictEqual(matches(dom), ['rome', 'Rome']);
+      assert.strictEqual(status(dom), '2 matches', 'it counts, but does not choose one');
+      assert.strictEqual(doc(dom).querySelector('#csv-table .is-cursor'), null);
+    });
+
+    it('searches only the rows a filter keeps, and all again when it is cleared', () => {
+      const { dom, postedMessages } = open();
+      search(dom, 'rome');
+      const filterBox = doc(dom).querySelector<HTMLInputElement>('#csv-table thead input.col-filter')!;
+      filterBox.value = 'carol';
+      press(dom, filterBox, 'Enter');
+      replyFilter(dom, { seq: filterRequests(postedMessages).at(-1)!.seq, rows: [['Carol', 'rome']], matchCount: 1 });
+      assert.deepStrictEqual(matches(dom), ['rome']);
+      assert.strictEqual(status(dom), '1 match');
+      doc(dom).querySelector<HTMLButtonElement>('.filter-clear')!.click();
+      assert.deepStrictEqual(matches(dom), ['Rome', 'rome']);
+      assert.strictEqual(status(dom), '2 matches');
+    });
+
+    it('keeps the bar, its text and its options through a table switch and a refresh', () => {
+      const { dom } = loadWebview(undefined, null);
+      const payload = (name: string, rows: ParsedTable['rows'], extra: Partial<MultiTableData> = {}): MultiTableParseOutcome => ({
+        success: true,
+        errors: [],
+        data: {
+          tables: [{ name: 'a', type: 'table' }, { name: 'b', type: 'table' }],
+          selectedTable: name,
+          data: { headers: ['name', 'city'], rows, rowCount: rows.length, columnCount: 2 },
+          capabilities: { refresh: true },
+          ...extra,
+        },
+      });
+      sendDuckdbData(dom, payload('a', people().rows));
+      search(dom, 'rome');
+      caseButton(dom).click();
+      sendDuckdbData(dom, payload('b', [['Dan', 'Rome'], ['Eve', 'rome']]));
+      assert.strictEqual(bar(dom).hidden, false);
+      assert.strictEqual(box(dom).value, 'rome');
+      assert.strictEqual(caseButton(dom).getAttribute('aria-pressed'), 'true');
+      assert.deepStrictEqual(matches(dom), ['rome']);
+      assert.strictEqual(status(dom), '1 match');
+    });
+
+    it('keeps the focus and caret of the box when a refresh rebuilds the page', () => {
+      const { dom } = loadWebview(undefined, null);
+      const payload = (extra: Partial<MultiTableData> = {}): MultiTableParseOutcome => ({
+        success: true,
+        errors: [],
+        data: {
+          tables: [{ name: 'a', type: 'table' }],
+          selectedTable: 'a',
+          data: people(),
+          capabilities: { refresh: true },
+          ...extra,
+        },
+      });
+      sendDuckdbData(dom, payload());
+      search(dom, 'rome');
+      box(dom).setSelectionRange(1, 3);
+      const before = box(dom);
+      sendDuckdbData(dom, payload({ reload: { at: '2026-11-19T10:00:00.000Z', previousRowCount: 3 } }));
+      assert.notStrictEqual(box(dom), before, 'the page was rebuilt');
+      assert.strictEqual(doc(dom).activeElement, box(dom));
+      assert.deepStrictEqual([box(dom).selectionStart, box(dom).selectionEnd], [1, 3]);
+      assert.deepStrictEqual(matches(dom), ['Rome', 'rome']);
+    });
+  });
+
+  describe('rows that are not loaded', () => {
+    it('says so when the table has more rows than are shown, and why', () => {
+      const { dom } = open({ ...people(), totalRowCount: 10 });
+      search(dom, 'rome');
+      assert.strictEqual(status(dom), '1 of 2 · in the first 3 rows');
+      assert.match(doc(dom).querySelector<HTMLElement>('.find-status')!.title, /tablas\.maxRows/);
+      search(dom, 'zzz');
+      assert.strictEqual(status(dom), 'No results in the first 3 rows');
+    });
+
+    it('says nothing when every row is shown', () => {
+      const { dom } = open();
+      search(dom, 'rome');
+      assert.strictEqual(status(dom), '1 of 2');
+      assert.strictEqual(doc(dom).querySelector<HTMLElement>('.find-status')!.title, '');
+    });
+
+    it('follows the filter: more matches than rows shown, then all of them shown', () => {
+      const { dom, postedMessages } = open();
+      search(dom, 'rome');
+      const filterBox = doc(dom).querySelector<HTMLInputElement>('#csv-table thead input.col-filter')!;
+      filterBox.value = 'r';
+      press(dom, filterBox, 'Enter');
+      replyFilter(dom, { seq: filterRequests(postedMessages).at(-1)!.seq, rows: [['Carol', 'rome']], matchCount: 50 });
+      assert.strictEqual(status(dom), '1 match · in the first 1 rows');
+      filterBox.value = 'ro';
+      press(dom, filterBox, 'Enter');
+      replyFilter(dom, { seq: filterRequests(postedMessages).at(-1)!.seq, rows: [['Carol', 'rome']], matchCount: 1 });
+      assert.strictEqual(status(dom), '1 match');
+    });
+
+    it('counts a query result that has more rows than it holds as partial', () => {
+      const { dom, postedMessages } = loadWebview(undefined, null);
+      sendDuckdbData(dom, {
+        success: true,
+        errors: [],
+        data: {
+          tables: [{ name: 'a', type: 'table' }],
+          selectedTable: 'a',
+          data: people(),
+          capabilities: { refresh: true, query: true },
+          querySuggestion: 'select 1',
+        },
+      });
+      doc(dom).querySelector<HTMLButtonElement>('.sql-toggle')!.click();
+      doc(dom).querySelector<HTMLButtonElement>('.query-run')!.click();
+      const seq = (postedMessages.filter((m) => (m as { type: string }).type === 'run-query').at(-1) as { seq: number }).seq;
+      dom.window.dispatchEvent(
+        new dom.window.MessageEvent('message', {
+          data: {
+            type: 'query-data',
+            payload: {
+              seq,
+              data: { headers: ['n', 'label'], rows: [['1', 'alpha'], ['2', 'beta']], rowCount: 2, columnCount: 2 },
+              truncated: true,
+              elapsedMs: 1,
+              result: seq,
+              materializedRows: 2,
+            },
+          },
+        })
+      );
+      assert.ok(doc(dom).querySelector('.table-area .find-bar'), 'a result has its own bar');
+      search(dom, 'bet');
+      assert.deepStrictEqual(matches(dom), ['beta']);
+      assert.strictEqual(status(dom), '1 of 1 · in the first 2 rows');
+    });
+  });
+
+  describe('a large table', () => {
+    const ROW_HEIGHT = 20;
+    const VIEWPORT = 400;
+
+    /** A DOM with "layout", so rows are virtualized (as in the row virtualization tests). */
+    function openLarge(count: number, label = (i: number) => `row ${i + 1}`) {
+      const loaded = loadWebview(undefined, null);
+      const win = loaded.dom.window as unknown as {
+        Element: { prototype: { getBoundingClientRect: () => unknown } };
+        HTMLElement: { prototype: object };
+      };
+      win.Element.prototype.getBoundingClientRect = function (this: Element) {
+        const height = this.tagName === 'TBODY' ? this.children.length * ROW_HEIGHT : 0;
+        return { height, width: 0, top: 0, left: 0, right: 0, bottom: height, x: 0, y: 0 };
+      };
+      Object.defineProperty(win.HTMLElement.prototype, 'clientHeight', {
+        configurable: true,
+        get(this: HTMLElement) {
+          return this.classList.contains('scroll-wrapper') ? VIEWPORT : 0;
+        },
+      });
+      const rows = Array.from({ length: count }, (_, i) => [String(i + 1), label(i)]);
+      sendCsvData(loaded.dom, {
+        success: true,
+        errors: [],
+        data: { headers: ['n', 'label'], rows, rowCount: count, columnCount: 2 },
+      });
+      return loaded;
+    }
+    const numbers = (dom: JSDOM) =>
+      Array.from(doc(dom).querySelectorAll('#csv-table tbody tr:not(.row-spacer) .row-num')).map((td) => Number(td.textContent));
+    const scrollTo = async (dom: JSDOM, top: number) => {
+      wrapper(dom).scrollTop = top;
+      wrapper(dom).dispatchEvent(new dom.window.Event('scroll'));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+
+    it('scrolls to a match that is not drawn, and selects it', () => {
+      const { dom } = openLarge(5000);
+      assert.ok(!numbers(dom).includes(4000));
+      search(dom, 'row 4000');
+      assert.strictEqual(status(dom), '1 of 1');
+      assert.ok(numbers(dom).includes(4000), 'its row is drawn now');
+      assert.strictEqual(current(dom), 'row 4000');
+      assert.strictEqual(doc(dom).querySelector('#csv-table td.is-cursor')?.textContent, 'row 4000');
+      assert.ok(wrapper(dom).scrollTop > 0);
+    });
+
+    it('paints matches on the rows that scroll into view, and not on those that leave', async () => {
+      const { dom } = openLarge(5000);
+      search(dom, 'row 4000');
+      await scrollTo(dom, 0);
+      assert.strictEqual(doc(dom).querySelector('#csv-table .is-find-current'), null, 'not drawn, so not painted');
+      await scrollTo(dom, 79600);
+      assert.strictEqual(current(dom), 'row 4000');
+      assert.deepStrictEqual(matches(dom), ['row 4000']);
+    });
+
+    it('keeps 20,000 matches and says there are more', () => {
+      const { dom } = openLarge(20001, () => 'x');
+      search(dom, 'row');
+      assert.strictEqual(status(dom), 'No results');
+      search(dom, 'x');
+      assert.strictEqual(status(dom), '1 of 20,000+');
+      press(dom, box(dom), 'Enter', { shiftKey: true });
+      assert.strictEqual(status(dom), '20,000 of 20,000+', 'it wraps within what it kept');
+    });
+
+    describe('searched in slices', () => {
+      /** Like `openLarge`, with the page's timers replaced by ones the test runs by hand. */
+      function openSliced(count: number) {
+        const loaded = loadWebview(undefined, null);
+        const win = loaded.dom.window as unknown as {
+          Element: { prototype: { getBoundingClientRect: () => unknown } };
+          HTMLElement: { prototype: object };
+          setTimeout: (fn: () => void) => number;
+          clearTimeout: (id: number) => void;
+        };
+        const timers = new Map<number, () => void>();
+        let nextId = 1;
+        win.setTimeout = (fn) => {
+          timers.set(nextId, fn);
+          return nextId++;
+        };
+        win.clearTimeout = (id) => {
+          timers.delete(id);
+        };
+        win.Element.prototype.getBoundingClientRect = function (this: Element) {
+          const height = this.tagName === 'TBODY' ? this.children.length * ROW_HEIGHT : 0;
+          return { height, width: 0, top: 0, left: 0, right: 0, bottom: height, x: 0, y: 0 };
+        };
+        Object.defineProperty(win.HTMLElement.prototype, 'clientHeight', {
+          configurable: true,
+          get(this: HTMLElement) {
+            return this.classList.contains('scroll-wrapper') ? VIEWPORT : 0;
+          },
+        });
+        const rows = Array.from({ length: count }, (_, i) => [String(i + 1), `row ${i + 1}`]);
+        sendCsvData(loaded.dom, {
+          success: true,
+          errors: [],
+          data: { headers: ['n', 'label'], rows, rowCount: count, columnCount: 2 },
+        });
+        const runAllTimers = () => {
+          for (let round = 0; round < 50 && timers.size > 0; round++) {
+            const pending = Array.from(timers.values());
+            timers.clear();
+            pending.forEach((fn) => fn());
+          }
+        };
+        return { ...loaded, runAllTimers, pendingTimers: () => timers.size };
+      }
+
+      it('shows "Searching…" until every slice is done, then goes to the match', () => {
+        const { dom, runAllTimers, pendingTimers } = openSliced(130000);
+        search(dom, 'row 129999');
+        assert.strictEqual(status(dom), 'Searching…');
+        assert.ok(pendingTimers() > 0);
+        assert.strictEqual(doc(dom).querySelector('#csv-table .is-selected'), null, 'nothing moves before the end');
+        runAllTimers();
+        assert.strictEqual(status(dom), '1 of 1');
+        assert.strictEqual(doc(dom).querySelector('#csv-table td.is-cursor')?.textContent, 'row 129999');
+        assert.strictEqual(pendingTimers(), 0);
+      });
+
+      it('drops a search that a newer one replaced while it ran', () => {
+        const { dom, runAllTimers } = openSliced(130000);
+        search(dom, 'row 129999');
+        assert.strictEqual(status(dom), 'Searching…');
+        search(dom, 'row 100000');
+        runAllTimers();
+        assert.strictEqual(status(dom), '1 of 1');
+        assert.strictEqual(doc(dom).querySelector('#csv-table td.is-cursor')?.textContent, 'row 100000');
+      });
+
+      it('drops the highlights of the old rows at once when new rows arrive, not after the last slice', () => {
+        const { dom, postedMessages, runAllTimers } = openSliced(130000);
+        search(dom, 'row 1');
+        runAllTimers();
+        assert.ok(matches(dom).length > 0, 'the first rows match');
+        doc(dom).querySelectorAll<HTMLButtonElement>('#csv-table thead button.col-sort')[1].click();
+        const seq = filterRequests(postedMessages).at(-1)!.seq;
+        const replacement = Array.from({ length: 130000 }, () => ['0', 'zzz']);
+        replyFilter(dom, { seq, rows: replacement, matchCount: replacement.length });
+        assert.strictEqual(status(dom), 'Searching…');
+        assert.deepStrictEqual(matches(dom), [], 'nothing found yet in the new rows, so nothing is painted');
+        runAllTimers();
+        assert.strictEqual(status(dom), 'No results');
+      });
+
+      it('drops a search whose table was replaced', () => {
+        const { dom, runAllTimers } = openSliced(130000);
+        search(dom, 'row 129999');
+        sendCsvData(dom, { success: true, errors: [], data: people() });
+        runAllTimers();
+        assert.strictEqual(status(dom), 'No results');
+        assert.deepStrictEqual(matches(dom), []);
+      });
+    });
+  });
+});

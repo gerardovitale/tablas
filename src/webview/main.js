@@ -121,6 +121,11 @@
    * to when a request with a new sort was not run (invalid filter text). When a
    * request with filters and a sort fails, the filters are asked for again alone
    * (`sortNote` says why the sort went, with that answer).
+   *
+   * `found` is the in-table find's result over the rows on screen, `findUi` its bar.
+   * `matchCount` is how many rows the host's filter/sort reply covers (undefined while the
+   * original rows show), `partial` marks a query result that has more rows than it holds:
+   * together they say whether the find sees every row (see `rowsNotLoaded`).
    * @type {{ wrapper: HTMLElement, thead: HTMLElement, tbody: HTMLElement, ths: HTMLElement[],
    *          gutterTh: HTMLElement, statusEl: HTMLElement, statsBar: HTMLElement,
    *          tableName: string | undefined, headers: string[], rowCount: number, totalRowCount?: number,
@@ -131,6 +136,7 @@
    *          filterInputs: HTMLInputElement[], clearButton: HTMLButtonElement,
    *          sortButtons: HTMLButtonElement[], sort?: SortSpec, shownSort?: SortSpec,
    *          sentFilters?: boolean, sortNote?: string,
+   *          findUi: FindUi, found: FindResults, matchCount?: number, partial?: boolean,
    *          filterSeq: number, filterTimer: number | undefined,
    *          pendingScroll?: { top: number, left: number },
    *          rowsHidden?: boolean, statsSeq?: number,
@@ -1099,6 +1105,7 @@
       view.selectionEl.textContent = text;
       view.selectionEl.hidden = text === '';
     }
+    paintFind(view);
   }
 
   /**
@@ -1274,13 +1281,23 @@
   }
 
   /**
-   * Shows `rows` in the view's body: all of them for a small table, else a window of them
+   * Shows `rows` in the view's body and brings the find (if it is open) up to date with them.
+   * @param {NonNullable<typeof currentView>} view
+   * @param {Array<Array<string | null>>} rows
+   */
+  function showRows(view, rows) {
+    drawRows(view, rows);
+    refreshFind(view);
+  }
+
+  /**
+   * Draws `rows` in the view's body: all of them for a small table, else a window of them
    * (see VIRTUALIZE_ABOVE_ROWS). Without layout (a hidden panel, or a test DOM) one row's
    * height cannot be measured, and the whole table is drawn as before.
    * @param {NonNullable<typeof currentView>} view
    * @param {Array<Array<string | null>>} rows
    */
-  function showRows(view, rows) {
+  function drawRows(view, rows) {
     view.win = undefined;
     // New rows: what was selected by index no longer means anything.
     view.sel = undefined;
@@ -1380,6 +1397,7 @@
       if (previous.filter !== 'none') {
         vscode.postMessage(withTable(previous, { type: 'filter', seq: ++filterSeqCounter, filters: [] }));
       }
+      cancelFindWork(previous);
     }
     currentView = undefined;
   }
@@ -1400,6 +1418,7 @@
   /** Back to the unfiltered table, without asking the host. @param {NonNullable<typeof currentView>} view */
   function restoreOriginalRows(view) {
     view.rowsHidden = false;
+    view.matchCount = undefined;
     view.wrapper.scrollTop = 0;
     showRows(view, view.originalRows);
     view.shownSort = undefined;
@@ -1531,6 +1550,7 @@
     }
     view.filter = 'active';
     view.rowsHidden = false;
+    view.matchCount = payload.matchCount;
     // After a reload the user's scroll position comes back with the filtered rows.
     view.wrapper.scrollTop = 0;
     showRows(view, payload.rows);
@@ -1679,6 +1699,441 @@
     sendFilter(view);
   }
 
+  // ── In-table find ─────────────────────────────────────────────────────
+  //
+  // Cmd/Ctrl+F opens a find bar above the grid (VS Code's own find does nothing in a webview).
+  // It searches the rows the table is showing (`view.shownRows`: all of them, or a filter's
+  // matches, in the sort order) and the column names, and moves the selection cursor from match
+  // to match. Everything happens here: the webview already holds exactly those rows. A cell
+  // matches when its text contains the search text (case-insensitive unless "Match case" is on,
+  // the way a filter box's plain text does, but not trimmed and with no operators). A match is
+  // one number, `(row + 1) * columns + column`, with the column names as row -1, so ascending
+  // order is the navigation order.
+  //
+  // `find` is module state, like `query`: the bar's text and options survive a refresh, a table
+  // switch and a query result. `view.found` is the result for one view and dies with it.
+
+  const FIND_DEBOUNCE_MS = 100;
+  /** Matches kept; one more and the count reads "20,000+". */
+  const FIND_MAX_MATCHES = 20000;
+  /** A table up to this many cells is searched in one go; a bigger one in slices, so the page stays responsive. */
+  const FIND_SYNC_CELLS = 250000;
+  const FIND_SLICE_CELLS = 100000;
+
+  const find = { open: false, text: '', matchCase: false };
+
+  /**
+   * @typedef {{ positions: number[], capped: boolean, current: number, currentPos: number,
+   *   scanning: boolean, painted: boolean, token: number, timer: number | undefined }} FindResults
+   * @typedef {{ bar: HTMLElement, input: HTMLInputElement, caseButton: HTMLButtonElement, status: HTMLElement,
+   *   prev: HTMLButtonElement, next: HTMLButtonElement, close: HTMLButtonElement }} FindUi
+   */
+
+  /** @returns {FindResults} */
+  function newFindResults() {
+    return { positions: [], capped: false, current: -1, currentPos: -1, scanning: false, painted: false, token: 0, timer: undefined };
+  }
+
+  /** Index of the first position >= x in an ascending list. @param {number[]} positions @param {number} x */
+  function lowerBound(positions, x) {
+    let lo = 0;
+    let hi = positions.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (positions[mid] < x) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+  }
+
+  /** @param {number[]} positions @param {number} x */
+  function hasPosition(positions, x) {
+    const i = lowerBound(positions, x);
+    return i < positions.length && positions[i] === x;
+  }
+
+  /**
+   * @param {string} cls
+   * @param {string} text
+   * @param {string} label
+   * @param {string} title
+   * @returns {HTMLButtonElement}
+   */
+  function findButton(cls, text, label, title) {
+    const button = /** @type {HTMLButtonElement} */ (el('button', { type: 'button', class: `find-button ${cls}`, 'aria-label': label, title }));
+    button.textContent = text;
+    return button;
+  }
+
+  /** The find bar, hidden unless `find.open`; wired by `wireFind` once its view exists. @returns {FindUi} */
+  function buildFindBar() {
+    const bar = el('div', { class: 'find-bar', role: 'search', 'aria-label': 'Find in table' });
+    bar.hidden = !find.open;
+    const input = /** @type {HTMLInputElement} */ (el('input', {
+      type: 'text',
+      class: 'find-input',
+      placeholder: 'Find',
+      'aria-label': 'Find in table',
+      autocomplete: 'off',
+      spellcheck: 'false',
+    }));
+    input.value = find.text;
+    const caseButton = findButton('find-case', 'Aa', 'Match case', 'Match case (Alt+C)');
+    caseButton.setAttribute('aria-pressed', String(find.matchCase));
+    const status = el('span', { class: 'find-status', role: 'status' });
+    const prev = findButton('find-prev', '↑', 'Previous match', 'Previous match (Shift+Enter)');
+    const next = findButton('find-next', '↓', 'Next match', 'Next match (Enter)');
+    const close = findButton('find-close', '×', 'Close find', 'Close (Escape)');
+    for (const child of [input, caseButton, status, prev, next, close]) { bar.appendChild(child); }
+    return { bar, input, caseButton, status, prev, next, close };
+  }
+
+  /**
+   * Every handler closes over the view, so one that outlives a re-render finds `currentView !== view`.
+   * @param {NonNullable<typeof currentView>} view
+   */
+  function wireFind(view) {
+    const { bar, input, caseButton, prev, next, close } = view.findUi;
+    input.addEventListener('input', () => {
+      find.text = input.value;
+      if (find.text === '') { runFind(view, true); } else { scheduleFind(view); }
+    });
+    caseButton.addEventListener('click', () => toggleMatchCase(view));
+    prev.addEventListener('click', () => stepFind(view, -1));
+    next.addEventListener('click', () => stepFind(view, 1));
+    close.addEventListener('click', () => closeFind(view, true));
+    bar.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFind(view, true);
+      } else if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === 'KeyC') {
+        // `code`, not `key`: with Option held, macOS reports `ç`.
+        event.preventDefault();
+        toggleMatchCase(view);
+      } else if (event.key === 'Enter' && event.target === input && !event.isComposing) {
+        event.preventDefault();
+        stepFind(view, event.shiftKey ? -1 : 1);
+      }
+    });
+  }
+
+  /** Stops a pending or running search of the view (a newer search, a new view or a closed bar). @param {NonNullable<typeof currentView>} view */
+  function cancelFindWork(view) {
+    const found = view.found;
+    if (found.timer !== undefined) {
+      window.clearTimeout(found.timer);
+      found.timer = undefined;
+    }
+    found.token++;
+    found.scanning = false;
+  }
+
+  /** @param {NonNullable<typeof currentView>} view */
+  function scheduleFind(view) {
+    cancelFindWork(view);
+    view.found.timer = window.setTimeout(() => {
+      view.found.timer = undefined;
+      if (currentView === view) { runFind(view, true); }
+    }, FIND_DEBOUNCE_MS);
+  }
+
+  /** @param {NonNullable<typeof currentView>} view */
+  function toggleMatchCase(view) {
+    find.matchCase = !find.matchCase;
+    view.findUi.caseButton.setAttribute('aria-pressed', String(find.matchCase));
+    runFind(view, true);
+  }
+
+  /**
+   * The match position the selection cursor stands for, if there is a selection: a column
+   * selection is the column's name, anything else the cursor cell.
+   * @param {NonNullable<typeof currentView>} view
+   * @returns {number | undefined}
+   */
+  function cursorPosition(view) {
+    const sel = view.sel;
+    if (!sel) { return undefined; }
+    if (sel.kind === 'cols') { return sel.cursor.c; }
+    return (sel.cursor.r + 1) * view.headers.length + sel.cursor.c;
+  }
+
+  /** Where a search starts from: the cursor, else the last match gone to, else before everything (-1). @param {NonNullable<typeof currentView>} view */
+  function findFrom(view) {
+    const cursor = cursorPosition(view);
+    return cursor !== undefined ? cursor : view.found.currentPos;
+  }
+
+  /**
+   * Looks for `find.text` in the column names and the rows on screen. With `jump` it then goes to
+   * the first match at or after where the user is (typing, the case toggle); without, it only
+   * counts and highlights (the rows changed under an open bar).
+   * @param {NonNullable<typeof currentView>} view
+   * @param {boolean} jump
+   */
+  function runFind(view, jump) {
+    const found = view.found;
+    const from = jump ? findFrom(view) : -1;
+    cancelFindWork(view);
+    found.positions = [];
+    found.capped = false;
+    found.current = -1;
+    found.currentPos = -1;
+    // Nothing found yet: clears what an earlier search painted (the rows may be new ones), so a
+    // search that runs in slices does not leave stale highlights until its last slice.
+    paintFind(view);
+    const needle = find.text;
+    if (!find.open || needle === '') {
+      updateFindStatus(view);
+      return;
+    }
+    const lowered = needle.toLowerCase();
+    const test = find.matchCase
+      ? (/** @type {string} */ text) => text.includes(needle)
+      : (/** @type {string} */ text) => text.toLowerCase().includes(lowered);
+    const cols = view.headers.length;
+    const positions = found.positions;
+    for (let c = 0; c < cols; c++) {
+      if (test(view.headers[c])) { positions.push(c); }
+    }
+    const rows = view.shownRows || [];
+    const sliceRows = rows.length * cols <= FIND_SYNC_CELLS ? rows.length : Math.max(1, Math.floor(FIND_SLICE_CELLS / cols));
+    const token = found.token;
+    let r = 0;
+    const scanSlice = () => {
+      if (currentView !== view || found.token !== token) { return; }
+      const end = Math.min(rows.length, r + sliceRows);
+      for (; r < end && !found.capped; r++) {
+        const row = rows[r];
+        for (let c = 0; c < cols; c++) {
+          const cell = row[c];
+          if (cell === null || cell === undefined || !test(cell)) { continue; }
+          if (positions.length >= FIND_MAX_MATCHES) {
+            found.capped = true;
+            break;
+          }
+          positions.push((r + 1) * cols + c);
+        }
+      }
+      if (r < rows.length && !found.capped) {
+        found.scanning = true;
+        updateFindStatus(view);
+        window.setTimeout(scanSlice, 0);
+        return;
+      }
+      found.scanning = false;
+      if (jump && positions.length > 0) {
+        const index = lowerBound(positions, from);
+        goToMatch(view, index < positions.length ? index : 0);
+        return;
+      }
+      paintFind(view);
+      updateFindStatus(view);
+    };
+    scanSlice();
+  }
+
+  /**
+   * The next (`1`) or previous (`-1`) match from where the user is, wrapping round at the ends.
+   * @param {NonNullable<typeof currentView>} view
+   * @param {1 | -1} direction
+   */
+  function stepFind(view, direction) {
+    const found = view.found;
+    // Typed but not searched yet: the search is what the user asked for.
+    if (found.timer !== undefined) { runFind(view, true); return; }
+    const count = found.positions.length;
+    if (found.scanning || count === 0) { return; }
+    const from = findFrom(view);
+    let index;
+    if (direction > 0) {
+      index = lowerBound(found.positions, from + 1);
+      if (index >= count) { index = 0; }
+    } else {
+      index = lowerBound(found.positions, from) - 1;
+      if (index < 0) { index = count - 1; }
+    }
+    goToMatch(view, index);
+  }
+
+  /**
+   * Makes the `index`th match the current one and selects it: a cell becomes the cursor cell and
+   * scrolls into view, a column name selects the column (the header is always in view vertically).
+   * @param {NonNullable<typeof currentView>} view
+   * @param {number} index
+   */
+  function goToMatch(view, index) {
+    const found = view.found;
+    const position = found.positions[index];
+    found.current = index;
+    found.currentPos = position;
+    const cols = view.headers.length;
+    const row = Math.floor(position / cols) - 1;
+    const column = position % cols;
+    if (row < 0) {
+      applySelection(view, 'cols', { r: 0, c: column }, false, false);
+      revealHeader(view, column);
+    } else {
+      applySelection(view, 'cells', { r: row, c: column }, false, false);
+      revealCell(view, { r: row, c: column });
+    }
+    updateFindStatus(view);
+  }
+
+  /** Scrolls sideways until a column's name is in view, clear of the gutter. @param {NonNullable<typeof currentView>} view @param {number} column */
+  function revealHeader(view, column) {
+    const th = view.ths[column];
+    if (!th) { return; }
+    const wrapper = view.wrapper;
+    const box = th.getBoundingClientRect();
+    const frame = wrapper.getBoundingClientRect();
+    const gutter = view.gutterTh.getBoundingClientRect().width;
+    if (box.left < frame.left + gutter) { wrapper.scrollLeft -= frame.left + gutter - box.left; }
+    else if (box.right > frame.right) { wrapper.scrollLeft += box.right - frame.right; }
+  }
+
+  /**
+   * Shows the bar and focuses its box (the text is selected, so typing replaces it).
+   * @param {NonNullable<typeof currentView>} view
+   * @param {boolean} focus
+   */
+  function openFind(view, focus) {
+    const wasOpen = find.open;
+    if (openPicker) { openPicker.close(false); }
+    find.open = true;
+    view.findUi.bar.hidden = false;
+    if (focus) {
+      view.findUi.input.focus();
+      view.findUi.input.select();
+    }
+    if (!wasOpen) { runFind(view, false); }
+  }
+
+  /**
+   * Hides the bar and the highlights; the selection stays where the last match put it.
+   * @param {NonNullable<typeof currentView>} view
+   * @param {boolean} restoreFocus
+   */
+  function closeFind(view, restoreFocus) {
+    find.open = false;
+    view.findUi.bar.hidden = true;
+    runFind(view, false);
+    if (restoreFocus) { view.wrapper.focus({ preventScroll: true }); }
+  }
+
+  /** The rows on screen changed (or the view was just drawn): search them again, without moving. @param {NonNullable<typeof currentView>} view */
+  function refreshFind(view) {
+    if (find.open) { runFind(view, false); }
+  }
+
+  /**
+   * Whether rows that match are not on screen at all, so the find cannot see them: the host sends
+   * the first `tablas.maxRows` of a table, of a filter's matches, of a query result.
+   * @param {NonNullable<typeof currentView>} view
+   */
+  function rowsNotLoaded(view) {
+    const shown = view.shownRows ? view.shownRows.length : 0;
+    const total = view.matchCount !== undefined ? view.matchCount : (view.totalRowCount != null ? view.totalRowCount : view.rowCount);
+    return !!view.partial || total > shown;
+  }
+
+  /** The count beside the box: "3 of 12", "No results", "Searching…". @param {NonNullable<typeof currentView>} view */
+  function updateFindStatus(view) {
+    const ui = view.findUi;
+    const found = view.found;
+    const count = found.positions.length;
+    const searched = find.open && find.text !== '';
+    let text = '';
+    let title = '';
+    if (searched) {
+      if (found.scanning) {
+        text = 'Searching…';
+      } else {
+        const plus = found.capped ? '+' : '';
+        if (count === 0) {
+          text = 'No results';
+        } else if (found.current >= 0) {
+          text = `${(found.current + 1).toLocaleString()} of ${count.toLocaleString()}${plus}`;
+        } else {
+          text = `${count.toLocaleString()}${plus} ${count === 1 && !plus ? 'match' : 'matches'}`;
+        }
+        if (rowsNotLoaded(view)) {
+          const shown = view.shownRows ? view.shownRows.length : 0;
+          text += `${count === 0 ? ' ' : ' · '}in the first ${shown.toLocaleString()} rows`;
+          title = 'Only the rows loaded in the table are searched. Increase tablas.maxRows in settings to search more.';
+        }
+      }
+    }
+    // Identical text is not rewritten: the element is a live region.
+    if (ui.status.textContent !== text) { ui.status.textContent = text; }
+    ui.status.title = title;
+    ui.input.classList.toggle('is-no-match', searched && !found.scanning && count === 0);
+    ui.prev.disabled = count === 0;
+    ui.next.disabled = count === 0;
+  }
+
+  /**
+   * Marks the drawn cells and column names that match (the current one is `is-find-current`).
+   * Like `paintSelection`, which calls it, only what is drawn is visited; it does nothing while
+   * there is nothing to show and nothing left from before.
+   * @param {NonNullable<typeof currentView>} view
+   */
+  function paintFind(view) {
+    const found = view.found;
+    const show = find.open && found.positions.length > 0;
+    if (!show && !found.painted) { return; }
+    const cols = view.headers.length;
+    const positions = found.positions;
+    const rows = view.tbody.rows;
+    for (let i = 0; i < rows.length; i++) {
+      const tr = rows[i];
+      if (tr.classList.contains('row-spacer')) { continue; }
+      const base = (rowIndexOf(tr) + 1) * cols;
+      for (let c = 0; c < cols; c++) {
+        const td = tr.cells[c + 1];
+        if (!td) { break; }
+        const hit = show && hasPosition(positions, base + c);
+        td.classList.toggle('is-find-match', hit);
+        td.classList.toggle('is-find-current', hit && base + c === found.currentPos);
+      }
+    }
+    view.ths.forEach((th, c) => {
+      const hit = show && hasPosition(positions, c);
+      th.classList.toggle('is-find-match', hit);
+      th.classList.toggle('is-find-current', hit && c === found.currentPos);
+    });
+    found.painted = show;
+  }
+
+  // Registered once, like the card's. Cmd/Ctrl+F opens the bar, F3 (and Cmd+G on macOS; Ctrl+G is
+  // VS Code's Go to Line) steps through the matches. A key handled here is not passed on: the
+  // webview host would forward it to the workbench. The SQL box is left alone.
+  document.addEventListener('keydown', (event) => {
+    const view = currentView;
+    if (!view) { return; }
+    const key = (event.key || '').toLowerCase();
+    const mod = event.metaKey || event.ctrlKey;
+    /** @type {'open' | 'next' | 'prev' | undefined} */
+    let action;
+    if (mod && !event.altKey && !event.shiftKey && key === 'f') {
+      action = 'open';
+    } else if (!mod && !event.altKey && key === 'f3') {
+      action = event.shiftKey ? 'prev' : 'next';
+    } else if (event.metaKey && !event.ctrlKey && !event.altKey && key === 'g') {
+      action = event.shiftKey ? 'prev' : 'next';
+    }
+    if (!action) { return; }
+    const target = /** @type {Element | null} */ (event.target);
+    if (target && target.closest && target.closest('.query-editor')) { return; }
+    event.preventDefault();
+    event.stopPropagation();
+    if (action === 'open' || find.text === '') {
+      openFind(view, true);
+    } else {
+      if (!find.open) { openFind(view, false); }
+      stepFind(view, action === 'next' ? 1 : -1);
+    }
+  });
+
   // ── Table ─────────────────────────────────────────────────────────────
 
   /**
@@ -1760,6 +2215,10 @@
     selectionEl.hidden = true;
     statsHeader.appendChild(selectionEl);
     app.appendChild(statsHeader);
+
+    // The find bar sits between the stats line and the grid, hidden until Cmd/Ctrl+F.
+    const findUi = buildFindBar();
+    app.appendChild(findUi.bar);
 
     // Scroll wrapper
     const wrapper = el('div', { class: 'scroll-wrapper', tabindex: '0', 'aria-label': 'Table data' });
@@ -1893,6 +2352,9 @@
       filterInputs,
       clearButton,
       sortButtons,
+      findUi,
+      found: newFindResults(),
+      partial: !!(result && (result.truncated || result.capped)),
       filterSeq: 0,
       filterTimer: undefined,
       filter: 'none',
@@ -1900,6 +2362,7 @@
     // After the view exists and is in the document: a large table measures a row to size its window.
     const created = /** @type {NonNullable<typeof currentView>} */ (currentView);
     setSort(created, undefined);
+    wireFind(created);
     showRows(created, data.rows);
     wrapper.addEventListener('scroll', () => queueWindowSync(created), { passive: true });
     wrapper.addEventListener('mousedown', (event) => onTableMouseDown(created, event));
@@ -2475,6 +2938,8 @@
     const refreshHadFocus = !!active && active.classList.contains('refresh-button');
     const sqlButtonHadFocus = !!active && active.classList.contains('sql-toggle');
     const cancelHadFocus = !!active && active.classList.contains('query-cancel');
+    const findInput = active && active.classList.contains('find-input') ? /** @type {HTMLInputElement} */ (active) : undefined;
+    const findSelection = findInput ? [findInput.selectionStart, findInput.selectionEnd] : undefined;
     clearApp();
     reloadStatusEl = undefined;
     if (!outcome.success || outcome.data.tables.length === 0) {
@@ -2548,6 +3013,14 @@
     if (carriedBox) { restoreQueryUiState(carriedBox); }
     paintRunState();
     if (cancelHadFocus && query.running && query.cancelButton) { query.cancelButton.focus(); }
+    // A refresh rebuilt the find bar (or moved a result's): the box keeps the focus and caret.
+    if (findInput && currentView) {
+      const box = currentView.findUi.input;
+      box.focus();
+      if (findSelection && findSelection[0] !== null && findSelection[1] !== null) {
+        box.setSelectionRange(findSelection[0], findSelection[1]);
+      }
+    }
   }
 
   // ── SQL highlighting ──────────────────────────────────────────────────

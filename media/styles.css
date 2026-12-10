@@ -1200,6 +1200,115 @@ body[class*='vscode-high-contrast'] th.is-selected {
   white-space: nowrap;
 }
 
+/* ── In-table find ───────────────────────────────────── */
+
+/* A row between the stats line and the grid (it moves the grid down while open, covering nothing). */
+.find-bar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 12px;
+  background-color: var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-editor-background));
+  border-bottom: 1px solid var(--vscode-editorGroup-border, var(--vscode-panel-border));
+}
+
+.find-bar[hidden] {
+  display: none;
+}
+
+.find-input {
+  flex: 0 1 280px;
+  min-width: 100px;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--vscode-input-foreground);
+  background-color: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, var(--vscode-editorGroup-border, transparent));
+  border-radius: 2px;
+}
+
+.find-input::placeholder {
+  color: var(--vscode-input-placeholderForeground);
+}
+
+.find-input:focus {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+/* Nothing matches. The count beside the box says so too, so colour is not the only cue. */
+.find-input.is-no-match {
+  border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
+  outline-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
+}
+
+.find-button {
+  padding: 1px 6px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--vscode-foreground);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.find-button:hover:not(:disabled) {
+  background-color: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
+}
+
+.find-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.find-button:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.find-case[aria-pressed='true'] {
+  color: var(--vscode-inputOption-activeForeground, var(--vscode-foreground));
+  background-color: var(--vscode-inputOption-activeBackground);
+  border-color: var(--vscode-inputOption-activeBorder, transparent);
+}
+
+.find-status {
+  min-width: 0;
+  margin: 0 6px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Matches (after the selection rules, so the current match shows through a selected cell). The
+   current match is also the cursor cell, whose focus outline is kept. */
+td.is-find-match,
+th.is-find-match {
+  background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33));
+}
+
+td.is-find-current,
+th.is-find-current {
+  background-color: var(--vscode-editor-findMatchBackground, rgba(162, 122, 255, 0.45));
+}
+
+body[class*='vscode-high-contrast'] td.is-find-match,
+body[class*='vscode-high-contrast'] th.is-find-match {
+  outline: 1px dashed var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+  outline-offset: -1px;
+}
+
+body[class*='vscode-high-contrast'] td.is-find-current,
+body[class*='vscode-high-contrast'] th.is-find-current {
+  outline-style: solid;
+}
+
 /* ── Row number gutter ───────────────────────────────── */
 
 th.row-num,
