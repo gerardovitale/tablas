@@ -3251,7 +3251,7 @@
    *   lower-cased and unquoted text.
    * @typedef {{ name: string, sql: string, type?: string }} SqlColumn
    * @typedef {{ label: string, insert: string, kind: string, detail: string }} SqlSuggestion
-   * @typedef {{ tables: any[], functions: string[], tableFunctions: string[], keywords: string[], index: { bySchema: Map<string, { name: string, sql: string, tables: Map<string, any> }>, byName: Map<string, any[]> } }} SqlCatalogView
+   * @typedef {{ tables: any[], functions: string[], tableFunctions: string[], keywords: string[], truncated: boolean, index: { bySchema: Map<string, { name: string, sql: string, tables: Map<string, any> }>, byName: Map<string, any[]> } }} SqlCatalogView
    */
 
   /** The catalog with lookups by schema and table name (lower-cased), `main` first as the host lists it. @param {any} catalog */
@@ -3268,11 +3268,13 @@
       if (!byName.has(nameKey)) { byName.set(nameKey, []); }
       byName.get(nameKey).push(table);
     }
-    return { tables, functions: list(catalog.functions), tableFunctions: list(catalog.tableFunctions), keywords: list(catalog.keywords), index: { bySchema, byName } };
+    return { tables, functions: list(catalog.functions), tableFunctions: list(catalog.tableFunctions), keywords: list(catalog.keywords), truncated: !!catalog.truncated, index: { bySchema, byName } };
   }
 
   /** What is offered when the host has not (or cannot) tell the names: the static keyword list. */
   const FALLBACK_CATALOG = viewOfCatalog({ tables: [], functions: [], tableFunctions: [], keywords: Array.from(SQL_KEYWORDS) });
+  /** After the host failed to give the catalog, how long before the popup asks again (not once per keystroke). */
+  const CATALOG_RETRY_MS = 5000;
 
   /**
    * How well `label` matches the typed text `p` (lower-cased): 0 starts with it, 1 has it at the start of
@@ -3900,9 +3902,11 @@
   const completion = {
     /** The host's catalog, once it has answered. @type {SqlCatalogView | undefined} */
     catalog: undefined,
-    /** The host could not give it (shown in the popup; asked again the next time the popup opens). @type {string | undefined} */
+    /** The host could not give it (shown in the popup; asked again by the first popup after `retryAt`). @type {string | undefined} */
     catalogError: undefined,
     requested: false,
+    /** Until when (a `Date.now()`) a failed request is not repeated. */
+    retryAt: 0,
     seqCounter: 0,
     /** The `get-catalog` seq in flight; a reply with another number is not applied. @type {number | undefined} */
     pendingSeq: undefined,
@@ -3924,11 +3928,14 @@
     completion.catalog = undefined;
     completion.catalogError = undefined;
     completion.requested = false;
+    completion.retryAt = 0;
     completion.pendingSeq = undefined;
   }
 
   function ensureCatalog() {
     if (completion.catalog || completion.requested) { return; }
+    // A host that just failed (a file DuckDB cannot read) is not asked again for every keystroke.
+    if (completion.catalogError !== undefined && Date.now() < completion.retryAt) { return; }
     completion.requested = true;
     completion.catalogError = undefined;
     completion.pendingSeq = ++completion.seqCounter;
@@ -3943,7 +3950,8 @@
       completion.catalog = viewOfCatalog(payload.catalog);
       completion.catalogError = undefined;
     } else {
-      completion.requested = false; // the next opening asks again
+      completion.requested = false;
+      completion.retryAt = Date.now() + CATALOG_RETRY_MS;
       completion.catalogError = typeof payload.error === 'string' && payload.error !== '' ? payload.error : 'unavailable';
     }
     if (completion.open) { refreshCompletion(false); }
@@ -4046,7 +4054,10 @@
       option.addEventListener('click', () => acceptSuggestion(i));
       list.appendChild(option);
     });
-    const note = loading ? 'Loading names…' : completion.catalogError ? 'Table and column names are not available' : '';
+    const truncated = !!completion.catalog && completion.catalog.truncated;
+    const note = loading
+      ? 'Loading names…'
+      : completion.catalogError ? 'Table and column names are not available' : truncated ? 'Some columns are not listed (too many)' : '';
     if (note !== '') {
       const status = el('li', { class: 'query-suggest-status', role: 'presentation' });
       status.textContent = note;
@@ -4322,14 +4333,14 @@
       positionSuggest();
     });
     input.addEventListener('keydown', (event) => {
-      // Keys while an IME composition is open belong to the IME.
-      if (event.isComposing) { return; }
       if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
         closeSuggest();
         event.preventDefault();
         runQuery(input.value);
         return;
       }
+      // The other keys, while an IME composition is open, belong to the IME.
+      if (event.isComposing) { return; }
       handleSuggestKey(event);
     });
     // The caret moved by mouse, or focus left: what was offered is about somewhere else.

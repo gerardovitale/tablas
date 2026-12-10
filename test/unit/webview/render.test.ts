@@ -5964,18 +5964,74 @@ describe('webview main.js sql completion', () => {
       assert.deepStrictEqual(labels(dom).slice(0, 1), ['orders']);
     });
 
-    it('says the names are not available when the host cannot tell them, and asks again next time', () => {
+    it('says the names are not available when the host cannot tell them', () => {
       const { dom, postedMessages } = openBox();
       typed(dom, 'sel');
       replyCatalog(dom, postedMessages, { error: 'engine failed' });
       assert.strictEqual(statusLine(dom), 'Table and column names are not available');
       assert.strictEqual(doc(dom).querySelector<HTMLElement>('.query-suggest-status')!.title, 'engine failed');
       assert.deepStrictEqual(labels(dom).slice(0, 1), ['select'], 'the keywords are still offered');
-      key(dom, input(dom), 'Escape');
-      typed(dom, 'sele');
-      assert.strictEqual(requests(postedMessages).length, 2);
-      replyCatalog(dom, postedMessages);
-      assert.strictEqual(statusLine(dom), undefined);
+    });
+
+    describe('when the host keeps failing', () => {
+      const realNow = Date.now;
+      let now = 1_000_000;
+      beforeEach(() => { now = 1_000_000; Date.now = () => now; });
+      afterEach(() => { Date.now = realNow; });
+
+      /** Types `text` a character at a time after `prefix`, answering every request with an error. */
+      function typeAndFail(dom: JSDOM, posted: unknown[], prefix: string, text: string) {
+        let typedSoFar = prefix;
+        for (const ch of text) {
+          typedSoFar += ch;
+          typed(dom, typedSoFar);
+          const last = requests(posted).at(-1);
+          if (last && !failed.has(last.seq)) {
+            failed.add(last.seq);
+            dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data: { type: 'catalog-data', payload: { seq: last.seq, error: 'Could not read the file' } } }));
+          }
+        }
+      }
+      const failed = new Set<number>();
+      beforeEach(() => failed.clear());
+
+      it('asks once, not for every keystroke, even where nothing static can be offered', () => {
+        const { dom, postedMessages } = openBox();
+        typeAndFail(dom, postedMessages, 'select * from ', 'sales');
+        assert.strictEqual(requests(postedMessages).length, 1);
+        assert.strictEqual(statusLine(dom), undefined, 'nothing to flash: no "Loading names…" while it is not asking');
+      });
+
+      it('asks again once the wait is over, the next time the popup opens', () => {
+        const { dom, postedMessages } = openBox();
+        typeAndFail(dom, postedMessages, 'select * from ', 'sa');
+        assert.strictEqual(requests(postedMessages).length, 1);
+        now += 4999;
+        typed(dom, 'select * from sal');
+        assert.strictEqual(requests(postedMessages).length, 1);
+        now += 2;
+        typed(dom, 'select * from sale');
+        assert.strictEqual(requests(postedMessages).length, 2);
+        assert.strictEqual(statusLine(dom), 'Loading names…');
+        replyCatalog(dom, postedMessages);
+        assert.strictEqual(statusLine(dom), undefined);
+      });
+
+      it('asks again at once after a reload, which may have fixed the file', () => {
+        const { dom, postedMessages } = openBox();
+        typeAndFail(dom, postedMessages, 'select * from ', 'sa');
+        sendDuckdbData(dom, duckdbPayload({ reload: { at: '2026-11-19T10:00:00.000Z', previousRowCount: 1 } }));
+        doc(dom).querySelector<HTMLButtonElement>('.sql-toggle')!.click();
+        typed(dom, 'select * from sal');
+        assert.strictEqual(requests(postedMessages).length, 2);
+      });
+
+      it('keeps offering the keywords meanwhile, saying the names are not available', () => {
+        const { dom, postedMessages } = openBox();
+        typeAndFail(dom, postedMessages, '', 'sel');
+        assert.deepStrictEqual(labels(dom).slice(0, 1), ['select']);
+        assert.strictEqual(statusLine(dom), 'Table and column names are not available');
+      });
     });
   });
 
@@ -6821,6 +6877,30 @@ describe('webview main.js sql completion', () => {
       }
       assert.ok(true);
     });
+  });
+
+  describe('a catalog that was cut short', () => {
+    it('says some columns are not listed, while still offering what it has', () => {
+      const { dom, postedMessages } = openBox();
+      typed(dom, 'select * from ord');
+      replyCatalog(dom, postedMessages, { catalog: { ...catalog, truncated: true } });
+      assert.deepStrictEqual(labels(dom).slice(0, 1), ['orders']);
+      assert.strictEqual(statusLine(dom), 'Some columns are not listed (too many)');
+    });
+
+    it('says nothing when it is whole', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      assert.strictEqual(statusLine(dom), undefined);
+    });
+  });
+
+  it('runs the query on Cmd/Ctrl+Enter even while a composition is open, as the box always did', () => {
+    const { dom, postedMessages } = ready();
+    input(dom).value = 'select 1';
+    const event = key(dom, input(dom), 'Enter', { ctrlKey: true, isComposing: true });
+    assert.strictEqual(event.defaultPrevented, true);
+    assert.strictEqual((postedMessages.at(-1) as { type: string }).type, 'run-query');
   });
 
   describe('untrusted names', () => {
