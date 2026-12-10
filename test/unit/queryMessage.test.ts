@@ -1,11 +1,15 @@
 import * as assert from 'assert';
 import {
+  catalogDataMessage,
   isCancelQueryMessage,
   isCloseResultMessage,
+  isGetCatalogMessage,
   isRunQueryMessage,
   queryDataMessage,
   queryPayload,
+  routeQueryMessage,
   QUERY_CANCELLED_MESSAGE,
+  type QueryHandlers,
   type RunQueryMessage,
 } from '../../src/queryMessage';
 
@@ -116,6 +120,59 @@ describe('queryMessage', () => {
     assert.deepStrictEqual(queryDataMessage({ seq: 1, error: 'x' }), {
       type: 'query-data',
       payload: { seq: 1, error: 'x' },
+    });
+  });
+
+  describe('isGetCatalogMessage', () => {
+    it('accepts a non-negative integer seq', () => {
+      assert.strictEqual(isGetCatalogMessage({ type: 'get-catalog', seq: 0 }), true);
+      assert.strictEqual(isGetCatalogMessage({ type: 'get-catalog', seq: 7 }), true);
+    });
+
+    it('rejects anything else', () => {
+      for (const bad of [undefined, null, 'get-catalog', { type: 'run-query', seq: 1 }, { type: 'get-catalog' },
+        { type: 'get-catalog', seq: -1 }, { type: 'get-catalog', seq: 1.5 }, { type: 'get-catalog', seq: '1' }]) {
+        assert.strictEqual(isGetCatalogMessage(bad), false, JSON.stringify(bad));
+      }
+    });
+  });
+
+  it('catalogDataMessage wraps a payload for the webview', () => {
+    assert.deepStrictEqual(catalogDataMessage({ seq: 2, error: 'x' }), {
+      type: 'catalog-data',
+      payload: { seq: 2, error: 'x' },
+    });
+  });
+
+  describe('routeQueryMessage', () => {
+    function recorder() {
+      const calls: string[] = [];
+      const handlers: QueryHandlers = {
+        run: async (m) => { calls.push(`run ${m.seq}`); return { seq: m.seq, error: 'e' }; },
+        cancel: (seq) => { calls.push(`cancel ${seq}`); },
+        close: async (seq) => { calls.push(`close ${seq}`); },
+        catalog: async (m) => { calls.push(`catalog ${m.seq}`); return { seq: m.seq, error: 'c' }; },
+      };
+      const posted: unknown[] = [];
+      return { calls, handlers, posted, post: (reply: unknown) => { posted.push(reply); } };
+    }
+
+    it('answers get-catalog with a catalog-data message echoing its seq', async () => {
+      const r = recorder();
+      await routeQueryMessage({ type: 'get-catalog', seq: 5 }, r.handlers, r.post);
+      assert.deepStrictEqual(r.calls, ['catalog 5']);
+      assert.deepStrictEqual(r.posted, [{ type: 'catalog-data', payload: { seq: 5, error: 'c' } }]);
+    });
+
+    it('still routes the other messages, and ignores what it does not know', async () => {
+      const r = recorder();
+      await routeQueryMessage({ type: 'run-query', seq: 1, sql: 'select 1' }, r.handlers, r.post);
+      await routeQueryMessage({ type: 'cancel-query', seq: 2 }, r.handlers, r.post);
+      await routeQueryMessage({ type: 'close-result', seq: 3 }, r.handlers, r.post);
+      await routeQueryMessage({ type: 'get-catalog', seq: -1 }, r.handlers, r.post);
+      await routeQueryMessage({ type: 'nope' }, r.handlers, r.post);
+      assert.deepStrictEqual(r.calls, ['run 1', 'cancel 2', 'close 3']);
+      assert.deepStrictEqual(r.posted, [{ type: 'query-data', payload: { seq: 1, error: 'e' } }]);
     });
   });
 });

@@ -91,17 +91,6 @@ The host does `COUNT(*)`, a `maxRows` read and the dbt descriptions for the sele
 
 `COPY .. TO` is refused on purpose (see CLAUDE.md, "SQL box"). A result export (CSV) would be its own button: host-side write to a path the user picks in a save dialog, never from SQL text.
 
-### Q-3 · Nothing is offered while typing a query · P3 · L
-
-Highlighting shipped (see CLAUDE.md, "SQL highlighting and theme colours"). Still missing: completion of table names (schema-qualified, quoted when needed), column names (after `alias.` / `table.` and in the statement's tables), keywords and functions, as a popup that follows the caret. Needs a host `get-catalog` request (columns of every table, `duckdb_functions()`), memoized per handle and dropped on a reload swap.
-
-Plan (next session can start here):
-- **Protocol:** `{type:'get-catalog'}` → `{type:'catalog-data', payload:{tables:[{name,schema,table,columns:[{name,type}]}], keywords, functions}}` in `src/queryMessage.ts` (guards + unit tests). Request once when SQL mode opens.
-- **Host:** build in `duckdbParser.ts` under `runExclusive`: `information_schema.columns` for the file's own catalog with the same filter as `listDuckdbTables`, plus `duckdb_keywords()` and `SELECT DISTINCT function_name FROM duckdb_functions()`. Memoize per handle like `tableRefs`; a reload swap gets a new handle, so it drops by itself.
-- **Context (webview, inside `main.js`):** after `FROM`/`JOIN`/`INTO` → tables; after `schema.` → that schema's tables; after `alias.`/`table.` → columns (resolve aliases from `FROM x [AS] a` with a light scan); otherwise columns of the statement's tables + keywords + functions (a function inserts `name(`). Prefix match then fuzzy, case-insensitive, keywords inserted upper-case.
-- **Popup:** reuse the table picker's listbox pattern (`renderTableSelector`, `appendHighlighted`): `role=listbox`, `aria-activedescendant` on the textarea, positioned at the caret by measuring a mirror span in `.query-highlight`. Ctrl+Space opens, typing filters, ↑/↓/Tab/Enter accept, Esc closes; Enter without a popup stays a newline, Cmd+Enter still runs.
-- **Tests:** completion context (FROM/JOIN/`alias.`/`schema.`), popup keyboard, catalog guards, catalog SQL against `schemas.duckdb`. Delete this item when it ships.
-
 ### Q-5 · Table ids can collide when a `main` table name contains a dot · P3 · S
 
 `TableRef.name` for a table outside `main` is `schema.table`, so a `main` table `"a.b"` and table `b` in schema `a` get the same id, and the picker, reads, stats and filters resolve both to the last one listed (silent wrong data). Same for a schema name with a dot. Acceptance: an unambiguous id for non-`main` refs (or qualify the `main` one on a duplicate), with a fixture holding both.
@@ -139,6 +128,15 @@ The statement splitter/classifier in the SQL path strips comments with a regex t
 ### Q-19 · A Windows-1252 CSV is queried from a copy, not in place · P3 · S
 
 DuckDB's `read_csv(encoding = 'latin-1')` refuses the whole file ("File is not latin-1 encoded") at the first byte in 0x80-0x9F (`€`, curly quotes, dashes), so since 0.3.0 `openFileSqlEngine` reads such a file whole, decodes it with `decodeWindows1252` and queries a UTF-8 copy in its private folder (`copyBytesFor`, as UTF-16 BE already did). Two costs that the in-place read of a UTF-8 file does not have: the SQL box does not see the file change on disk until the engine is reopened (the table view's stats and filters re-read it), and a large file is held in memory a second time while the copy is written. Acceptance: decide whether either matters in practice. Options: re-copy when the file's size/mtime changed before a query (`fileStamp`-style), keep reading in place with `latin-1` when the file has no byte in 0x80-0x9F (needs a scan), or stream the transcode instead of `readFileSync`. Recheck on each engine bump whether DuckDB's `latin-1` has started accepting Windows-1252 (or gained a `windows-1252`/`cp1252` encoding without an extension `INSTALL`): then drop the copy.
+
+### Q-20 · Completion cannot see columns that only DuckDB can work out · P3 · M
+
+The completion popup reads the columns of CTEs and subqueries from the query text alone: an explicit column list, `AS` and implicit aliases, plain and qualified columns, and `*` / `t.*` (with `EXCLUDE`; `REPLACE` keeps the names). It offers nothing for:
+- a table function's columns (`FROM read_csv('f.csv') t`, then `t.`) or a `VALUES` list without a column list;
+- a select item with no alias that is an expression (DuckDB names it after the expression's text), and `COLUMNS(..)`;
+- `* RENAME (..)`, `PIVOT` / `UNPIVOT` output, and the columns of an `UNNEST` or a `LATERAL` join.
+
+Acceptance: decide whether a host request may bind a fragment to learn its columns (for example `DESCRIBE <fragment>` under `runExclusive`, with a short timeout, debounced, and only for a fragment the statement guard accepts). Binding can sniff or fetch, and a refused `EXPORT DATABASE '<dir>'` still creates its folder while binding (Q-6), so read-only binding may need Q-6 first. If it is allowed, the columns it returns appear in the popup like the others, with tests against fixtures. Otherwise say in `CLAUDE.md` that the text scan is the whole story and close this.
 
 ### Q-16 follow-ups: SQL for SQLite and XLSX · P3 · M
 

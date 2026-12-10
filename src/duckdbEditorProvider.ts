@@ -31,10 +31,13 @@ import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsM
 import {
   QUERY_UNAVAILABLE_MESSAGE,
   queryPayload,
+  type CatalogPayload,
+  type GetCatalogMessage,
   type QueryPayload,
   routeQueryMessage,
   type RunQueryMessage,
 } from './queryMessage';
+import { catalogPayload } from './sqlCatalog';
 import { emptyMultiTableData, errorMessage, type MultiTableData, type MultiTableParseOutcome } from './tableData';
 import { ReloadRunner, ReloadScheduler, retryReload } from './reloadScheduler';
 import { columnDescriptionsFor, findTableRef, type TableTarget } from './dbt';
@@ -503,6 +506,7 @@ export class DuckdbEditorProvider
             run: (run) => this.handleRunQuery(document, run),
             cancel: (seq) => this.handleCancelQuery(document, seq),
             close: (seq) => this.handleCloseResult(document, seq),
+            catalog: (request) => this.handleGetCatalog(document, request),
           },
           post
         );
@@ -933,6 +937,15 @@ export class DuckdbEditorProvider
     if (document.handle) {
       await duckdbDropResult(document.handle, seq);
     }
+  }
+
+  /**
+   * The SQL box's completion catalog (tables with their columns, functions, keywords) of the open
+   * database, cached per handle, so a reload's new handle gets a fresh one. Answers the error text
+   * when the file is not open. Public so an integration test can call it without a webview.
+   */
+  public handleGetCatalog(document: DuckdbDocument, message: GetCatalogMessage): Promise<CatalogPayload> {
+    return catalogPayload(message, document.handle, QUERY_UNAVAILABLE_MESSAGE);
   }
 
   /**

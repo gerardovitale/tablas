@@ -177,6 +177,87 @@ describe('QuerySession', () => {
     });
   });
 
+  describe('the completion catalog', () => {
+    const request = (seq: number) => ({ type: 'get-catalog' as const, seq });
+
+    it('opens the engine on the first request, and lists the file\'s view with its columns', async () => {
+      let opened = 0;
+      const s = session(() => opened++);
+      try {
+        assert.strictEqual(opened, 0);
+        const payload = await s.catalog(request(3));
+        assert.strictEqual(opened, 1);
+        assert.strictEqual(payload.seq, 3);
+        assert.strictEqual(payload.error, undefined);
+        const table = payload.catalog!.tables[0];
+        assert.deepStrictEqual([table.schema, table.name, table.type], ['main', 'filter', 'view']);
+        assert.deepStrictEqual(table.columns.map((c) => c.name), ['id', 'name', 'city', 'qty', 'price', 'day', 'd', 'ts']);
+        assert.ok(payload.catalog!.functions.includes('sum') && payload.catalog!.keywords.includes('select'));
+        await s.runQuery(run(1, 'select 1'), 10);
+        assert.strictEqual(opened, 1, 'the query uses the same engine');
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('is the same catalog on the next request, without a query running first', async () => {
+      const s = session();
+      try {
+        const first = await s.catalog(request(1));
+        const second = await s.catalog(request(2));
+        assert.strictEqual(second.seq, 2);
+        assert.strictEqual(second.catalog, first.catalog);
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('leaves a query result\'s table out', async () => {
+      const s = session();
+      try {
+        await s.runQuery(run(4, 'select * from filter'), 10);
+        const { catalog } = await s.catalog(request(5));
+        assert.deepStrictEqual(catalog!.tables.map((t) => t.name), ['filter']);
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('answers the error text when the file cannot be opened, and asks the opener again next time', async () => {
+      let attempts = 0;
+      const s = new QuerySession(async (): Promise<DuckdbHandle | FileSqlError> => {
+        attempts++;
+        return attempts === 1 ? { error: 'Could not read the file' } : openFileSqlEngine({ format: 'csv', fileName: 'filter.csv', fsPath: csv });
+      });
+      try {
+        assert.deepStrictEqual(await s.catalog(request(1)), { seq: 1, error: 'Could not read the file' });
+        assert.ok((await s.catalog(request(2))).catalog);
+        assert.strictEqual(attempts, 2);
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('answers the error text when the opener throws', async () => {
+      const s = new QuerySession(async () => {
+        throw new Error('boom');
+      });
+      try {
+        assert.deepStrictEqual(await s.catalog(request(1)), { seq: 1, error: 'boom' });
+      } finally {
+        s.dispose();
+      }
+    });
+
+    it('never opens an engine after it was disposed', async () => {
+      let opened = 0;
+      const s = session(() => opened++);
+      s.dispose();
+      assert.deepStrictEqual(await s.catalog(request(1)), { seq: 1, error: 'The editor was closed.' });
+      assert.strictEqual(opened, 0);
+    });
+  });
+
   describe('cancelling', () => {
     const SLOW = 'select count(*) from range(100000000000) a, range(1000) b';
 

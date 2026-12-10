@@ -5807,3 +5807,1037 @@ describe('webview main.js in-table find', () => {
     });
   });
 });
+
+describe('webview main.js sql completion', () => {
+  afterEach(closeWebviews);
+
+  const doc = (dom: JSDOM) => dom.window.document;
+  const input = (dom: JSDOM) => doc(dom).querySelector<HTMLTextAreaElement>('.query-input')!;
+  const popup = (dom: JSDOM) => doc(dom).querySelector<HTMLElement>('.query-suggest')!;
+  const options = (dom: JSDOM) => Array.from(doc(dom).querySelectorAll<HTMLElement>('.query-suggest-option'));
+  const labels = (dom: JSDOM) => options(dom).map((o) => o.querySelector('.suggest-name')!.textContent);
+  const activeLabel = (dom: JSDOM) => doc(dom).querySelector('.query-suggest-option.active .suggest-name')?.textContent;
+  const statusLine = (dom: JSDOM) => doc(dom).querySelector('.query-suggest-status')?.textContent;
+  const isOpen = (dom: JSDOM) => !popup(dom).hidden;
+  const requests = (posted: unknown[]) =>
+    posted.filter((m) => (m as { type: string }).type === 'get-catalog') as Array<{ type: string; seq: number }>;
+
+  const col = (name: string, type: string, sql = name) => ({ name, type, sql });
+  const catalog = {
+    tables: [
+      { schema: 'main', name: 'orders', type: 'table', schemaSql: 'main', sql: 'orders', columns: [col('id', 'INTEGER'), col('customer_id', 'INTEGER'), col('total', 'DOUBLE')] },
+      { schema: 'main', name: 'customers', type: 'table', schemaSql: 'main', sql: 'customers', columns: [col('id', 'INTEGER'), col('name', 'VARCHAR'), col('select', 'VARCHAR', '"select"')] },
+      { schema: 'main', name: 'v_orders', type: 'view', schemaSql: 'main', sql: 'v_orders', columns: [col('id', 'INTEGER'), col('total', 'DOUBLE')] },
+      { schema: 'main_staging', name: 'stg_events', type: 'table', schemaSql: 'main_staging', sql: 'stg_events', columns: [col('id', 'INTEGER'), col('kind', 'VARCHAR')] },
+      { schema: 'my schema', name: 'odd "name"', type: 'table', schemaSql: '"my schema"', sql: '"odd ""name"""', columns: [col('v', 'INTEGER')] },
+    ],
+    functions: ['count', 'sum', 'lower', 'date_trunc', 'range'],
+    tableFunctions: ['read_csv', 'range'],
+    keywords: ['select', 'from', 'where', 'join', 'group', 'order', 'by', 'limit', 'with', 'as', 'on', 'and', 'or', 'recursive', 'union'],
+  };
+
+  const key = (dom: JSDOM, target: EventTarget, k: string, init: KeyboardEventInit = {}) => {
+    const event = new dom.window.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(event);
+    return event;
+  };
+  const ctrlSpace = (dom: JSDOM) => key(dom, input(dom), ' ', { ctrlKey: true });
+  /** The user types the last character of `text` (caret at `caret`, the end by default). */
+  const typed = (dom: JSDOM, text: string, caret = text.length) => {
+    input(dom).value = text;
+    input(dom).setSelectionRange(caret, caret);
+    input(dom).dispatchEvent(
+      new dom.window.InputEvent('input', { bubbles: true, inputType: 'insertText', data: text[caret - 1] })
+    );
+  };
+  const inputOf = (dom: JSDOM, inputType: string, extra: InputEventInit = {}) =>
+    input(dom).dispatchEvent(new dom.window.InputEvent('input', { bubbles: true, inputType, ...extra }));
+  const replyCatalog = (dom: JSDOM, posted: unknown[], payload: Record<string, unknown> = { catalog }) =>
+    dom.window.dispatchEvent(
+      new dom.window.MessageEvent('message', {
+        data: { type: 'catalog-data', payload: { seq: requests(posted).at(-1)!.seq, ...payload } },
+      })
+    );
+
+  const duckdbPayload = (extra: Partial<MultiTableData> = {}): MultiTableParseOutcome => ({
+    success: true,
+    errors: [],
+    data: {
+      tables: [{ name: 'a', type: 'table' }],
+      selectedTable: 'a',
+      data: { headers: ['id'], rows: [['1']], rowCount: 1, columnCount: 1 },
+      capabilities: { refresh: true, query: true },
+      querySuggestion: '',
+      ...extra,
+    },
+  });
+
+  /** The page with the SQL box open and no catalog asked for yet. */
+  function openBox() {
+    const loaded = loadWebview(undefined, null);
+    sendDuckdbData(loaded.dom, duckdbPayload());
+    doc(loaded.dom).querySelector<HTMLButtonElement>('.sql-toggle')!.click();
+    return loaded;
+  }
+  /** The page with the catalog already answered. */
+  function ready() {
+    const loaded = openBox();
+    typed(loaded.dom, 's');
+    replyCatalog(loaded.dom, loaded.postedMessages);
+    key(loaded.dom, input(loaded.dom), 'Escape');
+    return loaded;
+  }
+  /** Puts the caret where `|` is in `marked`, presses Ctrl+Space and returns what the popup lists. */
+  function labelsAt(dom: JSDOM, marked: string): Array<string | null> {
+    const caret = marked.indexOf('|');
+    input(dom).value = marked.slice(0, caret) + marked.slice(caret + 1);
+    input(dom).setSelectionRange(caret, caret);
+    ctrlSpace(dom);
+    return labels(dom);
+  }
+
+  describe('asking the host', () => {
+    it('does not ask for the catalog until the popup first wants it, then asks once', () => {
+      const { dom, postedMessages } = openBox();
+      assert.strictEqual(requests(postedMessages).length, 0, 'opening the box asks for nothing');
+      typed(dom, 's');
+      assert.strictEqual(requests(postedMessages).length, 1);
+      assert.ok(Number.isSafeInteger(requests(postedMessages)[0].seq));
+      typed(dom, 'se');
+      key(dom, input(dom), 'Escape');
+      typed(dom, 'sel');
+      assert.strictEqual(requests(postedMessages).length, 1, 'still waiting for the first answer');
+    });
+
+    it('does not ask when nothing would be offered (inside a string)', () => {
+      const { dom, postedMessages } = openBox();
+      typed(dom, "select 'ab");
+      assert.strictEqual(requests(postedMessages).length, 0);
+      assert.strictEqual(isOpen(dom), false);
+    });
+
+    it('offers the keywords and says it is loading until the answer comes, then offers the names', () => {
+      const { dom, postedMessages } = openBox();
+      typed(dom, 'select * from ord');
+      assert.strictEqual(statusLine(dom), 'Loading names…');
+      assert.deepStrictEqual(options(dom), [], 'nothing to offer yet for a table name');
+      assert.strictEqual(isOpen(dom), true);
+      replyCatalog(dom, postedMessages);
+      assert.deepStrictEqual(labels(dom).slice(0, 2), ['orders', 'v_orders']);
+      assert.strictEqual(statusLine(dom), undefined);
+    });
+
+    it('offers the static keywords while loading', () => {
+      const { dom } = openBox();
+      typed(dom, 'sel');
+      assert.deepStrictEqual(labels(dom).slice(0, 1), ['select']);
+      assert.strictEqual(statusLine(dom), 'Loading names…');
+    });
+
+    it('drops an answer that is not to the newest request', () => {
+      const { dom, postedMessages } = openBox();
+      typed(dom, 'select * from ord');
+      dom.window.dispatchEvent(
+        new dom.window.MessageEvent('message', { data: { type: 'catalog-data', payload: { seq: 999, catalog } } })
+      );
+      assert.strictEqual(statusLine(dom), 'Loading names…');
+      replyCatalog(dom, postedMessages);
+      assert.strictEqual(statusLine(dom), undefined);
+    });
+
+    it('asks again after a reload swapped the database', () => {
+      const { dom, postedMessages } = ready();
+      assert.strictEqual(requests(postedMessages).length, 1);
+      sendDuckdbData(dom, duckdbPayload({ reload: { at: '2026-11-19T10:00:00.000Z', previousRowCount: 1 } }));
+      assert.strictEqual(isOpen(dom), false);
+      typed(dom, 'select * from ord');
+      assert.strictEqual(requests(postedMessages).length, 2);
+      assert.strictEqual(statusLine(dom), 'Loading names…');
+    });
+
+    it('keeps the catalog through a table pick (the same database)', () => {
+      const { dom, postedMessages } = ready();
+      sendDuckdbData(dom, duckdbPayload());
+      doc(dom).querySelector<HTMLButtonElement>('.sql-toggle')!.click();
+      typed(dom, 'select * from ord');
+      assert.strictEqual(requests(postedMessages).length, 1);
+      assert.deepStrictEqual(labels(dom).slice(0, 1), ['orders']);
+    });
+
+    it('says the names are not available when the host cannot tell them, and asks again next time', () => {
+      const { dom, postedMessages } = openBox();
+      typed(dom, 'sel');
+      replyCatalog(dom, postedMessages, { error: 'engine failed' });
+      assert.strictEqual(statusLine(dom), 'Table and column names are not available');
+      assert.strictEqual(doc(dom).querySelector<HTMLElement>('.query-suggest-status')!.title, 'engine failed');
+      assert.deepStrictEqual(labels(dom).slice(0, 1), ['select'], 'the keywords are still offered');
+      key(dom, input(dom), 'Escape');
+      typed(dom, 'sele');
+      assert.strictEqual(requests(postedMessages).length, 2);
+      replyCatalog(dom, postedMessages);
+      assert.strictEqual(statusLine(dom), undefined);
+    });
+  });
+
+  describe('what is offered where', () => {
+    it('offers tables, views and schemas after FROM, qualified when not in main', () => {
+      const { dom } = ready();
+      const names = labelsAt(dom, 'select * from |');
+      assert.deepStrictEqual(names, [
+        'orders', 'customers', 'v_orders', 'main_staging.stg_events', 'my schema.odd "name"',
+        'main', 'main_staging', 'my schema',
+        'read_csv', 'range',
+      ]);
+      const kinds = options(dom).map((o) => o.querySelector('.suggest-kind')!.textContent);
+      assert.deepStrictEqual(kinds.slice(0, 5), ['table', 'table', 'view', 'table', 'table']);
+      assert.strictEqual(options(dom)[3].querySelector('.suggest-detail'), null, 'the name already says its schema');
+      assert.strictEqual(options(dom)[0].querySelector('.suggest-detail'), null, 'nothing to say about a main table');
+    });
+
+    it('offers tables after JOIN, and after the comma of a FROM list', () => {
+      const { dom } = ready();
+      assert.strictEqual(labelsAt(dom, 'select * from orders o join |')[0], 'orders');
+      assert.strictEqual(labelsAt(dom, 'select * from orders o left outer join |')[0], 'orders');
+      assert.strictEqual(labelsAt(dom, 'select * from orders o, |')[0], 'orders');
+      assert.strictEqual(labelsAt(dom, 'select * from orders o, customers c, |')[0], 'orders');
+    });
+
+    it('is not a table position after a comma of the select list, or inside EXTRACT(.. FROM ..)', () => {
+      const { dom } = ready();
+      assert.strictEqual(labelsAt(dom, 'select id, | from orders')[0], 'id');
+      const afterFrom = labelsAt(dom, 'select extract(year from |) from orders');
+      assert.ok(afterFrom.includes('id') && !afterFrom.includes('customers'), JSON.stringify(afterFrom));
+    });
+
+    it('offers a schema\'s tables after "schema.", with the quoting its names need', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(labelsAt(dom, 'select * from main_staging.|'), ['stg_events']);
+      assert.deepStrictEqual(labelsAt(dom, 'select * from "my schema".|'), ['odd "name"']);
+      assert.deepStrictEqual(labelsAt(dom, 'select * from MAIN.|'), ['orders', 'customers', 'v_orders']);
+    });
+
+    it('offers the columns of the table an alias, a bare table name or a qualified name stands for', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(labelsAt(dom, 'select o.| from orders o join customers c on o.customer_id = c.id'), ['id', 'customer_id', 'total']);
+      assert.deepStrictEqual(labelsAt(dom, 'select c.| from orders as o join customers as c on 1 = 1'), ['id', 'name', 'select']);
+      assert.deepStrictEqual(labelsAt(dom, 'select orders.| from orders'), ['id', 'customer_id', 'total']);
+      assert.deepStrictEqual(labelsAt(dom, 'select main.orders.| from main.orders'), ['id', 'customer_id', 'total']);
+      assert.deepStrictEqual(labelsAt(dom, 'select "my schema"."odd ""name""".| from x'), ['v']);
+    });
+
+    it('offers the columns of a table that is not in the query yet', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(labelsAt(dom, 'select orders.| '), ['id', 'customer_id', 'total']);
+    });
+
+    it('offers nothing after a qualifier that names nothing', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(labelsAt(dom, 'select nope.| from orders'), []);
+      assert.strictEqual(isOpen(dom), false);
+    });
+
+    it('offers, in a select list, the columns of the FROM tables (even after the caret), then functions, then keywords', () => {
+      const { dom } = ready();
+      const names = labelsAt(dom, 'select | from orders o');
+      assert.deepStrictEqual(names.slice(0, 3), ['id', 'customer_id', 'total']);
+      assert.ok(names.indexOf('count') > names.indexOf('total'), 'functions after columns');
+      assert.ok(names.indexOf('select') > names.indexOf('count'), 'keywords after functions');
+      assert.strictEqual(options(dom)[0].querySelector('.suggest-detail')!.textContent, 'o · INTEGER');
+    });
+
+    it('also offers the columns of every table of a join, saying which table each is from', () => {
+      const { dom } = ready();
+      labelsAt(dom, 'select | from orders o join customers c on 1 = 1');
+      const details = options(dom).filter((o) => o.querySelector('.suggest-name')!.textContent === 'id')
+        .map((o) => o.querySelector('.suggest-detail')!.textContent);
+      assert.deepStrictEqual(details, ['o · INTEGER', 'c · INTEGER']);
+    });
+
+    it('offers columns after WHERE, AND, ON and in ORDER BY too', () => {
+      const { dom } = ready();
+      for (const marked of [
+        'select * from orders where |', 'select * from orders where id = 1 and |',
+        'select * from orders o join customers c on |', 'select * from orders order by |', 'select * from orders group by id, |',
+      ]) {
+        assert.ok(labelsAt(dom, marked).includes('total'), marked);
+      }
+    });
+
+    it('offers only keywords where a value just ended (an alias or the next clause)', () => {
+      const { dom } = ready();
+      const names = labelsAt(dom, 'select * from orders o |');
+      assert.ok(names.includes('where') && names.includes('join') && names.includes('group'));
+      assert.ok(!names.includes('count') && !names.includes('total'));
+      assert.ok(labelsAt(dom, 'select * from orders where id = 1 |').includes('and'));
+      assert.ok(labelsAt(dom, 'select 1 |').includes('from'));
+    });
+
+    it('offers only keywords at the start of a statement', () => {
+      const { dom } = ready();
+      const names = labelsAt(dom, '|');
+      assert.deepStrictEqual(names.slice(0, 3), ['SELECT', 'FROM', 'WHERE']);
+      assert.ok(!names.includes('count'));
+      assert.ok(labelsAt(dom, 'select 1; |').includes('SELECT'));
+    });
+
+    it('sees only the statement the caret is in', () => {
+      const { dom } = ready();
+      const second = labelsAt(dom, 'select id from orders; select | from customers');
+      assert.ok(second.includes('name') && !second.includes('customer_id') && !second.includes('total'), JSON.stringify(second.slice(0, 8)));
+      const first = labelsAt(dom, 'select | from orders; select id from customers');
+      assert.ok(first.includes('total') && !first.includes('name'));
+    });
+
+    it('offers nothing inside a string, a comment or a number, after AS, or after a closing quote', () => {
+      const { dom } = ready();
+      for (const marked of [
+        "select 'ab|c' from orders", "select 'abc| ", 'select 1 -- fo|', 'select /* x| */ 1', 'select 12| from orders',
+        'select "abc"| from orders', 'select * from orders as |', 'select cast(id as |) from orders', 'select $$ab|$$',
+      ]) {
+        assert.deepStrictEqual(labelsAt(dom, marked), [], marked);
+        assert.strictEqual(isOpen(dom), false, marked);
+      }
+    });
+
+    it('does offer after a comment, a string and a closed block comment', () => {
+      const { dom } = ready();
+      assert.ok(labelsAt(dom, 'select 1 -- note\nfrom |').includes('orders'));
+      assert.ok(labelsAt(dom, "select 'a' = | from orders").includes('id'));
+      assert.ok(labelsAt(dom, 'select /* c */ | from orders').includes('id'));
+    });
+
+    it('offers names for a quoted prefix, and no keywords or functions', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(labelsAt(dom, 'select "cust| from orders'), ['customer_id']);
+      assert.deepStrictEqual(labelsAt(dom, 'select * from "my| '), ['my schema.odd "name"', 'my schema']);
+    });
+  });
+
+  describe('matching and order', () => {
+    it('matches the start of a name, then the start of a word inside it, then anywhere, then in order', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      assert.deepStrictEqual(labels(dom).slice(0, 2), ['orders', 'v_orders']);
+      typed(dom, 'select cid from orders');
+      input(dom).setSelectionRange(10, 10);
+      ctrlSpace(dom);
+      assert.strictEqual(labels(dom)[0], 'customer_id', 'its letters in order');
+    });
+
+    it('ignores case when matching', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(labelsAt(dom, 'select * from ORD|').slice(0, 2), ['orders', 'v_orders']);
+      assert.strictEqual(labelsAt(dom, 'select * from orders where TOT|')[0], 'total');
+    });
+
+    it('marks the typed text in each name', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      assert.strictEqual(options(dom)[0].querySelector('.suggest-name mark')!.textContent, 'ord');
+    });
+
+    it('lists a column before a function before a keyword when they match alike', () => {
+      const { dom, postedMessages } = openBox();
+      typed(dom, 's');
+      replyCatalog(dom, postedMessages, {
+        catalog: {
+          tables: [{ schema: 'main', name: 't', type: 'table', schemaSql: 'main', sql: 't', columns: [col('lim_col', 'INTEGER')] }],
+          functions: ['lim_fn'],
+          tableFunctions: [],
+          keywords: ['limit'],
+        },
+      });
+      assert.deepStrictEqual(labelsAt(dom, 'select lim| from t'), ['lim_col', 'lim_fn', 'limit']);
+    });
+
+    it('lists a better match before a worse one, whatever it is', () => {
+      const { dom } = ready();
+      const names = labelsAt(dom, 'select to| from orders');
+      assert.strictEqual(names[0], 'total');
+    });
+
+    it('lists at most 50, and keeps a table\'s columns in their order when nothing is typed', () => {
+      const { dom } = ready();
+      const names = labelsAt(dom, 'select | from orders');
+      assert.strictEqual(names.length, 23, 'a small catalog is listed whole: 3 columns, 5 functions, 15 keywords');
+      assert.deepStrictEqual(names.slice(0, 3), ['id', 'customer_id', 'total']);
+      const big = { ...catalog, functions: Array.from({ length: 200 }, (_, i) => `f${i}`) };
+      const loaded = openBox();
+      typed(loaded.dom, 's');
+      replyCatalog(loaded.dom, loaded.postedMessages, { catalog: big });
+      assert.strictEqual(labelsAt(loaded.dom, 'select | from orders').length, 50);
+    });
+
+    it('does not list the same name twice', () => {
+      const { dom } = ready();
+      const names = labelsAt(dom, 'select | from orders o join orders p on 1 = 1');
+      const dupes = options(dom).map((o) => `${o.querySelector('.suggest-name')!.textContent}|${o.querySelector('.suggest-detail')?.textContent}`);
+      assert.strictEqual(new Set(dupes).size, dupes.length);
+      assert.ok(names.filter((n) => n === 'total').length === 2, 'one per alias');
+    });
+  });
+
+  describe('the names a query defines', () => {
+    const cols = (dom: JSDOM, marked: string) => {
+      const found = labelsAt(dom, marked);
+      return found;
+    };
+
+    it('offers a CTE\'s name after FROM and JOIN, first, then the others', () => {
+      const { dom } = ready();
+      assert.strictEqual(labelsAt(dom, 'with x as (select 1) select * from |')[0], 'x');
+      assert.deepStrictEqual(
+        labelsAt(dom, 'with a as (select 1), "B c" as (select 2) select * from a join |').slice(0, 3),
+        ['B c', 'a', 'orders']
+      );
+      assert.strictEqual(labelsAt(dom, 'with recursive r as (select 1) select * from |')[0], 'r');
+      assert.strictEqual(labelsAt(dom, 'with x as not materialized (select 1) select * from |')[0], 'x');
+    });
+
+    it('does not offer a CTE after the statement it belongs to', () => {
+      const { dom } = ready();
+      assert.ok(!labelsAt(dom, 'with x as (select 1) select 1; select * from |').includes('x'));
+    });
+
+    it('takes a CTE\'s columns from its column list', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(cols(dom, 'with x(a, "b c") as (select 1, 2) select x.| from x'), ['a', 'b c']);
+    });
+
+    it('takes them from the names the select list gives', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(
+        cols(dom, 'with x as (select id as a, name n, o.total, "Q R", c.* exclude (id, name) from customers c, orders o) select x.| from x'),
+        ['a', 'n', 'total', 'Q R', 'select']
+      );
+    });
+
+    it('writes a column the way it was written in the query', () => {
+      const { dom } = ready();
+      labelsAt(dom, 'with x as (select 1 as "Q R", 2 as plain) select x.| from x');
+      const inserts = options(dom).map((o) => o.querySelector('.suggest-name')!.textContent);
+      assert.deepStrictEqual(inserts, ['Q R', 'plain']);
+      key(dom, input(dom), 'Enter');
+      assert.ok(input(dom).value.includes('x."Q R" from x'), input(dom).value);
+    });
+
+    it('expands * from a table, another CTE and a subquery', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(cols(dom, 'with x as (select * from customers) select x.| from x'), ['id', 'name', 'select']);
+      assert.deepStrictEqual(cols(dom, 'with a as (select id, total from orders), b as (select * from a) select b.| from b'), ['id', 'total']);
+      assert.deepStrictEqual(cols(dom, 'with x as (select * from (select id as k from orders) s) select x.| from x'), ['k']);
+    });
+
+    it('expands t.* for the one table, and leaves out what EXCLUDE names', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(cols(dom, 'with x as (select c.* from customers c, orders o) select x.| from x'), ['id', 'name', 'select']);
+      assert.deepStrictEqual(cols(dom, 'with x as (select * exclude (id, "select") from customers) select x.| from x'), ['name']);
+      assert.deepStrictEqual(cols(dom, 'with x as (select * exclude id from customers) select x.| from x'), ['name', 'select']);
+    });
+
+    it('keeps the names of columns that REPLACE changes, and gives up on RENAME', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(cols(dom, 'with x as (select * replace (id + 1 as id) from orders) select x.| from x'), ['id', 'customer_id', 'total']);
+      assert.deepStrictEqual(cols(dom, 'with x as (select * rename (id as k) from orders) select x.| from x'), []);
+    });
+
+    it('takes the first branch of a UNION, and reads FROM-first and DISTINCT queries', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(cols(dom, 'with x as (select id as first_col from orders union all select id from customers) select x.| from x'), ['first_col']);
+      assert.deepStrictEqual(cols(dom, 'with x as ((select 1 as p) union (select 2 as q)) select x.| from x'), ['p']);
+      assert.deepStrictEqual(cols(dom, 'with x as (from orders) select x.| from x'), ['id', 'customer_id', 'total']);
+      assert.deepStrictEqual(cols(dom, 'with x as (from orders select id) select x.| from x'), ['id']);
+      assert.deepStrictEqual(cols(dom, 'with x as (select distinct on (id) total as t from orders) select x.| from x'), ['t']);
+    });
+
+    it('reads a subquery in FROM by its alias, and its explicit column names', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(cols(dom, 'select s.| from (select id, total as t from orders) s'), ['id', 't']);
+      assert.deepStrictEqual(cols(dom, 'select s.| from (select id, total from orders) as s(k, v)'), ['k', 'v']);
+      assert.deepStrictEqual(cols(dom, 'select s.| from orders as s(k)'), ['k', 'customer_id', 'total']);
+    });
+
+    it('names only the columns whose name the text gives', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(
+        cols(dom, 'select s.| from (select id + 1, count(*), id * 2 as dbl, count(*) c, interval \'1\' day, x::int y, id is null, 2 * 3 from orders) s'),
+        ['dbl', 'c', 'y']
+      );
+      assert.deepStrictEqual(cols(dom, "select s.| from (select 1 as 'one word') s"), ['one word']);
+    });
+
+    it('offers nothing for what only DuckDB could say (table functions, VALUES)', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(cols(dom, "select t.| from read_csv('f.csv') t"), []);
+      assert.deepStrictEqual(cols(dom, 'select t.| from (values (1, 2)) t'), []);
+      assert.deepStrictEqual(cols(dom, 'select t.| from (values (1, 2)) t(a, b)'), ['a', 'b']);
+    });
+
+    it('ends on a CTE that reads itself, however it is spelt', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(cols(dom, 'with t as (select * from t) select t.| from t'), []);
+      assert.deepStrictEqual(cols(dom, 'with recursive t as (select * from t) select t.| from t'), []);
+      assert.deepStrictEqual(cols(dom, 'with recursive t(n) as (select 1 union all select n + 1 from t) select t.| from t'), ['n']);
+      assert.deepStrictEqual(cols(dom, 'with recursive t as (select 1 as n union all select n + 1 from t) select t.| from t'), ['n']);
+      assert.deepStrictEqual(cols(dom, 'with a as (select * from b), b as (select * from a) select a.| from a'), []);
+    });
+
+    it('lets a CTE see the ones before it, not the ones after', () => {
+      const { dom } = ready();
+      const before = labelsAt(dom, 'with a as (select id as aid from orders), b as (select | from a) select 1');
+      assert.strictEqual(before[0], 'aid');
+      assert.strictEqual(options(dom)[0].querySelector('.suggest-detail')!.textContent, 'a · cte');
+      const after = labelsAt(dom, 'with a as (select | from b), b as (select 1 as z) select 1');
+      assert.ok(!after.includes('z'));
+      assert.ok(labelsAt(dom, 'with a as (select 1 as z), b as (select * from |) select 1').includes('a'));
+      assert.ok(!labelsAt(dom, 'with a as (select * from |), b as (select 1) select 1').includes('b'));
+    });
+
+    it('sees the tables of a subquery first, and the outer query\'s too', () => {
+      const { dom } = ready();
+      const names = labelsAt(dom, 'select * from orders o where exists (select | from customers c where c.id = o.customer_id)');
+      assert.deepStrictEqual(names.slice(0, 3), ['id', 'name', 'select']);
+      assert.ok(names.includes('customer_id') && names.includes('total'));
+      assert.strictEqual(options(dom)[0].querySelector('.suggest-detail')!.textContent, 'c · INTEGER');
+      assert.deepStrictEqual(
+        labelsAt(dom, 'select * from (select * from orders o where o.|) s'),
+        ['id', 'customer_id', 'total']
+      );
+    });
+
+    it('reads the table the caret is in when a union has several', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(labelsAt(dom, 'select id from orders union all select k.| from customers k').slice(0, 3), ['id', 'name', 'select']);
+      assert.deepStrictEqual(labelsAt(dom, 'select o.| from orders o union all select id from customers k'), ['id', 'customer_id', 'total']);
+    });
+
+    it('reads names from a statement that is not a SELECT first (EXPLAIN, CREATE VIEW)', () => {
+      const { dom } = ready();
+      assert.deepStrictEqual(labelsAt(dom, 'explain select o.| from orders o'), ['id', 'customer_id', 'total']);
+      assert.deepStrictEqual(labelsAt(dom, 'create view v as with x as (select 1 as q) select x.| from x'), ['q']);
+    });
+  });
+
+  describe('accepting', () => {
+    it('replaces the word with the top suggestion on Enter, and the caret goes after it', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from cus');
+      const event = key(dom, input(dom), 'Enter');
+      assert.strictEqual(event.defaultPrevented, true);
+      assert.strictEqual(input(dom).value, 'select * from customers');
+      assert.strictEqual(input(dom).selectionStart, 'select * from customers'.length);
+      assert.strictEqual(isOpen(dom), false);
+    });
+
+    it('accepts on Tab too, but not on Shift+Tab', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from cus');
+      const shift = key(dom, input(dom), 'Tab', { shiftKey: true });
+      assert.strictEqual(shift.defaultPrevented, false);
+      assert.strictEqual(input(dom).value, 'select * from cus');
+      assert.strictEqual(isOpen(dom), false);
+      typed(dom, 'select * from cus');
+      const tab = key(dom, input(dom), 'Tab');
+      assert.strictEqual(tab.defaultPrevented, true);
+      assert.strictEqual(input(dom).value, 'select * from customers');
+    });
+
+    it('replaces the whole word, also when the caret is inside it', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from cusxyz where 1', 'select * from cus'.length);
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select * from customers where 1');
+    });
+
+    it('writes a column as the host spells it, quoted when it must be', () => {
+      const { dom } = ready();
+      typed(dom, 'select sel from customers', 'select sel'.length);
+      assert.strictEqual(activeLabel(dom), 'select');
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select "select" from customers');
+    });
+
+    it('writes a table outside main with its schema, and quotes both parts as needed', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from stg');
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select * from main_staging.stg_events');
+      typed(dom, 'select * from odd');
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select * from "my schema"."odd ""name"""');
+    });
+
+    it('adds the bracket to a function, unless one follows', () => {
+      const { dom } = ready();
+      typed(dom, 'select cou from orders', 'select cou'.length);
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select count( from orders');
+      typed(dom, 'select cou(id) from orders', 'select cou'.length);
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select count(id) from orders');
+    });
+
+    it('spells a keyword in the case it was typed, or like the keyword before it', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from orders wh');
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select * from orders where');
+      typed(dom, 'SELECT * FROM orders WH');
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'SELECT * FROM orders WHERE');
+      const lower = labelsAt(dom, 'select * from orders |');
+      assert.ok(lower.includes('where') && !lower.includes('WHERE'));
+      const upper = labelsAt(dom, 'SELECT * FROM orders |');
+      assert.ok(upper.includes('WHERE') && !upper.includes('where'));
+    });
+
+    it('goes on to the tables after a schema is accepted', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from main_st');
+      assert.deepStrictEqual(labels(dom).slice(0, 2), ['main_staging.stg_events', 'main_staging']);
+      key(dom, input(dom), 'ArrowDown');
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select * from main_staging.');
+      assert.strictEqual(isOpen(dom), true);
+      assert.deepStrictEqual(labels(dom), ['stg_events']);
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(input(dom).value, 'select * from main_staging.stg_events');
+    });
+
+    it('accepts a click on an option, and keeps focus in the box while the mouse is down', () => {
+      const { dom } = ready();
+      input(dom).focus();
+      typed(dom, 'select * from ord');
+      const down = new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      options(dom)[1].dispatchEvent(down);
+      assert.strictEqual(down.defaultPrevented, true);
+      options(dom)[1].click();
+      assert.strictEqual(input(dom).value, 'select * from v_orders');
+    });
+
+    it('keeps the box\'s own text state: the highlight and the Run button follow an accepted suggestion', () => {
+      const { dom, postedMessages } = ready();
+      typed(dom, 'select * from cus');
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(doc(dom).querySelector('.query-highlight')!.textContent, 'select * from customers');
+      doc(dom).querySelector<HTMLButtonElement>('.query-run')!.click();
+      assert.strictEqual((postedMessages.at(-1) as { sql: string }).sql, 'select * from customers');
+    });
+
+    it('types through the browser\'s own editing when it has one, so undo undoes it', () => {
+      const { dom } = ready();
+      const calls: string[] = [];
+      (doc(dom) as unknown as { execCommand: (...a: unknown[]) => boolean }).execCommand = (cmd, _ui, text) => {
+        calls.push(`${cmd}:${text}`);
+        input(dom).setRangeText(text as string, input(dom).selectionStart!, input(dom).selectionEnd!, 'end');
+        input(dom).dispatchEvent(new dom.window.InputEvent('input', { bubbles: true, inputType: 'insertText', data: text as string }));
+        return true;
+      };
+      typed(dom, 'select * from cus');
+      key(dom, input(dom), 'Enter');
+      assert.deepStrictEqual(calls, ['insertText:customers']);
+      assert.strictEqual(input(dom).value, 'select * from customers');
+      assert.strictEqual(isOpen(dom), false, 'the insertion is not mistaken for the user typing');
+    });
+  });
+
+  describe('the keys', () => {
+    it('leaves Enter alone when nothing is open, and Tab too', () => {
+      const { dom } = ready();
+      input(dom).value = 'select 1';
+      assert.strictEqual(key(dom, input(dom), 'Enter').defaultPrevented, false);
+      assert.strictEqual(key(dom, input(dom), 'Tab').defaultPrevented, false);
+      assert.strictEqual(key(dom, input(dom), 'ArrowDown').defaultPrevented, false);
+      assert.strictEqual(key(dom, input(dom), 'Escape').defaultPrevented, false);
+    });
+
+    it('moves with the arrows, wrapping round, and with Page Up / Page Down', () => {
+      const { dom } = ready();
+      labelsAt(dom, 'select | from orders');
+      assert.strictEqual(activeLabel(dom), 'id');
+      key(dom, input(dom), 'ArrowDown');
+      assert.strictEqual(activeLabel(dom), 'customer_id');
+      key(dom, input(dom), 'ArrowUp');
+      key(dom, input(dom), 'ArrowUp');
+      assert.strictEqual(activeLabel(dom), options(dom).at(-1)!.querySelector('.suggest-name')!.textContent, 'wraps to the last');
+      key(dom, input(dom), 'ArrowDown');
+      assert.strictEqual(activeLabel(dom), 'id');
+      key(dom, input(dom), 'PageDown');
+      assert.strictEqual(options(dom).indexOf(doc(dom).querySelector<HTMLElement>('.query-suggest-option.active')!), 8);
+      key(dom, input(dom), 'PageUp');
+      assert.strictEqual(activeLabel(dom), 'id');
+    });
+
+    it('closes on Escape and keeps the key from the page', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      let reached = false;
+      doc(dom).addEventListener('keydown', () => { reached = true; });
+      const event = key(dom, input(dom), 'Escape');
+      assert.strictEqual(event.defaultPrevented, true);
+      assert.strictEqual(reached, false, 'the page, which forwards keys to VS Code, never sees it');
+      assert.strictEqual(isOpen(dom), false);
+      assert.strictEqual(input(dom).value, 'select * from ord');
+    });
+
+    it('does not let a taken key reach the page', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      let reached = 0;
+      doc(dom).addEventListener('keydown', () => { reached++; });
+      key(dom, input(dom), 'ArrowDown');
+      key(dom, input(dom), 'Enter');
+      assert.strictEqual(reached, 0);
+    });
+
+    it('runs the query on Cmd/Ctrl+Enter instead of accepting, and closes', () => {
+      const { dom, postedMessages } = ready();
+      typed(dom, 'select * from ord');
+      const event = key(dom, input(dom), 'Enter', { metaKey: true });
+      assert.strictEqual(event.defaultPrevented, true);
+      assert.strictEqual(isOpen(dom), false);
+      assert.strictEqual(input(dom).value, 'select * from ord', 'nothing was accepted');
+      assert.strictEqual((postedMessages.at(-1) as { type: string; sql: string }).type, 'run-query');
+      assert.strictEqual((postedMessages.at(-1) as { sql: string }).sql, 'select * from ord');
+    });
+
+    it('opens on Ctrl+Space for nothing typed, and keeps the key from the page', () => {
+      const { dom } = ready();
+      input(dom).value = 'select * from ';
+      input(dom).setSelectionRange(14, 14);
+      let reached = false;
+      doc(dom).addEventListener('keydown', () => { reached = true; });
+      const event = ctrlSpace(dom);
+      assert.strictEqual(event.defaultPrevented, true);
+      assert.strictEqual(reached, false);
+      assert.strictEqual(labels(dom)[0], 'orders');
+    });
+
+    it('opens on Ctrl+Space where typing does not: in a very long text', () => {
+      const { dom } = ready();
+      const long = `select 1 /* ${'a'.repeat(25000)} */ from `;
+      typed(dom, `${long}ord`);
+      assert.strictEqual(isOpen(dom), false, 'typing does not open it');
+      ctrlSpace(dom);
+      assert.deepStrictEqual(labels(dom).slice(0, 2), ['orders', 'v_orders']);
+    });
+
+    it('closes when the caret moves, the box loses focus or the mouse is pressed in it', () => {
+      const { dom } = ready();
+      for (const close of [
+        () => key(dom, input(dom), 'ArrowLeft'),
+        () => key(dom, input(dom), 'ArrowRight'),
+        () => key(dom, input(dom), 'Home'),
+        () => key(dom, input(dom), 'End'),
+        () => input(dom).dispatchEvent(new dom.window.Event('blur')),
+        () => input(dom).dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true })),
+      ]) {
+        typed(dom, 'select * from ord');
+        assert.strictEqual(isOpen(dom), true);
+        close();
+        assert.strictEqual(isOpen(dom), false);
+      }
+    });
+  });
+
+  describe('when it opens', () => {
+    it('opens on a letter, a digit, an underscore and a dot, and not on other characters', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from o');
+      assert.strictEqual(isOpen(dom), true);
+      key(dom, input(dom), 'Escape');
+      typed(dom, 'select customer_ from orders', 'select customer_'.length);
+      assert.strictEqual(isOpen(dom), true);
+      assert.strictEqual(labels(dom)[0], 'customer_id');
+      key(dom, input(dom), 'Escape');
+      typed(dom, 'select * from orders o where o.');
+      assert.strictEqual(isOpen(dom), true);
+      assert.deepStrictEqual(labels(dom), ['id', 'customer_id', 'total']);
+      key(dom, input(dom), 'Escape');
+      for (const text of ['select ', 'select (', 'select a,', 'select * from orders o where o.id =']) {
+        typed(dom, text);
+        assert.strictEqual(isOpen(dom), false, text);
+      }
+    });
+
+    it('does not open for a dot after a number or nothing', () => {
+      const { dom } = ready();
+      typed(dom, 'select 1.');
+      assert.strictEqual(isOpen(dom), false);
+      typed(dom, 'select .');
+      assert.strictEqual(isOpen(dom), false);
+    });
+
+    it('does not open on a paste, a deletion or an IME composition', () => {
+      const { dom } = ready();
+      input(dom).value = 'select * from ord';
+      input(dom).setSelectionRange(17, 17);
+      inputOf(dom, 'insertFromPaste', { data: 'ord' });
+      assert.strictEqual(isOpen(dom), false);
+      inputOf(dom, 'deleteContentBackward');
+      assert.strictEqual(isOpen(dom), false, 'deleting does not open it');
+      inputOf(dom, 'insertCompositionText', { data: 'o', isComposing: true });
+      assert.strictEqual(isOpen(dom), false);
+      inputOf(dom, 'insertText', { data: 'o', isComposing: true });
+      assert.strictEqual(isOpen(dom), false);
+    });
+
+    it('closes an open popup on a paste or a composition', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      inputOf(dom, 'insertFromPaste', { data: 'x' });
+      assert.strictEqual(isOpen(dom), false);
+      typed(dom, 'select * from ord');
+      inputOf(dom, 'insertCompositionText', { data: 'o', isComposing: true });
+      assert.strictEqual(isOpen(dom), false);
+    });
+
+    it('does not take Enter or Tab while composing', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from cus');
+      const event = key(dom, input(dom), 'Enter', { isComposing: true });
+      assert.strictEqual(event.defaultPrevented, false);
+      assert.strictEqual(input(dom).value, 'select * from cus');
+    });
+
+    it('follows deletions while open, and closes when nothing is left to match', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from zzz');
+      assert.strictEqual(isOpen(dom), false, 'nothing matches, so nothing opens');
+      typed(dom, 'select * from ord');
+      assert.strictEqual(isOpen(dom), true);
+      input(dom).value = 'select * from or';
+      input(dom).setSelectionRange(16, 16);
+      inputOf(dom, 'deleteContentBackward');
+      assert.strictEqual(isOpen(dom), true);
+      assert.strictEqual(labels(dom)[0], 'orders');
+      input(dom).value = 'select * from orders';
+      input(dom).setSelectionRange(20, 20);
+      inputOf(dom, 'deleteContentBackward');
+      assert.strictEqual(isOpen(dom), false, 'typed out in full');
+    });
+
+    it('closes when what is typed is the suggestion already, so Enter stays a newline', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from orders');
+      assert.strictEqual(isOpen(dom), false);
+      assert.strictEqual(key(dom, input(dom), 'Enter').defaultPrevented, false);
+      typed(dom, 'select * from orders where tot');
+      assert.strictEqual(isOpen(dom), true);
+    });
+
+    it('does nothing while text is selected', () => {
+      const { dom } = ready();
+      input(dom).value = 'select * from ord';
+      input(dom).setSelectionRange(14, 17);
+      ctrlSpace(dom);
+      assert.strictEqual(isOpen(dom), false);
+    });
+
+    it('is closed by the table picker, the statistics card and a rebuilt page, and closes them', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      const app = doc(dom).getElementById('app')!;
+      doc(dom).querySelector<HTMLButtonElement>('button.table-picker-trigger')!.click();
+      assert.strictEqual(isOpen(dom), false);
+      assert.ok(app.querySelector('.table-picker-popup'), 'the picker is what is open now');
+      typed(dom, 'select * from ord');
+      assert.strictEqual(app.querySelector('.table-picker-popup'), null, 'and it gives way to the popup');
+      sendDuckdbData(dom, duckdbPayload());
+      assert.strictEqual(isOpen(dom), false);
+    });
+  });
+
+  describe('for a screen reader', () => {
+    it('labels the box as having a list of suggestions, and the list as a listbox of options', () => {
+      const { dom } = ready();
+      assert.strictEqual(input(dom).getAttribute('aria-autocomplete'), 'list');
+      assert.strictEqual(input(dom).getAttribute('aria-haspopup'), 'listbox');
+      assert.strictEqual(input(dom).hasAttribute('aria-controls'), false);
+      typed(dom, 'select * from ord');
+      const list = doc(dom).querySelector('.query-suggest-list')!;
+      assert.strictEqual(list.getAttribute('role'), 'listbox');
+      assert.strictEqual(input(dom).getAttribute('aria-controls'), list.id);
+      assert.ok(options(dom).every((o) => o.getAttribute('role') === 'option' && o.id !== ''));
+      assert.strictEqual(new Set(options(dom).map((o) => o.id)).size, options(dom).length);
+    });
+
+    it('names the active option, and moves the name when the active one moves', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      const active = () => doc(dom).querySelector<HTMLElement>('.query-suggest-option.active')!;
+      assert.strictEqual(input(dom).getAttribute('aria-activedescendant'), active().id);
+      assert.strictEqual(active().getAttribute('aria-selected'), 'true');
+      assert.strictEqual(options(dom).filter((o) => o.getAttribute('aria-selected') === 'true').length, 1);
+      key(dom, input(dom), 'ArrowDown');
+      assert.strictEqual(input(dom).getAttribute('aria-activedescendant'), active().id);
+      assert.strictEqual(active().querySelector('.suggest-name')!.textContent, 'v_orders');
+    });
+
+    it('takes the names off the box when the popup closes', () => {
+      const { dom } = ready();
+      typed(dom, 'select * from ord');
+      key(dom, input(dom), 'Escape');
+      assert.strictEqual(input(dom).hasAttribute('aria-controls'), false);
+      assert.strictEqual(input(dom).hasAttribute('aria-activedescendant'), false);
+      assert.strictEqual(popup(dom).hidden, true);
+    });
+
+    it('keeps the loading line out of the options', () => {
+      const { dom } = openBox();
+      typed(dom, 'select * from ord');
+      assert.strictEqual(doc(dom).querySelector('.query-suggest-status')!.getAttribute('role'), 'presentation');
+      assert.strictEqual(options(dom).length, 0);
+      assert.strictEqual(input(dom).hasAttribute('aria-activedescendant'), false);
+      assert.strictEqual(key(dom, input(dom), 'Enter').defaultPrevented, false, 'Enter is still a newline with nothing to accept');
+    });
+  });
+
+  describe('for a CSV or Parquet file', () => {
+    it('is offered the same way: it asks the host for the names when the popup first wants them', () => {
+      const loaded = loadWebview(undefined, null);
+      sendCsvData(loaded.dom, {
+        success: true,
+        errors: [],
+        data: { headers: ['id', 'name'], rows: [['1', 'a']], rowCount: 1, columnCount: 2 },
+        capabilities: { query: true },
+        querySuggestion: '',
+      });
+      doc(loaded.dom).querySelector<HTMLButtonElement>('.sql-toggle')!.click();
+      assert.strictEqual(requests(loaded.postedMessages).length, 0);
+      typed(loaded.dom, 'select * from sa');
+      assert.strictEqual(requests(loaded.postedMessages).length, 1);
+      replyCatalog(loaded.dom, loaded.postedMessages, {
+        catalog: {
+          tables: [{ schema: 'main', name: 'sales', type: 'view', schemaSql: 'main', sql: 'sales', columns: [col('id', 'BIGINT'), col('name', 'VARCHAR')] }],
+          functions: [],
+          tableFunctions: [],
+          keywords: [],
+        },
+      });
+      assert.deepStrictEqual(labels(loaded.dom), ['sales']);
+      assert.strictEqual(options(loaded.dom)[0].querySelector('.suggest-kind')!.textContent, 'view');
+    });
+  });
+
+  describe('robustness', () => {
+    /** A small deterministic generator, so a failure can be replayed. */
+    function random(seed: number) {
+      let state = seed;
+      return () => {
+        state = (state * 1664525 + 1013904223) % 4294967296;
+        return state / 4294967296;
+      };
+    }
+
+    it('never fails, whatever the text and the caret', () => {
+      const { dom, postedMessages } = openBox();
+      typed(dom, 's');
+      replyCatalog(dom, postedMessages);
+      key(dom, input(dom), 'Escape');
+      const errors: unknown[] = [];
+      dom.window.addEventListener('error', (event) => errors.push(event.error ?? event.message));
+      const pieces = [
+        'select', 'from', 'where', 'with', 'recursive', 'as', 'join', 'on', 'union', 'all', 'exclude', 'replace', 'rename', 'distinct',
+        'orders', 'customers', 'o', 'c', 'x', 'main', 'main_staging', '"my schema"', '"', "'", '$$', '--', '/*', '*/', '(', ')', '[', ']', '{', '}',
+        ',', '.', ';', '*', '=', '+', '::', '1', '2.5', ' ', '\n', '\t', 'id', 'total', 'name', 'count', 'lateral', 'values', 'from orders o',
+        '(select 1 as a)', 'with t as (', 'select * from t', 'é', '😀', '\u0000',
+      ];
+      const next = random(20260101);
+      for (let round = 0; round < 400; round++) {
+        let text = '';
+        const length = 1 + Math.floor(next() * 40);
+        for (let i = 0; i < length; i++) { text += pieces[Math.floor(next() * pieces.length)] + (next() < 0.6 ? ' ' : ''); }
+        const caret = Math.floor(next() * (text.length + 1));
+        input(dom).value = text;
+        input(dom).setSelectionRange(caret, caret);
+        ctrlSpace(dom);
+        for (const name of ['ArrowDown', 'Enter', 'Escape']) { key(dom, input(dom), name); }
+        assert.ok(options(dom).length <= 50, JSON.stringify(text));
+        assert.ok(options(dom).every((o) => o.querySelector('.suggest-name')!.textContent !== ''), JSON.stringify(text));
+      }
+      assert.deepStrictEqual(errors, []);
+    });
+
+    it('never leaves the box with text the user did not choose: an accepted name replaces only the word', () => {
+      const { dom } = ready();
+      const next = random(7);
+      const words = ['orders', 'customers', 'id', 'total', 'where', 'from', 'select', '(', ')', ',', '.', 'o'];
+      for (let round = 0; round < 200; round++) {
+        let text = '';
+        for (let i = 0; i < 10; i++) { text += words[Math.floor(next() * words.length)] + ' '; }
+        const caret = Math.floor(next() * (text.length + 1));
+        input(dom).value = text;
+        input(dom).setSelectionRange(caret, caret);
+        ctrlSpace(dom);
+        if (!isOpen(dom) || options(dom).length === 0) { continue; }
+        const before = text.slice(0, caret).replace(/[\p{L}\p{N}_$]+$/u, '');
+        const after = text.slice(caret).replace(/^[\p{L}\p{N}_$]+/u, '');
+        key(dom, input(dom), 'Enter');
+        const value = input(dom).value;
+        assert.ok(value.startsWith(before) && value.endsWith(after), `${JSON.stringify(text)} @${caret} -> ${JSON.stringify(value)}`);
+      }
+    });
+
+    /** `n` CTEs, each selecting everything from the one before, and a select of the last one with the caret after its dot. */
+    function chained(n: number) {
+      const ctes = Array.from({ length: n }, (_, i) => `c${i} as (select * from ${i === 0 ? 'orders' : `c${i - 1}`} where id > ${i})`);
+      const text = `with ${ctes.join(',\n')}\nselect c${n - 1}.  from c${n - 1}`;
+      return { text, caret: text.indexOf(`c${n - 1}.  from`) + `c${n - 1}.`.length };
+    }
+
+    it('follows a long chain of CTEs to the columns at its start, in good time', () => {
+      const { dom } = ready();
+      const { text, caret } = chained(60);
+      input(dom).value = text;
+      input(dom).setSelectionRange(caret, caret);
+      const started = Date.now();
+      ctrlSpace(dom);
+      assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+      assert.deepStrictEqual(labels(dom), ['id', 'customer_id', 'total']);
+    });
+
+    it('gives up on a chain too long to follow, in good time and without failing', () => {
+      const { dom } = ready();
+      const errors: unknown[] = [];
+      dom.window.addEventListener('error', (event) => errors.push(event.error ?? event.message));
+      const { text, caret } = chained(400);
+      assert.ok(text.length > 14000 && text.length < 20000, String(text.length));
+      input(dom).value = text;
+      input(dom).setSelectionRange(caret, caret);
+      const started = Date.now();
+      ctrlSpace(dom);
+      assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+      assert.deepStrictEqual(labels(dom), []);
+      assert.deepStrictEqual(errors, []);
+    });
+
+    it('answers a text of many unclosed brackets and quotes without recursing', () => {
+      const { dom } = ready();
+      for (const text of ['('.repeat(5000) + ' select ', '(select '.repeat(2000), '"'.repeat(3000), 'with '.repeat(2000) + 'x as (', "'".repeat(2001) + ' sel']) {
+        input(dom).value = text;
+        input(dom).setSelectionRange(text.length, text.length);
+        ctrlSpace(dom);
+      }
+      assert.ok(true);
+    });
+  });
+
+  describe('untrusted names', () => {
+    it('shows a table, column or schema name as text, never as markup', () => {
+      const evil = '<img src=x onerror=alert(1)>';
+      const { dom, postedMessages } = openBox();
+      typed(dom, 'select * from i');
+      replyCatalog(dom, postedMessages, {
+        catalog: {
+          ...catalog,
+          tables: [{ schema: evil, name: evil, type: 'table', schemaSql: '"x"', sql: '"y"', columns: [col(evil, evil, '"z"')] }],
+        },
+      });
+      typed(dom, 'select * from img');
+      assert.ok(labels(dom).includes(`${evil}.${evil}`), JSON.stringify(labels(dom)));
+      assert.strictEqual(popup(dom).querySelector('img'), null);
+      assert.ok(options(dom).every((o) => o.querySelector('*:not(span):not(mark)') === null));
+    });
+  });
+});

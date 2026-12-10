@@ -224,7 +224,8 @@ body.vscode-high-contrast-light {
 }
 
 .query-input,
-.query-highlight {
+.query-highlight,
+.query-mirror {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -280,6 +281,16 @@ body.vscode-high-contrast-light {
   scrollbar-color: transparent transparent;
 }
 
+/* The popup finds where the caret is by laying the text before it out in this copy (same box, same
+   font as the two above) and reading where a marker at its end landed. It is never drawn. */
+.query-mirror {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+}
+
 .query-highlight::-webkit-scrollbar-thumb,
 .query-highlight::-webkit-scrollbar-track,
 .query-highlight::-webkit-scrollbar-corner {
@@ -295,6 +306,97 @@ body.vscode-high-contrast-light {
 .sql-operator { color: var(--sql-operator, var(--sql-default-operator)); }
 .sql-identifier { color: var(--sql-identifier, var(--sql-default-identifier)); }
 .sql-constant { color: var(--sql-constant, var(--sql-default-constant)); }
+
+/* ── SQL completion popup ──────────────────────────────
+   Under the start of the word being completed (positioned in script through CSSOM). Above the
+   sticky table header (10/15) and the picker (50), below the statistics card (100). */
+
+.query-suggest[hidden] {
+  display: none;
+}
+
+.query-suggest {
+  position: absolute;
+  z-index: 60;
+  min-width: 260px;
+  max-width: min(560px, calc(100vw - 24px));
+  color: var(--vscode-editorSuggestWidget-foreground, var(--vscode-editorWidget-foreground, var(--vscode-foreground)));
+  background-color: var(--vscode-editorSuggestWidget-background, var(--vscode-editorWidget-background, var(--vscode-editor-background)));
+  border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-widget-border, var(--vscode-contrastBorder, var(--vscode-editorGroup-border))));
+  border-radius: 4px;
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+}
+
+.query-suggest-list {
+  max-height: min(40vh, 240px);
+  overflow-y: auto;
+  padding: 2px 0;
+  list-style: none;
+}
+
+.query-suggest-option {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 2px 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.query-suggest-option.active {
+  color: var(--vscode-editorSuggestWidget-selectedForeground, var(--vscode-list-activeSelectionForeground));
+  background-color: var(--vscode-editorSuggestWidget-selectedBackground, var(--vscode-list-activeSelectionBackground));
+  outline: 1px dashed var(--vscode-contrastActiveBorder, transparent);
+  outline-offset: -1px;
+}
+
+.suggest-kind {
+  flex: 0 0 5.4em;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.suggest-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.suggest-detail {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  color: var(--vscode-descriptionForeground);
+}
+
+.query-suggest-option.active .suggest-kind,
+.query-suggest-option.active .suggest-detail {
+  color: inherit;
+}
+
+.query-suggest-option mark {
+  font-weight: bold;
+  color: var(--vscode-editorSuggestWidget-highlightForeground, var(--vscode-list-highlightForeground, inherit));
+  background-color: transparent;
+}
+
+.query-suggest-option.active mark {
+  color: var(--vscode-editorSuggestWidget-focusHighlightForeground, var(--vscode-list-focusHighlightForeground, inherit));
+}
+
+.query-suggest-status {
+  padding: 3px 8px;
+  font-style: italic;
+  color: var(--vscode-descriptionForeground);
+}
 
 .query-bar {
   display: flex;

@@ -198,6 +198,7 @@
   function clearApp() {
     if (openPicker) { openPicker.close(false); }
     closeCard(false);
+    closeSuggest();
     const app = document.getElementById('app');
     if (app) { app.textContent = ''; }
   }
@@ -722,6 +723,7 @@
    */
   function openDetailCard(model, trigger, th) {
     closeCard(false);
+    closeSuggest();
     const app = document.getElementById('app');
     if (!app || !currentView) { return; }
     const filterNote = currentView.filter !== 'none' && currentView.sentFilters ? 'Statistics ignore the active filter.' : undefined;
@@ -2637,6 +2639,7 @@
       if (popup) { return; }
       if (openPicker) { openPicker.close(false); }
       closeCard(false);
+      closeSuggest();
 
       const popupEl = el('div', { class: 'table-picker-popup' });
       popup = popupEl;
@@ -2900,6 +2903,8 @@
    */
   function renderMultiTableOutcome(outcome) {
     const isReload = outcome.success && outcome.data.reload !== undefined;
+    // A reload swaps the database under the box: what it completes from may have changed.
+    if (isReload) { resetCompletionCatalog(); }
     if (outcome.success && outcome.data.hostSelected) {
       // The host chose this table (dbt "Preview Model"): it is the user's pick from
       // now on, wherever they were (a pick still in flight is stale, and a query
@@ -3058,73 +3063,112 @@
   const SQL_SYNC_HIGHLIGHT_LIMIT = 20000;
 
   /**
-   * Splits SQL text into `[class, text]` pieces that together are exactly the text. `plain` is
-   * everything that is not coloured (names, punctuation, whitespace). It never throws, and an
-   * unterminated string or comment simply runs to the end, as an editor draws it while you type.
+   * Splits SQL text into positioned tokens that together cover exactly the text: `comment`, `string`
+   * (also `$$ $$`), `quoted` (a double-quoted name), `number`, `word` (a bare name or keyword),
+   * `operator`, `space` (a run of whitespace) and `punct` (any other single character, such as
+   * `( ) , . ;`). It never throws, and an unterminated string, name or comment runs to the end, as
+   * an editor draws it while you type (`open` says so). The highlighter and the completion both
+   * read the text through this one scan, so they cannot disagree about where a string ends.
    * @param {string} text
-   * @returns {Array<[string, string]>}
+   * @returns {Array<{ kind: string, start: number, end: number, open?: boolean }>}
    */
-  function tokenizeSql(text) {
-    /** @type {Array<[string, string]>} */
+  function lexSql(text) {
+    /** @type {Array<{ kind: string, start: number, end: number, open?: boolean }>} */
     const tokens = [];
     const n = text.length;
     let i = 0;
-    let plain = '';
-    const flush = () => { if (plain !== '') { tokens.push(['plain', plain]); plain = ''; } };
-    /** @param {string} kind @param {number} end */
-    const take = (kind, end) => { flush(); tokens.push([kind, text.slice(i, end)]); i = end; };
+    /** @param {string} kind @param {number} end @param {boolean=} open */
+    const take = (kind, end, open) => {
+      const token = open ? { kind, start: i, end, open: true } : { kind, start: i, end };
+      tokens.push(token);
+      i = end;
+    };
     while (i < n) {
       const ch = text[i];
       const next = text[i + 1];
       if (ch === '-' && next === '-') {
         const eol = text.indexOf('\n', i);
-        take('comment', eol === -1 ? n : eol);
+        take('comment', eol === -1 ? n : eol, eol === -1);
       } else if (ch === '/' && next === '*') {
         const close = text.indexOf('*/', i + 2);
-        take('comment', close === -1 ? n : close + 2);
+        take('comment', close === -1 ? n : close + 2, close === -1);
       } else if (ch === "'" || ch === '"') {
         let j = i + 1;
+        let closed = false;
         while (j < n) {
           if (text[j] === ch) {
             if (text[j + 1] === ch) { j += 2; continue; } // a doubled quote is an escaped one
             j++;
+            closed = true;
             break;
           }
           j++;
         }
-        take(ch === "'" ? 'string' : 'identifier', j);
+        take(ch === "'" ? 'string' : 'quoted', j, !closed);
       } else if (ch === '$' && next === '$') {
         const close = text.indexOf('$$', i + 2);
-        take('string', close === -1 ? n : close + 2);
+        take('string', close === -1 ? n : close + 2, close === -1);
       } else if ((ch >= '0' && ch <= '9') || (ch === '.' && next !== undefined && next >= '0' && next <= '9')) {
         SQL_NUMBER.lastIndex = i;
         const match = SQL_NUMBER.exec(text);
         take('number', match ? i + match[0].length : i + 1);
+      } else if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        let j = i + 1;
+        while (j < n && (text[j] === ' ' || text[j] === '\t' || text[j] === '\n' || text[j] === '\r')) { j++; }
+        take('space', j);
       } else {
         SQL_IDENTIFIER.lastIndex = i;
         const word = SQL_IDENTIFIER.exec(text);
         if (word) {
-          const lower = word[0].toLowerCase();
-          let kind = 'plain';
-          if (SQL_CONSTANTS.has(lower)) { kind = 'constant'; }
-          else if (SQL_TYPES.has(lower)) { kind = 'type'; }
-          else if (SQL_KEYWORDS.has(lower)) { kind = 'keyword'; }
-          else {
-            // A name straight before "(" is a call.
-            let k = i + word[0].length;
-            while (k < n && (text[k] === ' ' || text[k] === '\t')) { k++; }
-            if (text[k] === '(') { kind = 'function'; }
-          }
-          if (kind === 'plain') { plain += word[0]; i += word[0].length; } else { take(kind, i + word[0].length); }
+          take('word', i + word[0].length);
         } else {
           SQL_OPERATOR.lastIndex = i;
           const op = SQL_OPERATOR.exec(text);
-          if (op) { take('operator', i + op[0].length); } else { plain += ch; i++; }
+          if (op) { take('operator', i + op[0].length); } else { take('punct', i + 1); }
         }
       }
     }
-    flush();
     return tokens;
+  }
+
+  /**
+   * Splits SQL text into `[class, text]` pieces that together are exactly the text. `plain` is
+   * everything that is not coloured (names, punctuation, whitespace).
+   * @param {string} text
+   * @returns {Array<[string, string]>}
+   */
+  function tokenizeSql(text) {
+    /** @type {Array<[string, string]>} */
+    const out = [];
+    let plain = '';
+    for (const token of lexSql(text)) {
+      const piece = text.slice(token.start, token.end);
+      let kind = 'plain';
+      if (token.kind === 'word') {
+        const lower = piece.toLowerCase();
+        if (SQL_CONSTANTS.has(lower)) { kind = 'constant'; }
+        else if (SQL_TYPES.has(lower)) { kind = 'type'; }
+        else if (SQL_KEYWORDS.has(lower)) { kind = 'keyword'; }
+        else {
+          // A name straight before "(" is a call.
+          let k = token.end;
+          while (k < text.length && (text[k] === ' ' || text[k] === '\t')) { k++; }
+          if (text[k] === '(') { kind = 'function'; }
+        }
+      } else if (token.kind === 'quoted') {
+        kind = 'identifier';
+      } else if (token.kind !== 'space' && token.kind !== 'punct') {
+        kind = token.kind; // comment, string, number, operator
+      }
+      if (kind === 'plain') {
+        plain += piece;
+      } else {
+        if (plain !== '') { out.push(['plain', plain]); plain = ''; }
+        out.push([kind, piece]);
+      }
+    }
+    if (plain !== '') { out.push(['plain', plain]); }
+    return out;
   }
 
   /**
@@ -3164,6 +3208,978 @@
       } else {
         root.style.removeProperty(`--sql-${kind}`);
       }
+    }
+  }
+
+  // ── SQL completion ────────────────────────────────────────────────────
+  // A popup of names at the caret of the SQL box: tables and schemas, columns, functions and keywords.
+  // What the database holds comes from the host (`get-catalog`, asked once, when the popup first wants
+  // it, and again after a reload swaps the database). What the query defines for itself (CTEs, subqueries
+  // and their columns, aliases) is read from the query text here, by `analyzeSqlCompletion`: it reads
+  // tokens (`lexSql`) and never runs anything, so a half-typed query is fine. It reads the forms whose
+  // columns are in the text (see BACKLOG Q-20 for what would need DuckDB to bind a fragment).
+
+  const MAX_SUGGESTIONS = 50;
+  /** How many queries deep a column is followed (a chain of CTEs that each select * from the one before). */
+  const MAX_COLUMN_DEPTH = 100;
+  const SUGGEST_LIST_ID = 'query-suggest-list';
+  /** Words that open a query inside brackets. */
+  const SUBQUERY_STARTERS = new Set(['select', 'with', 'from', 'values', 'table']);
+  const SET_OPERATORS = new Set(['union', 'intersect', 'except']);
+  /** Where a select list stops (after the first of these at the statement's own bracket level). */
+  const SELECT_LIST_END = new Set(['from', 'where', 'group', 'having', 'qualify', 'window', 'order', 'limit', 'offset', 'fetch', 'sample']);
+  const FROM_CLAUSE_END = new Set(['where', 'group', 'having', 'qualify', 'window', 'order', 'limit', 'offset', 'fetch']);
+  /** Words that are never an alias or a bare column name. */
+  const NOT_A_NAME = new Set((
+    'select from where group by order having limit offset fetch union intersect except all distinct as on join inner left ' +
+    'right full outer cross natural using with recursive window qualify sample tablesample lateral asof positional anti ' +
+    'semi and or not in is like ilike similar glob between case when then else end exists null true false pivot unpivot ' +
+    'returning over filter within asc desc nulls collate escape current_date current_time current_timestamp'
+  ).split(' '));
+  /** `interval '1' day`: the unit is part of the expression, not an alias. */
+  const INTERVAL_UNITS = new Set(
+    'year years month months day days hour hours minute minutes second seconds week weeks quarter decade century millennium millisecond microsecond'.split(' ')
+  );
+  const OPENERS = { '(': ')', '[': ']', '{': '}' };
+  const SUGGEST_KIND_LABELS = {
+    column: 'col', table: 'table', view: 'view', schema: 'schema', cte: 'cte', function: 'fn', keyword: 'kw',
+  };
+
+  /**
+   * @typedef {{ kind: string, start: number, end: number, open?: boolean, text: string, kw: string, key: string, name: string }} SqlSigToken
+   *   `kw`: the lower-cased text of a bare word (a quoted name never acts as a keyword); `key`/`name`: a name's
+   *   lower-cased and unquoted text.
+   * @typedef {{ name: string, sql: string, type?: string }} SqlColumn
+   * @typedef {{ label: string, insert: string, kind: string, detail: string }} SqlSuggestion
+   * @typedef {{ tables: any[], functions: string[], tableFunctions: string[], keywords: string[], index: { bySchema: Map<string, { name: string, sql: string, tables: Map<string, any> }>, byName: Map<string, any[]> } }} SqlCatalogView
+   */
+
+  /** The catalog with lookups by schema and table name (lower-cased), `main` first as the host lists it. @param {any} catalog */
+  function viewOfCatalog(catalog) {
+    const bySchema = new Map();
+    const byName = new Map();
+    const tables = Array.isArray(catalog.tables) ? catalog.tables : [];
+    const list = (/** @type {unknown} */ v) => (Array.isArray(v) ? v : []);
+    for (const table of tables) {
+      const schemaKey = table.schema.toLowerCase();
+      if (!bySchema.has(schemaKey)) { bySchema.set(schemaKey, { name: table.schema, sql: table.schemaSql, tables: new Map() }); }
+      bySchema.get(schemaKey).tables.set(table.name.toLowerCase(), table);
+      const nameKey = table.name.toLowerCase();
+      if (!byName.has(nameKey)) { byName.set(nameKey, []); }
+      byName.get(nameKey).push(table);
+    }
+    return { tables, functions: list(catalog.functions), tableFunctions: list(catalog.tableFunctions), keywords: list(catalog.keywords), index: { bySchema, byName } };
+  }
+
+  /** What is offered when the host has not (or cannot) tell the names: the static keyword list. */
+  const FALLBACK_CATALOG = viewOfCatalog({ tables: [], functions: [], tableFunctions: [], keywords: Array.from(SQL_KEYWORDS) });
+
+  /**
+   * How well `label` matches the typed text `p` (lower-cased): 0 starts with it, 1 has it at the start of
+   * a word inside (`orders` in `main_staging.orders`), 2 contains it, 3 has its letters in order (3+ typed
+   * only), -1 no match. Nothing typed matches everything alike.
+   * @param {string} label @param {string} p
+   */
+  function suggestMatchGroup(label, p) {
+    if (p === '') { return 0; }
+    const lower = label.toLowerCase();
+    if (lower.startsWith(p)) { return 0; }
+    let at = lower.indexOf(p);
+    if (at > 0) {
+      let group = 2;
+      while (at > 0) {
+        if (!/[\p{L}\p{N}]/u.test(lower[at - 1])) { group = 1; break; }
+        at = lower.indexOf(p, at + 1);
+      }
+      return group;
+    }
+    if (p.length >= 3) {
+      let from = 0;
+      for (const ch of p) {
+        from = lower.indexOf(ch, from);
+        if (from < 0) { return -1; }
+        from++;
+      }
+      return 3;
+    }
+    return -1;
+  }
+
+  /**
+   * What the popup offers at the caret of `text`, or null when nothing should be (inside a string, a comment
+   * or a number, after `AS`, after a closing quote, or a qualifier that names nothing known).
+   * `start`/`end` is the range an accepted suggestion replaces: the word under the caret (all of it).
+   * @param {string} text
+   * @param {number} pos the caret
+   * @param {SqlCatalogView} catalog
+   * @returns {{ start: number, end: number, prefix: string, items: SqlSuggestion[] } | null}
+   */
+  function analyzeSqlCompletion(text, pos, catalog) {
+    let all = lexSql(text);
+
+    // The word under the caret, if any; nothing is offered inside a string, a comment or a number.
+    /** @type {typeof all[number] | undefined} */
+    let word;
+    /** @param {typeof all} tokens @returns {boolean} false when the caret is where nothing is offered */
+    const findCaretWord = (tokens) => {
+      word = undefined;
+      for (const t of tokens) {
+        if (t.start >= pos) { break; }
+        if (t.end < pos) { continue; }
+        if (t.kind === 'comment') {
+          if (text[t.start] === '-' || pos < t.end || t.open) { return false; }
+        } else if (t.kind === 'string') {
+          if (pos < t.end || t.open) { return false; }
+        } else if (t.kind === 'number') {
+          return false;
+        } else if (t.kind === 'quoted') {
+          if (!t.open && pos === t.end) { return false; }
+          word = t;
+        } else if (t.kind === 'word') {
+          word = t;
+        }
+      }
+      return true;
+    };
+    if (!findCaretWord(all)) { return null; }
+    // A quote opened and never closed swallows the rest of the text. Close it at the caret for reading
+    // the query, so the tables after it still count; what an accepted suggestion replaces is unchanged.
+    let closedHere = false;
+    if (word && word.kind === 'quoted' && word.open && word.end > pos) {
+      text = `${text.slice(0, pos)}"${text.slice(pos)}`;
+      all = lexSql(text);
+      closedHere = true;
+      if (!findCaretWord(all)) { return null; }
+    }
+    let start = pos;
+    let end = pos;
+    let prefix = '';
+    if (word && word.kind === 'word') {
+      start = word.start; end = word.end; prefix = text.slice(word.start, pos);
+    } else if (word) {
+      // Only a quote right after the caret is part of what is replaced: past that the text up to the
+      // next quote may be anything (another name's quote that this one paired with).
+      start = word.start; end = !closedHere && !word.open && pos === word.end - 1 ? word.end : pos;
+      prefix = text.slice(word.start + 1, pos).replace(/""/g, '"');
+    }
+
+    // The statement the caret is in (split at `;`), without the word being completed.
+    let from = 0;
+    let to = all.length;
+    for (let i = 0; i < all.length; i++) {
+      const t = all[i];
+      if (t.kind === 'punct' && text[t.start] === ';') {
+        if (t.end <= pos) { from = i + 1; } else { to = i; break; }
+      }
+    }
+    /** @type {SqlSigToken[]} */
+    const S = [];
+    for (let i = from; i < to; i++) {
+      const t = all[i];
+      if (t.kind === 'space' || t.kind === 'comment' || t === word) { continue; }
+      const piece = text.slice(t.start, t.end);
+      const isName = t.kind === 'word' || t.kind === 'quoted';
+      const name = t.kind === 'quoted' ? piece.slice(1, t.open ? piece.length : -1).replace(/""/g, '"') : piece;
+      S.push({ ...t, text: piece, kw: t.kind === 'word' ? piece.toLowerCase() : '', key: isName ? name.toLowerCase() : '', name: isName ? name : '' });
+    }
+    const n = S.length;
+    let ci = 0; // the tokens before the caret
+    while (ci < n && S[ci].end <= pos) { ci++; }
+
+    // Matching brackets: an opener's closer and a closer's opener; an opener never closed reaches `n`.
+    /** @type {number[]} */
+    const match = new Array(n);
+    {
+      /** @type {number[]} */
+      const stack = [];
+      for (let i = 0; i < n; i++) {
+        const t = S[i];
+        if (t.kind !== 'punct') { continue; }
+        if (OPENERS[t.text]) {
+          stack.push(i);
+        } else if (t.text === ')' || t.text === ']' || t.text === '}') {
+          const top = stack.length > 0 ? stack[stack.length - 1] : -1;
+          if (top >= 0 && OPENERS[S[top].text] === t.text) { stack.pop(); match[top] = i; match[i] = top; }
+        }
+      }
+      for (const i of stack) { match[i] = n; }
+    }
+    const isOpener = (/** @type {number} */ i) => S[i].kind === 'punct' && OPENERS[S[i].text] !== undefined;
+    /** The token after `i`, stepping over a whole bracketed group. */
+    const next = (/** @type {number} */ i, /** @type {number} */ b) => (isOpener(i) ? Math.min(match[i] + 1, b) : i + 1);
+    const findWord = (/** @type {number} */ a, /** @type {number} */ b, /** @type {(w: string) => boolean} */ pred) => {
+      for (let i = a; i < b; i = next(i, b)) { if (S[i].kw !== '' && pred(S[i].kw)) { return i; } }
+      return -1;
+    };
+    const isNameToken = (/** @type {SqlSigToken | undefined} */ t) => !!t && (t.kind === 'word' || t.kind === 'quoted');
+    /** Splits [a, b) at the commas of its own bracket level. */
+    const splitCommas = (/** @type {number} */ a, /** @type {number} */ b) => {
+      /** @type {Array<[number, number]>} */
+      const parts = [];
+      let from2 = a;
+      for (let i = a; i < b; i = next(i, b)) { if (S[i].text === ',') { parts.push([from2, i]); from2 = i + 1; } }
+      parts.push([from2, b]);
+      return parts;
+    };
+    /** The names listed in [a, b): `a, "b c", d`. */
+    const listNames = (/** @type {number} */ a, /** @type {number} */ b) => {
+      /** @type {SqlColumn[]} */
+      const names = [];
+      for (const [pa, pb] of splitCommas(a, b)) {
+        if (pb - pa === 1 && isNameToken(S[pa])) { names.push({ name: S[pa].name, sql: S[pa].text }); }
+      }
+      return names;
+    };
+    /** Does the query starting at `i` begin with SELECT/WITH/FROM/VALUES/TABLE, past any opening brackets? */
+    const startsQuery = (/** @type {number} */ i) => {
+      while (i < n && S[i].text === '(') { i++; }
+      return i < n && SUBQUERY_STARTERS.has(S[i].kw);
+    };
+    /** Drops brackets that wrap the whole of [a, b). */
+    const unwrap = (/** @type {number} */ a, /** @type {number} */ b) => {
+      while (a < b && S[a].text === '(') {
+        const m = match[a];
+        if (m === b - 1) { a++; b--; } else if (m >= n && b === n) { a++; } else { break; }
+      }
+      return /** @type {[number, number]} */ ([a, b]);
+    };
+
+    // ── The query's own names ──
+    /** @typedef {{ key: string, name: string, sql: string, open: number, a: number, b: number, cols: SqlColumn[] | undefined, env: any[], resolved: SqlColumn[] | undefined }} SqlCte */
+    const isCteHead = (/** @type {number} */ i, /** @type {number} */ b) => {
+      if (i < b && S[i].kw === 'recursive') { i++; }
+      if (!(i < b && isNameToken(S[i]))) { return false; }
+      i++;
+      if (i < b && S[i].text === '(') { i = Math.min(match[i] + 1, b); }
+      return i < b && S[i].kw === 'as';
+    };
+    /** The WITH that starts the body's CTE list, before its first SELECT/FROM at the body's own level, or -1. */
+    const findCteStart = (/** @type {number} */ a, /** @type {number} */ b) => {
+      for (let i = a; i < b; i = next(i, b)) {
+        const kw = S[i].kw;
+        if (kw === 'select' || kw === 'from') { return -1; }
+        if (kw === 'with' && isCteHead(i + 1, b)) { return i; }
+      }
+      return -1;
+    };
+    /** `WITH [RECURSIVE] x [(a, b)] AS [NOT] [MATERIALIZED] ( body ), y AS (...)`, from the WITH at `w`. */
+    const parseCtes = (/** @type {number} */ w, /** @type {number} */ b, /** @type {SqlCte[]} */ outer) => {
+      /** @type {SqlCte[]} */
+      const ctes = [];
+      let i = w + 1;
+      let recursive = false;
+      if (i < b && S[i].kw === 'recursive') { recursive = true; i++; }
+      while (i < b && isNameToken(S[i])) {
+        const nameTok = S[i];
+        i++;
+        /** @type {SqlColumn[] | undefined} */
+        let cols;
+        if (i < b && S[i].text === '(') { cols = listNames(i + 1, Math.min(match[i], b)); i = Math.min(match[i] + 1, b); }
+        if (!(i < b && S[i].kw === 'as')) { break; }
+        i++;
+        while (i < b && (S[i].kw === 'not' || S[i].kw === 'materialized')) { i++; }
+        if (!(i < b && S[i].text === '(')) { break; }
+        const close = Math.min(match[i], b);
+        // A CTE sees the ones before it (and itself, if RECURSIVE).
+        const cte = { key: nameTok.key, name: nameTok.name, sql: nameTok.text, open: i, a: i + 1, b: close, cols, env: outer.concat(ctes), resolved: undefined };
+        if (recursive) { cte.env = cte.env.concat([cte]); }
+        ctes.push(cte);
+        i = Math.min(close + 1, b);
+        if (i < b && S[i].text === ',') { i++; } else { break; }
+      }
+      return { ctes, main: i };
+    };
+    /** A body's CTEs, what it can see (`envAll`) and its branches (split at UNION/INTERSECT/EXCEPT). @param {number} a0 @param {number} b0 @param {SqlCte[]} env */
+    const analyzeBody = (a0, b0, env) => {
+      const [a, b] = unwrap(a0, b0);
+      /** @type {SqlCte[]} */
+      let ctes = [];
+      let main = a;
+      const w = findCteStart(a, b);
+      if (w >= 0) { const parsed = parseCtes(w, b, env); ctes = parsed.ctes; main = parsed.main; }
+      /** @type {Array<[number, number]>} */
+      const branches = [];
+      let from2 = main;
+      for (let i = main; i < b; i = next(i, b)) { if (SET_OPERATORS.has(S[i].kw)) { branches.push([from2, i]); from2 = i + 1; } }
+      branches.push([from2, b]);
+      return { a, b, ctes, envAll: env.concat(ctes), branches };
+    };
+    /** The select list and FROM clause of one branch. @param {number} a0 @param {number} b0 */
+    const parseBranch = (a0, b0) => {
+      const [a, b] = unwrap(a0, b0);
+      const sel = findWord(a, b, (w) => w === 'select');
+      let selA = -1;
+      let selB = -1;
+      let fromIdx = findWord(a, sel >= 0 ? sel : b, (w) => w === 'from'); // `FROM t SELECT a`, and FROM-first
+      if (sel >= 0) {
+        selA = sel + 1;
+        if (selA < b && S[selA].kw === 'distinct') {
+          selA++;
+          if (selA < b && S[selA].kw === 'on') { selA++; if (selA < b && S[selA].text === '(') { selA = Math.min(match[selA] + 1, b); } }
+        } else if (selA < b && S[selA].kw === 'all') {
+          selA++;
+        }
+        const stop = findWord(sel + 1, b, (w) => SELECT_LIST_END.has(w));
+        selB = stop >= 0 ? stop : b;
+        if (fromIdx < 0 && stop >= 0 && S[stop].kw === 'from') { fromIdx = stop; }
+      }
+      let fromA = -1;
+      let fromB = -1;
+      if (fromIdx >= 0) {
+        fromA = fromIdx + 1;
+        const stop = findWord(fromA, b, (w) => FROM_CLAUSE_END.has(w) || w === 'select');
+        fromB = stop >= 0 ? stop : b;
+      }
+      return { a, b, hasSelect: sel >= 0, selA, selB, fromIdx, fromA, fromB };
+    };
+
+    /**
+     * A name a query can read from. `cols` is worked out on first use.
+     * @typedef {{ key: string, label: string, kind: string, table?: any, cte?: SqlCte, range?: [number, number], env: SqlCte[], explicit?: SqlColumn[], cols?: SqlColumn[] }} SqlSource
+     */
+    const lookupTable = (/** @type {SqlSigToken[]} */ parts) => {
+      const last = parts[parts.length - 1].key;
+      if (parts.length === 1) { const found = catalog.index.byName.get(last); return found ? found[0] : undefined; }
+      const schema = catalog.index.bySchema.get(parts[parts.length - 2].key);
+      return schema ? schema.tables.get(last) : undefined;
+    };
+    /** [alias] [(column names)] at `j`: `{ alias, explicit, next }`. */
+    const readAlias = (/** @type {number} */ j, /** @type {number} */ b) => {
+      let k = j;
+      /** @type {SqlSigToken | undefined} */
+      let alias;
+      if (k < b && S[k].kw === 'as') {
+        k++;
+        if (k < b && isNameToken(S[k])) { alias = S[k]; k++; }
+      } else if (k < b && isNameToken(S[k]) && !NOT_A_NAME.has(S[k].kw)) {
+        alias = S[k]; k++;
+      }
+      /** @type {SqlColumn[] | undefined} */
+      let explicit;
+      if (alias && k < b && S[k].text === '(') { explicit = listNames(k + 1, Math.min(match[k], b)); k = Math.min(match[k] + 1, b); }
+      return { alias, explicit, next: k };
+    };
+    /** The tables, CTEs, subqueries and functions of a branch's FROM clause, in order. */
+    const parseSources = (/** @type {ReturnType<typeof parseBranch>} */ branch, /** @type {SqlCte[]} */ env) => {
+      /** @type {SqlSource[]} */
+      const sources = [];
+      if (branch.fromIdx < 0) { return sources; }
+      const b = branch.fromB;
+      let i = branch.fromA;
+      while (i < b) {
+        const t = S[i];
+        if (t.kw === 'lateral') { i++; continue; }
+        if (t.text === '(') {
+          const close = Math.min(match[i], b);
+          const after = readAlias(Math.min(close + 1, b), b);
+          if (startsQuery(i + 1)) {
+            const label = after.alias ? after.alias.text : '';
+            sources.push({ key: after.alias ? after.alias.key : '', label, kind: 'subquery', range: [i + 1, close], env, explicit: after.explicit });
+          }
+          i = after.next;
+        } else if (isNameToken(t)) {
+          /** @type {SqlSigToken[]} */
+          const parts = [t];
+          let j = i + 1;
+          while (j + 1 < b && S[j].text === '.' && isNameToken(S[j + 1])) { parts.push(S[j + 1]); j += 2; }
+          const last = parts[parts.length - 1];
+          if (j < b && S[j].text === '.') {
+            // `schema.` with the table still to come: not a source (the dot is what is being completed).
+            i = j + 1;
+            continue;
+          }
+          let isFunction = false;
+          if (j < b && S[j].text === '(') { isFunction = true; j = Math.min(match[j] + 1, b); }
+          const after = readAlias(j, b);
+          const label = after.alias ? after.alias.text : last.text;
+          const key = after.alias ? after.alias.key : last.key;
+          if (isFunction) {
+            sources.push({ key, label, kind: 'function', env, explicit: after.explicit });
+          } else {
+            const cte = parts.length === 1 ? [...env].reverse().find((c) => c.key === last.key) : undefined;
+            const table = cte ? undefined : lookupTable(parts);
+            sources.push({ key, label, kind: cte ? 'cte' : table ? table.type : 'unknown', table, cte, env, explicit: after.explicit });
+          }
+          i = after.next;
+        } else {
+          i++;
+          continue;
+        }
+        // Up to the next item: past ON/USING conditions, to a comma or a JOIN.
+        while (i < b && S[i].text !== ',' && S[i].kw !== 'join') { i = next(i, b); }
+        if (i < b) { i++; }
+      }
+      return sources;
+    };
+
+    /** The columns a source offers; a self-reference ends at once with none. @param {SqlSource} source @param {number} depth @returns {SqlColumn[]} */
+    const sourceColumns = (source, depth) => {
+      if (source.cols) { return source.cols; }
+      source.cols = [];
+      /** @type {SqlColumn[]} */
+      let base = [];
+      if (source.table) {
+        base = source.table.columns.map((/** @type {any} */ c) => ({ name: c.name, sql: c.sql, type: c.type }));
+      } else if (source.cte) {
+        base = cteColumns(source.cte, depth);
+      } else if (source.range) {
+        base = outputColumns(source.range[0], source.range[1], source.env, depth + 1);
+      }
+      source.cols = source.explicit ? source.explicit.concat(base.slice(source.explicit.length)) : base;
+      return source.cols;
+    };
+    /** @param {SqlCte} cte @param {number} depth @returns {SqlColumn[]} */
+    const cteColumns = (cte, depth) => {
+      if (cte.resolved) { return cte.resolved; }
+      cte.resolved = [];
+      const body = cte.cols || outputColumns(cte.a, cte.b, cte.env, depth + 1);
+      cte.resolved = body;
+      return body;
+    };
+    /** The name a select item gives its column, or undefined when only DuckDB could say. @param {number} ia @param {number} ib */
+    const selectItemColumn = (ia, ib) => {
+      const len = ib - ia;
+      const last = S[ib - 1];
+      const prev = len >= 2 ? S[ib - 2] : undefined;
+      if (len >= 3 && prev && prev.kw === 'as') {
+        if (isNameToken(last)) { return { name: last.name, sql: last.text }; }
+        if (last.kind === 'string' && !last.open) {
+          const name = last.text.slice(1, -1).replace(/''/g, "'");
+          return { name, sql: `"${name.replace(/"/g, '""')}"` };
+        }
+        return undefined;
+      }
+      if (isNameToken(last) && !NOT_A_NAME.has(last.kw)) {
+        if (len === 1) { return { name: last.name, sql: last.text }; }
+        // A dotted chain `t.col` / `s.t.col`: the column is the last part.
+        let chain = len % 2 === 1;
+        for (let i = ia; chain && i < ib; i++) { chain = (i - ia) % 2 === 0 ? isNameToken(S[i]) : S[i].text === '.'; }
+        if (chain) { return { name: last.name, sql: last.text }; }
+        // `expr alias`: the token before ends a value.
+        if (prev && !(INTERVAL_UNITS.has(last.kw) && (prev.kind === 'string' || prev.kind === 'number'))) {
+          const endsValue = prev.kind === 'number' || prev.kind === 'string' || prev.kind === 'quoted' || prev.text === ')' || prev.text === ']' ||
+            (prev.kind === 'word' && !SQL_KEYWORDS.has(prev.kw));
+          if (endsValue) { return { name: last.name, sql: last.text }; }
+        }
+      }
+      return undefined;
+    };
+    /** `*` or `t.*` (with EXCLUDE/REPLACE) as the columns it stands for; undefined when the item is not a star. @param {number} ia @param {number} ib @param {SqlSource[]} sources @param {number} depth */
+    const starColumns = (ia, ib, sources, depth) => {
+      let star = -1;
+      for (let i = ia; i < ib; i++) {
+        const t = S[i];
+        if (t.kind === 'operator' && t.text === '*' && (i === ia || S[i - 1].text === '.')) { star = i; break; }
+        // Before the star only a dotted name may stand: `t.*`, not `a * b`.
+        if ((i - ia) % 2 === 0 ? !isNameToken(t) : t.text !== '.') { return undefined; }
+      }
+      if (star < 0) { return undefined; }
+      const qualifier = star - 2 >= ia && S[star - 1].text === '.' ? S[star - 2].key : undefined;
+      const excluded = new Set();
+      let renamed = false;
+      for (let j = star + 1; j < ib; ) {
+        const kw = S[j].kw;
+        if (kw === 'exclude') {
+          j++;
+          if (j < ib && S[j].text === '(') {
+            for (const c of listNames(j + 1, Math.min(match[j], ib))) { excluded.add(c.name.toLowerCase()); }
+            j = Math.min(match[j] + 1, ib);
+          } else if (j < ib && isNameToken(S[j])) {
+            excluded.add(S[j].key); j++;
+          }
+        } else if (kw === 'replace') {
+          // The replaced columns keep their names.
+          j++;
+          if (j < ib && S[j].text === '(') { j = Math.min(match[j] + 1, ib); }
+        } else {
+          if (kw === 'rename') { renamed = true; }
+          break;
+        }
+      }
+      if (renamed) { return []; }
+      /** @type {SqlColumn[]} */
+      const cols = [];
+      for (const source of sources) {
+        if (qualifier !== undefined && source.key !== qualifier) { continue; }
+        for (const c of sourceColumns(source, depth)) { if (!excluded.has(c.name.toLowerCase())) { cols.push(c); } }
+      }
+      return cols;
+    };
+    /** The columns a query body produces: the first branch's select list. @param {number} a @param {number} b @param {SqlCte[]} env @param {number} depth @returns {SqlColumn[]} */
+    const outputColumns = (a, b, env, depth) => {
+      if (depth > MAX_COLUMN_DEPTH) { return []; }
+      const body = analyzeBody(a, b, env);
+      const range = body.branches[0];
+      const branch = parseBranch(range[0], range[1]);
+      const sources = parseSources(branch, body.envAll);
+      if (!branch.hasSelect) {
+        // FROM-first: every column of what it reads.
+        /** @type {SqlColumn[]} */
+        const cols = [];
+        for (const source of sources) { cols.push(...sourceColumns(source, depth)); }
+        return cols;
+      }
+      /** @type {SqlColumn[]} */
+      const cols = [];
+      for (const [ia, ib] of splitCommas(branch.selA, branch.selB)) {
+        if (ib <= ia) { continue; }
+        const star = starColumns(ia, ib, sources, depth);
+        if (star) { cols.push(...star); continue; }
+        const column = selectItemColumn(ia, ib);
+        if (column) { cols.push(column); }
+      }
+      return cols;
+    };
+
+    // ── Where the caret is: the queries around it, innermost last ──
+    /** @type {number[]} */
+    const open = [];
+    for (let i = 0; i < ci; i++) {
+      if (isOpener(i)) {
+        open.push(i);
+      } else if (match[i] !== undefined && match[i] < i) {
+        while (open.length > 0 && open[open.length - 1] >= match[i]) { open.pop(); }
+      }
+    }
+    const chain = open.filter((i) => S[i].text === '(' && startsQuery(i + 1));
+    const pickBranch = (/** @type {ReturnType<typeof analyzeBody>} */ body, /** @type {number} */ idx) =>
+      body.branches.find(([a, b]) => idx >= a && idx <= b) || body.branches[body.branches.length - 1];
+    /** @param {ReturnType<typeof analyzeBody>} body @param {[number, number]} range */
+    const makeLevel = (body, range) => {
+      const branch = parseBranch(range[0], range[1]);
+      return { body, branch, sources: parseSources(branch, body.envAll) };
+    };
+    /** @type {Array<ReturnType<typeof makeLevel>>} */
+    const levels = [];
+    {
+      let a = 0;
+      let b = n;
+      /** @type {SqlCte[]} */
+      let env = [];
+      for (const g of chain) {
+        const body = analyzeBody(a, b, env);
+        levels.push(makeLevel(body, pickBranch(body, g)));
+        const cte = body.ctes.find((c) => c.open === g);
+        env = cte ? cte.env : body.envAll;
+        a = g + 1;
+        b = Math.min(match[g], n);
+      }
+      const body = analyzeBody(a, b, env);
+      levels.push(makeLevel(body, pickBranch(body, ci)));
+    }
+    const inner = levels[levels.length - 1];
+    const sourcesInScope = levels.slice().reverse().flatMap((level) => level.sources);
+
+    // ── What kind of name is wanted ──
+    const k = ci - 1;
+    const prev = k >= 0 ? S[k] : undefined;
+    const atBranchLevel = open.length === 0 || open[open.length - 1] < inner.branch.a;
+    const inFromList = (/** @type {number} */ i) =>
+      atBranchLevel && inner.branch.fromIdx >= 0 && i >= inner.branch.fromA && i < inner.branch.fromB;
+    let context;
+    if (!prev) {
+      context = 'keyword';
+    } else if (prev.text === '.' && prev.kind === 'punct') {
+      context = 'qualified';
+    } else if (prev.kw === 'as') {
+      return null;
+    } else if (prev.kw === 'join' || prev.kw === 'into' || prev.kw === 'describe' || prev.kw === 'summarize' || prev.kw === 'update') {
+      context = 'table';
+    } else if (prev.kw === 'from' && k === inner.branch.fromIdx) {
+      context = 'table';
+    } else if (prev.text === ',' && inFromList(k)) {
+      context = 'table';
+    } else if (
+      prev.kind === 'number' || prev.kind === 'string' || prev.kind === 'quoted' || prev.text === ')' || prev.text === ']' ||
+      (prev.kind === 'word' && !SQL_KEYWORDS.has(prev.kw))
+    ) {
+      context = 'keyword'; // a value ended here: an alias, or the next clause
+    } else {
+      context = 'expression';
+    }
+
+    // ── Candidates ──
+    /** @type {SqlSuggestion[]} */
+    const items = [];
+    const quotedWord = !!word && word.kind === 'quoted';
+    const upperCase = (() => {
+      if (prefix !== '') { return prefix === prefix.toUpperCase() && prefix !== prefix.toLowerCase(); }
+      for (let i = k; i >= 0; i--) { if (S[i].kw !== '' && SQL_KEYWORDS.has(S[i].kw)) { return S[i].text !== S[i].kw; } }
+      return true;
+    })();
+    const addKeywords = () => {
+      for (const keyword of catalog.keywords) {
+        const spelled = upperCase ? keyword.toUpperCase() : keyword.toLowerCase();
+        items.push({ label: spelled, insert: spelled, kind: 'keyword', detail: '' });
+      }
+    };
+    const addColumns = (/** @type {SqlSource[]} */ sources, /** @type {boolean} */ withSource) => {
+      for (const source of sources) {
+        const extra = source.kind === 'cte' ? 'cte' : source.kind === 'subquery' ? 'subquery' : '';
+        for (const c of sourceColumns(source, 0)) {
+          const parts = withSource ? [source.label, c.type || extra].filter((x) => x) : [c.type || ''].filter((x) => x);
+          items.push({ label: c.name, insert: c.sql, kind: 'column', detail: parts.join(' · ') });
+        }
+      }
+    };
+    const addTables = (/** @type {boolean} */ qualify) => {
+      const seen = new Set();
+      for (const cte of [...inner.body.envAll].reverse()) {
+        if (seen.has(cte.key)) { continue; }
+        seen.add(cte.key);
+        items.push({ label: cte.name, insert: cte.sql, kind: 'cte', detail: '' });
+      }
+      for (const t of catalog.tables) {
+        const main = t.schema === 'main';
+        items.push({
+          label: main || !qualify ? t.name : `${t.schema}.${t.name}`,
+          insert: main || !qualify ? t.sql : `${t.schemaSql}.${t.sql}`,
+          kind: t.type,
+          detail: '',
+        });
+      }
+      for (const schema of catalog.index.bySchema.values()) {
+        items.push({ label: schema.name, insert: `${schema.sql}.`, kind: 'schema', detail: '' });
+      }
+      for (const name of catalog.tableFunctions) { items.push({ label: name, insert: name, kind: 'function', detail: '' }); }
+    };
+    let rank;
+    if (context === 'keyword') {
+      rank = { keyword: 0 };
+      addKeywords();
+    } else if (context === 'table') {
+      rank = { cte: 0, table: 1, view: 1, schema: 2, function: 3 };
+      addTables(true);
+    } else if (context === 'qualified') {
+      rank = { column: 0, table: 0, view: 0 };
+      /** @type {SqlSigToken[]} */
+      const parts = [];
+      for (let j = k; j >= 1 && S[j].text === '.' && isNameToken(S[j - 1]); j -= 2) { parts.unshift(S[j - 1]); }
+      if (parts.length === 0) { return null; }
+      const last = parts[parts.length - 1];
+      const source = parts.length === 1 ? sourcesInScope.find((s) => s.key === last.key) : undefined;
+      const schema = parts.length === 1 ? catalog.index.bySchema.get(last.key) : undefined;
+      const table = source || schema ? undefined : lookupTable(parts);
+      if (source) {
+        addColumns([source], false);
+      } else if (schema) {
+        for (const t of schema.tables.values()) { items.push({ label: t.name, insert: t.sql, kind: t.type, detail: '' }); }
+      } else if (table) {
+        for (const c of table.columns) { items.push({ label: c.name, insert: c.sql, kind: 'column', detail: c.type }); }
+      }
+    } else {
+      rank = { column: 0, function: 1, keyword: 2 };
+      addColumns(sourcesInScope, true);
+      for (const name of catalog.functions) { items.push({ label: name, insert: name, kind: 'function', detail: '' }); }
+      addKeywords();
+    }
+
+    // ── Filter and order ──
+    const p = prefix.toLowerCase();
+    /** @type {Array<{ group: number, rank: number, index: number, item: SqlSuggestion }>} */
+    const scored = [];
+    const seen = new Set();
+    for (const item of items) {
+      if (quotedWord && (item.kind === 'keyword' || item.kind === 'function')) { continue; }
+      const group = suggestMatchGroup(item.label, p);
+      if (group < 0) { continue; }
+      const id = `${item.kind}\u0000${item.label}\u0000${item.detail}`;
+      if (seen.has(id)) { continue; }
+      seen.add(id);
+      scored.push({ group, rank: rank[item.kind] === undefined ? 9 : rank[item.kind], index: scored.length, item });
+    }
+    scored.sort((x, y) =>
+      x.group - y.group || x.rank - y.rank ||
+      (p === '' ? x.index - y.index : x.item.label.length - y.item.label.length || (x.item.label < y.item.label ? -1 : x.item.label > y.item.label ? 1 : 0))
+    );
+    return { start, end, prefix, items: scored.slice(0, MAX_SUGGESTIONS).map((s) => s.item) };
+  }
+
+  // ── The popup ──
+
+  const completion = {
+    /** The host's catalog, once it has answered. @type {SqlCatalogView | undefined} */
+    catalog: undefined,
+    /** The host could not give it (shown in the popup; asked again the next time the popup opens). @type {string | undefined} */
+    catalogError: undefined,
+    requested: false,
+    seqCounter: 0,
+    /** The `get-catalog` seq in flight; a reply with another number is not applied. @type {number | undefined} */
+    pendingSeq: undefined,
+    open: false,
+    /** @type {SqlSuggestion[]} */ items: [],
+    active: -1,
+    /** What an accepted suggestion replaces. */
+    start: 0,
+    end: 0,
+    /** An accepted suggestion is being typed into the box: its input event is not the user's typing. */
+    accepting: false,
+    /** @type {HTMLElement | undefined} */ popup: undefined,
+    /** @type {HTMLElement | undefined} */ list: undefined,
+    /** @type {HTMLElement | undefined} */ mirror: undefined,
+  };
+
+  /** Forgets the host's catalog (the database was swapped by a reload): the next popup asks again. */
+  function resetCompletionCatalog() {
+    completion.catalog = undefined;
+    completion.catalogError = undefined;
+    completion.requested = false;
+    completion.pendingSeq = undefined;
+  }
+
+  function ensureCatalog() {
+    if (completion.catalog || completion.requested) { return; }
+    completion.requested = true;
+    completion.catalogError = undefined;
+    completion.pendingSeq = ++completion.seqCounter;
+    vscode.postMessage({ type: 'get-catalog', seq: completion.pendingSeq });
+  }
+
+  /** @param {{ seq: number, catalog?: any, error?: string }} payload */
+  function handleCatalogData(payload) {
+    if (!payload || payload.seq !== completion.pendingSeq) { return; }
+    completion.pendingSeq = undefined;
+    if (payload.catalog) {
+      completion.catalog = viewOfCatalog(payload.catalog);
+      completion.catalogError = undefined;
+    } else {
+      completion.requested = false; // the next opening asks again
+      completion.catalogError = typeof payload.error === 'string' && payload.error !== '' ? payload.error : 'unavailable';
+    }
+    if (completion.open) { refreshCompletion(false); }
+  }
+
+  function closeSuggest() {
+    const input = query.input;
+    completion.open = false;
+    completion.items = [];
+    completion.active = -1;
+    if (completion.popup) { completion.popup.hidden = true; }
+    if (completion.list) { completion.list.textContent = ''; }
+    if (input) {
+      input.removeAttribute('aria-controls');
+      input.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  /** Builds the popup and its measuring copy of the box inside `editor`. @param {HTMLElement} editor */
+  function buildSuggestPopup(editor) {
+    const popup = el('div', { class: 'query-suggest' });
+    popup.hidden = true;
+    const list = el('ul', { class: 'query-suggest-list', role: 'listbox', id: SUGGEST_LIST_ID, 'aria-label': 'Suggestions' });
+    popup.appendChild(list);
+    // Keep the box focused while the mouse picks.
+    popup.addEventListener('mousedown', (event) => event.preventDefault());
+    // Lays the text before the word out exactly as the box does (it shares its CSS rule), so the
+    // position of the marker at the end is where the caret is.
+    const mirror = el('pre', { class: 'query-mirror', 'aria-hidden': 'true' });
+    editor.appendChild(mirror);
+    editor.appendChild(popup);
+    completion.popup = popup;
+    completion.list = list;
+    completion.mirror = mirror;
+    completion.open = false;
+    completion.items = [];
+    completion.active = -1;
+  }
+
+  /** @param {number} index @param {boolean} scroll */
+  function setSuggestActive(index, scroll) {
+    const list = completion.list;
+    const input = query.input;
+    if (!list || completion.items.length === 0) { return; }
+    const options = list.querySelectorAll('.query-suggest-option');
+    const count = options.length;
+    const next = ((index % count) + count) % count;
+    if (completion.active >= 0 && options[completion.active]) { options[completion.active].classList.remove('active'); options[completion.active].setAttribute('aria-selected', 'false'); }
+    completion.active = next;
+    const option = /** @type {HTMLElement} */ (options[next]);
+    option.classList.add('active');
+    option.setAttribute('aria-selected', 'true');
+    if (input) { input.setAttribute('aria-activedescendant', option.id); }
+    if (scroll && typeof option.scrollIntoView === 'function') { option.scrollIntoView({ block: 'nearest' }); }
+  }
+
+  /** Puts the popup under the start of the word being completed (above the line near the window's bottom). */
+  function positionSuggest() {
+    const input = query.input;
+    const popup = completion.popup;
+    const mirror = completion.mirror;
+    if (!input || !popup || !mirror || popup.hidden) { return; }
+    mirror.textContent = input.value.slice(0, completion.start);
+    const marker = el('span');
+    marker.textContent = '\u200b';
+    mirror.appendChild(marker);
+    const lineHeight = parseFloat(window.getComputedStyle(input).lineHeight) || 20;
+    let left = marker.offsetLeft - input.scrollLeft;
+    let top = marker.offsetTop - input.scrollTop + lineHeight;
+    const editor = /** @type {HTMLElement} */ (popup.parentElement);
+    left = Math.max(0, Math.min(left, editor.clientWidth - popup.offsetWidth));
+    const room = window.innerHeight - editor.getBoundingClientRect().top - top;
+    if (popup.offsetHeight > room && top - lineHeight > popup.offsetHeight) { top -= lineHeight + popup.offsetHeight; }
+    popup.style.left = `${left}px`;
+    popup.style.top = `${top}px`;
+  }
+
+  /** Draws the options (and the "loading" or "unavailable" line) and shows the popup. @param {boolean} loading */
+  function paintSuggest(loading) {
+    const list = completion.list;
+    const popup = completion.popup;
+    const input = query.input;
+    if (!list || !popup || !input) { return; }
+    list.textContent = '';
+    const prefix = input.value.slice(completion.start, input.selectionStart === null ? completion.end : input.selectionStart).replace(/^"/, '').toLowerCase();
+    completion.items.forEach((item, i) => {
+      const option = el('li', { class: 'query-suggest-option', role: 'option', id: `${SUGGEST_LIST_ID}-${i}`, 'aria-selected': 'false' });
+      const kind = el('span', { class: `suggest-kind suggest-kind-${item.kind}` });
+      kind.textContent = SUGGEST_KIND_LABELS[/** @type {keyof typeof SUGGEST_KIND_LABELS} */ (item.kind)] || item.kind;
+      const name = el('span', { class: 'suggest-name' });
+      appendHighlighted(name, item.label, prefix);
+      option.appendChild(kind);
+      option.appendChild(name);
+      if (item.detail !== '') {
+        const detail = el('span', { class: 'suggest-detail' });
+        detail.textContent = item.detail;
+        option.appendChild(detail);
+      }
+      option.addEventListener('mousemove', () => { if (completion.active !== i) { setSuggestActive(i, false); } });
+      option.addEventListener('click', () => acceptSuggestion(i));
+      list.appendChild(option);
+    });
+    const note = loading ? 'Loading names…' : completion.catalogError ? 'Table and column names are not available' : '';
+    if (note !== '') {
+      const status = el('li', { class: 'query-suggest-status', role: 'presentation' });
+      status.textContent = note;
+      if (!loading && completion.catalogError) { status.title = completion.catalogError; }
+      list.appendChild(status);
+    }
+    completion.active = -1;
+    popup.hidden = false;
+    input.setAttribute('aria-controls', SUGGEST_LIST_ID);
+    input.removeAttribute('aria-activedescendant');
+    if (completion.items.length > 0) { setSuggestActive(0, true); }
+    positionSuggest();
+  }
+
+  /**
+   * Works out what to offer at the caret and shows, updates or closes the popup. The first time it would
+   * show, it asks the host for the catalog and shows what the text itself gives (and the keywords) meanwhile.
+   * @param {boolean} explicit Ctrl+Space: also opens it for a long text (typing does not)
+   */
+  function refreshCompletion(explicit) {
+    const input = query.input;
+    if (!input || !completion.popup) { return; }
+    const text = input.value;
+    if (input.selectionStart !== input.selectionEnd || (!explicit && text.length > SQL_SYNC_HIGHLIGHT_LIMIT)) {
+      closeSuggest();
+      return;
+    }
+    const found = analyzeSqlCompletion(text, input.selectionStart === null ? text.length : input.selectionStart, completion.catalog || FALLBACK_CATALOG);
+    if (!found) {
+      closeSuggest();
+      return;
+    }
+    if (!completion.open) { ensureCatalog(); }
+    const loading = !completion.catalog && !completion.catalogError;
+    const best = found.items[0];
+    // Typed out in full already: nothing left to complete, and Enter stays a newline.
+    const typedOut = !!best && found.prefix !== '' && best.label.toLowerCase() === found.prefix.toLowerCase();
+    if (typedOut || (found.items.length === 0 && !loading)) {
+      closeSuggest();
+      return;
+    }
+    if (openPicker) { openPicker.close(false); }
+    closeCard(false);
+    completion.start = found.start;
+    completion.end = found.end;
+    completion.items = found.items;
+    completion.open = true;
+    paintSuggest(loading);
+  }
+
+  /** @param {number} index */
+  function acceptSuggestion(index) {
+    const input = query.input;
+    const item = completion.items[index];
+    if (!input || !item) { return; }
+    const { start, end } = completion;
+    let text = item.insert;
+    if (item.kind === 'function' && input.value[end] !== '(') { text += '('; }
+    closeSuggest();
+    replaceInBox(input, start, end, text);
+    // A schema's dot goes straight on to its tables.
+    if (item.kind === 'schema') { refreshCompletion(true); }
+  }
+
+  /**
+   * Types `text` over [start, end) of the box the way the user would, so the browser's own undo keeps
+   * working (execCommand); a host without it sets the text directly.
+   * @param {HTMLTextAreaElement} input @param {number} start @param {number} end @param {string} text
+   */
+  function replaceInBox(input, start, end, text) {
+    completion.accepting = true;
+    try {
+      input.focus();
+      input.setSelectionRange(start, end);
+      const before = input.value;
+      let done = false;
+      if (typeof document.execCommand === 'function') {
+        try { done = document.execCommand('insertText', false, text) && input.value !== before; } catch { done = false; }
+      }
+      if (!done) {
+        input.setRangeText(text, start, end, 'end');
+        input.dispatchEvent(new window.Event('input', { bubbles: true }));
+      }
+    } finally {
+      completion.accepting = false;
+    }
+  }
+
+  /**
+   * The keys of the popup. Returns true when the key was taken. A taken key also stops here
+   * (`stopPropagation`): the webview page forwards unhandled keys to VS Code.
+   * @param {KeyboardEvent} event
+   */
+  function handleSuggestKey(event) {
+    const plain = !event.ctrlKey && !event.metaKey && !event.altKey;
+    if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (event.key === ' ' || event.code === 'Space')) {
+      event.preventDefault();
+      event.stopPropagation();
+      refreshCompletion(true);
+      return true;
+    }
+    if (!completion.open) { return false; }
+    const taken = () => { event.preventDefault(); event.stopPropagation(); return true; };
+    const hasItems = completion.items.length > 0;
+    switch (event.key) {
+      case 'ArrowDown': if (plain && hasItems) { setSuggestActive(completion.active + 1, true); return taken(); } break;
+      case 'ArrowUp': if (plain && hasItems) { setSuggestActive(completion.active - 1, true); return taken(); } break;
+      case 'PageDown': if (plain && hasItems) { setSuggestActive(Math.min(completion.active + 8, completion.items.length - 1), true); return taken(); } break;
+      case 'PageUp': if (plain && hasItems) { setSuggestActive(Math.max(completion.active - 8, 0), true); return taken(); } break;
+      case 'Enter':
+      case 'Tab':
+        if (plain && !event.shiftKey && hasItems && completion.active >= 0) { acceptSuggestion(completion.active); return taken(); }
+        closeSuggest();
+        break;
+      case 'Escape': closeSuggest(); return taken();
+      case 'ArrowLeft': case 'ArrowRight': case 'Home': case 'End': closeSuggest(); break;
+      default: break;
+    }
+    return false;
+  }
+
+  /** The box's `input` event: typing an identifier character or a dot opens or updates the popup. @param {InputEvent} event */
+  function onQueryInput(event) {
+    if (completion.accepting) { return; }
+    const data = event.data;
+    if (event.isComposing) {
+      closeSuggest();
+    } else if (event.inputType === 'insertText' && typeof data === 'string' && data.length === 1 && /[\p{L}\p{N}_$.]/u.test(data)) {
+      refreshCompletion(false);
+    } else if (completion.open && (event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContentForward')) {
+      refreshCompletion(false);
+    } else {
+      closeSuggest();
     }
   }
 
@@ -3263,6 +4279,9 @@
       maxlength: String(MAX_QUERY_LENGTH),
       spellcheck: 'false',
       autocomplete: 'off',
+      // The suggestion popup (`completion`): a list of options, one of them active while it is open.
+      'aria-autocomplete': 'list',
+      'aria-haspopup': 'listbox',
       placeholder: 'SELECT … (read-only: SELECT, WITH, FROM, SHOW, DESCRIBE, SUMMARIZE, PIVOT, EXPLAIN)',
     }));
     input.value = query.text;
@@ -3293,17 +4312,29 @@
     const status = el('span', { class: 'query-status', role: 'status' });
     const sync = () => { run.disabled = input.value.trim() === ''; };
     sync();
-    input.addEventListener('input', () => { query.text = input.value; query.textEdited = true; sync(); highlight(); });
+    input.addEventListener('input', (event) => {
+      query.text = input.value; query.textEdited = true; sync(); highlight();
+      onQueryInput(/** @type {InputEvent} */ (event));
+    });
     input.addEventListener('scroll', () => {
       layer.scrollTop = input.scrollTop;
       layer.scrollLeft = input.scrollLeft;
+      positionSuggest();
     });
     input.addEventListener('keydown', (event) => {
+      // Keys while an IME composition is open belong to the IME.
+      if (event.isComposing) { return; }
       if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        closeSuggest();
         event.preventDefault();
         runQuery(input.value);
+        return;
       }
+      handleSuggestKey(event);
     });
+    // The caret moved by mouse, or focus left: what was offered is about somewhere else.
+    input.addEventListener('mousedown', closeSuggest);
+    input.addEventListener('blur', closeSuggest);
     run.addEventListener('click', () => runQuery(input.value));
     // Only while a run is in flight: stops it (the host interrupts DuckDB) and stops waiting for it.
     const cancel = /** @type {HTMLButtonElement} */ (el('button', { type: 'button', class: 'query-cancel' }));
@@ -3318,6 +4349,7 @@
     const editor = el('div', { class: 'query-editor' });
     editor.appendChild(layer);
     editor.appendChild(input);
+    buildSuggestPopup(editor);
     panel.appendChild(editor);
     panel.appendChild(bar);
     if (query.note) {
@@ -3683,6 +4715,8 @@
       handleReloadStatus(message);
     } else if (message.type === 'query-data') {
       handleQueryData(message.payload);
+    } else if (message.type === 'catalog-data') {
+      handleCatalogData(message.payload);
     } else if (message.type === 'sql-theme') {
       applySqlTheme(message.colors);
     } else if (message.type === 'show-table') {

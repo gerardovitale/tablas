@@ -6,7 +6,8 @@ import type { ParsedTable } from './tableData';
  * (see `duckdbRunQuery`), runs it, and answers with at most `tablas.maxRows`
  * rows. `seq` is one counter per webview: a reply is only applied if it carries
  * the newest number, and a request that a newer one overtook while queued is
- * never run. `cancel-query` stops a run (see `CancelQueryMessage`).
+ * never run. `cancel-query` stops a run (see `CancelQueryMessage`). `get-catalog` asks for the names
+ * the box completes from (see `SqlCatalog`).
  *
  * Kept free of any `vscode` import so it can be unit-tested from `test/unit/`.
  */
@@ -90,6 +91,71 @@ export interface QueryDataMessage {
   payload: QueryPayload;
 }
 
+/**
+ * One column of a table in the completion catalog. `sql` is how the name is written in SQL
+ * (bare, or double-quoted when it must be), worked out on the host with `quoteIdentifierIfNeeded`
+ * so the webview carries no copy of the quoting rule or its keyword list.
+ */
+export interface CatalogColumn {
+  name: string;
+  type: string;
+  sql: string;
+}
+
+/** A table or view of the database's own catalog (never a query result's temp table). */
+export interface CatalogTable {
+  /** `main` for a table without a schema of its own. */
+  schema: string;
+  name: string;
+  type: 'table' | 'view';
+  /** `schema` and `name` as they are written in SQL. */
+  schemaSql: string;
+  sql: string;
+  columns: CatalogColumn[];
+}
+
+/**
+ * What the SQL box completes from: the tables with their columns, the functions callable in an
+ * expression (`functions`) or in `FROM` (`tableFunctions`), and the engine's keywords. The lists
+ * are the engine's own, so an engine upgrade changes what is offered with no code change.
+ */
+export interface SqlCatalog {
+  tables: CatalogTable[];
+  functions: string[];
+  tableFunctions: string[];
+  keywords: string[];
+  /** Columns past `catalogLimits.maxColumns` were left out. */
+  truncated?: boolean;
+}
+
+/** webview -> host: ask for the completion catalog. */
+export interface GetCatalogMessage {
+  type: 'get-catalog';
+  seq: number;
+}
+
+/** The answer, echoing `seq`: exactly one of `catalog` or `error`. */
+export interface CatalogPayload {
+  seq: number;
+  catalog?: SqlCatalog;
+  error?: string;
+}
+
+/** host -> webview. */
+export interface CatalogDataMessage {
+  type: 'catalog-data';
+  payload: CatalogPayload;
+}
+
+/** True for a well-formed `get-catalog`: a non-negative integer `seq`. */
+export function isGetCatalogMessage(message: unknown): message is GetCatalogMessage {
+  return isSeqMessage(message, 'get-catalog');
+}
+
+export function catalogDataMessage(payload: CatalogPayload): CatalogDataMessage {
+  return { type: 'catalog-data', payload };
+}
+
 /** True for a well-formed `run-query`: a non-negative integer `seq` and a string `sql`. */
 export function isRunQueryMessage(message: unknown): message is RunQueryMessage {
   return isSeqMessage(message, 'run-query') && typeof (message as { sql?: unknown }).sql === 'string';
@@ -142,22 +208,25 @@ export interface QueryHandlers {
   run(message: RunQueryMessage): Promise<QueryPayload | undefined>;
   cancel(seq: number): void;
   close(seq: number): Promise<void>;
+  catalog(message: GetCatalogMessage): Promise<CatalogPayload>;
 }
 
 /**
- * Answers a `run-query` (posting its reply, if any), `cancel-query` or `close-result` message
- * through `handlers`; any other message is ignored.
+ * Answers a `run-query` (posting its reply, if any), `get-catalog`, `cancel-query` or
+ * `close-result` message through `handlers`; any other message is ignored.
  */
 export async function routeQueryMessage(
   message: unknown,
   handlers: QueryHandlers,
-  post: (reply: QueryDataMessage) => unknown
+  post: (reply: QueryDataMessage | CatalogDataMessage) => unknown
 ): Promise<void> {
   if (isRunQueryMessage(message)) {
     const payload = await handlers.run(message);
     if (payload) {
       await post(queryDataMessage(payload));
     }
+  } else if (isGetCatalogMessage(message)) {
+    await post(catalogDataMessage(await handlers.catalog(message)));
   } else if (isCancelQueryMessage(message)) {
     handlers.cancel(message.seq);
   } else if (isCloseResultMessage(message)) {

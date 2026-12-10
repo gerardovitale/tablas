@@ -4,6 +4,8 @@ import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsM
 import { createFileQuerySession, fileViewName, queryInfoFor } from './fileSqlHost';
 import type { QuerySession } from './querySession';
 import {
+  type CatalogPayload,
+  type GetCatalogMessage,
   type QueryPayload,
   routeQueryMessage,
   type RunQueryMessage,
@@ -113,6 +115,7 @@ export class ParquetEditorProvider
             run: (run) => this.handleRunQuery(document, run),
             cancel: (seq) => this.handleCancelQuery(document, seq),
             close: (seq) => this.handleCloseResult(document, seq),
+            catalog: (request) => this.handleGetCatalog(document, request),
           },
           (reply) => webview.postMessage(reply)
         );
@@ -168,6 +171,11 @@ export class ParquetEditorProvider
   /** The webview stopped showing the result made by run `seq`: drop its table. */
   public async handleCloseResult(document: ParquetDocument, seq: number): Promise<void> {
     await this.sqlSession(document).closeResult(seq);
+  }
+
+  /** The SQL box's completion catalog: the file's view and its columns, plus functions and keywords. Public for integration tests. */
+  public handleGetCatalog(document: ParquetDocument, message: GetCatalogMessage): Promise<CatalogPayload> {
+    return this.sqlSession(document).catalog(message);
   }
 
   private async loadAndParseParquet(document: ParquetDocument): Promise<ParquetParseOutcome> {

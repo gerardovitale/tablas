@@ -807,6 +807,66 @@ describe('DuckdbEditorProvider Integration', () => {
     }
   });
 
+  /** The SQL box's completion: `handleGetCatalog` is what the webview's `get-catalog` message ends up calling. */
+  describe('handleGetCatalog (names for completion, no webview involved)', () => {
+    async function open(name: string) {
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const document = provider.openCustomDocument(fixtureUri(name));
+      await provider.loadInitial(document);
+      return { provider, document };
+    }
+    const request = (seq: number) => ({ type: 'get-catalog' as const, seq });
+
+    it('answers with the tables, views and their columns, echoing seq', async () => {
+      const { provider, document } = await open('multi-table.duckdb');
+      try {
+        const payload = await provider.handleGetCatalog(document, request(6));
+        assert.strictEqual(payload.seq, 6);
+        assert.strictEqual(payload.error, undefined);
+        const tables = payload.catalog!.tables;
+        assert.deepStrictEqual(
+          tables.map((t) => `${t.name}:${t.type}:${t.columns.map((c) => c.name).join(',')}`),
+          ['customer_totals:view:name,total', 'customers:table:id,name', 'orders:table:id,customer_id,total']
+        );
+        assert.ok(payload.catalog!.functions.includes('count'));
+        assert.ok(payload.catalog!.tableFunctions.includes('read_csv'));
+        assert.ok(payload.catalog!.keywords.includes('select'));
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('qualifies what is outside main and quotes what needs it', async () => {
+      const { provider, document } = await open('schemas.duckdb');
+      try {
+        const { catalog } = await provider.handleGetCatalog(document, request(1));
+        const odd = catalog!.tables.find((t) => t.schema === 'my schema')!;
+        assert.strictEqual(odd.schemaSql, '"my schema"');
+        assert.strictEqual(odd.sql, '"odd ""name"""');
+        assert.deepStrictEqual(catalog!.tables.map((t) => t.schema), ['main', 'main_marts', 'main_staging', 'main_staging', 'my schema']);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('does not list the table a query result is kept in', async () => {
+      const { provider, document } = await open('multi-table.duckdb');
+      try {
+        await provider.handleRunQuery(document, { type: 'run-query', seq: 2, sql: 'SELECT * FROM customers' });
+        const { catalog } = await provider.handleGetCatalog(document, request(3));
+        assert.deepStrictEqual(catalog!.tables.map((t) => t.name), ['customer_totals', 'customers', 'orders']);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('answers the error text when the file is not open, so the popup never waits for ever', async () => {
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const unopened = provider.openCustomDocument(fixtureUri('multi-table.duckdb'));
+      assert.deepStrictEqual(await provider.handleGetCatalog(unopened, request(1)), { seq: 1, error: QUERY_UNAVAILABLE_MESSAGE });
+    });
+  });
+
   /**
    * Live refresh: `handleReload` is what the file watcher, the toolbar button and
    * `tablas.refresh` all end up calling. Tested directly for the same reason as
@@ -863,6 +923,22 @@ describe('DuckdbEditorProvider Integration', () => {
         assert.notStrictEqual(document.handle, old, 'a fresh handle replaces the old one');
         await waitUntil(() => !fs.existsSync(old.tempFilePath!), 'the old handle should be closed');
         assert.ok(fs.existsSync(document.handle!.tempFilePath!), 'the new handle stays open');
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('gives the reloaded database its own catalog, so a rebuilt table shows up in completion', async () => {
+      copyFixture('simple.duckdb');
+      const { provider, document } = await openTarget();
+      try {
+        const before = await provider.handleGetCatalog(document, { type: 'get-catalog', seq: 1 });
+        assert.deepStrictEqual(before.catalog!.tables.map((t) => t.name), ['people']);
+        copyFixture('multi-table.duckdb');
+        const outcome = await provider.handleReload(document);
+        assert.strictEqual(outcome?.success, true);
+        const after = await provider.handleGetCatalog(document, { type: 'get-catalog', seq: 2 });
+        assert.deepStrictEqual(after.catalog!.tables.map((t) => t.name), ['customer_totals', 'customers', 'orders']);
       } finally {
         document.dispose();
       }

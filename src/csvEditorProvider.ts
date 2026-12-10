@@ -25,6 +25,8 @@ import { createFileQuerySession, queryInfoFor } from './fileSqlHost';
 import type { CsvReadOptions } from './fileSqlEngine';
 import type { QuerySession } from './querySession';
 import {
+  type CatalogPayload,
+  type GetCatalogMessage,
   type QueryPayload,
   routeQueryMessage,
   type RunQueryMessage,
@@ -151,6 +153,7 @@ export class CsvEditorProvider
             run: (run) => this.handleRunQuery(document, run),
             cancel: (seq) => this.handleCancelQuery(document, seq),
             close: (seq) => this.handleCloseResult(document, seq),
+            catalog: (request) => this.handleGetCatalog(document, request),
           },
           (reply) => webview.postMessage(reply)
         );
@@ -246,6 +249,15 @@ export class CsvEditorProvider
   /** The webview stopped showing the result made by run `seq`: drop its table. */
   public async handleCloseResult(document: CsvDocument, seq: number): Promise<void> {
     await this.sqlSession(document).closeResult(seq);
+  }
+
+  /**
+   * The SQL box's completion catalog: the file's view and its columns, plus functions and keywords.
+   * The first one opens the engine, so DuckDB sniffs the file before the first query. Public for
+   * integration tests.
+   */
+  public handleGetCatalog(document: CsvDocument, message: GetCatalogMessage): Promise<CatalogPayload> {
+    return this.sqlSession(document).catalog(message);
   }
 
   private async loadAndParseCsv(document: CsvDocument): Promise<CsvParseOutcome> {

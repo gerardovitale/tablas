@@ -266,6 +266,22 @@ describe('ParquetEditorProvider Integration', () => {
       }
     });
 
+    it('lists the file\'s view and its columns for completion, and leaves a result\'s table out', async () => {
+      const { provider, document } = providerAndDocument('filter.parquet');
+      try {
+        await provider.handleRunQuery(document, { type: 'run-query', seq: 2, sql: 'select * from filter' });
+        const payload = await provider.handleGetCatalog(document, { type: 'get-catalog', seq: 9 });
+        assert.strictEqual(payload.seq, 9);
+        assert.strictEqual(payload.error, undefined);
+        const tables = payload.catalog!.tables;
+        assert.deepStrictEqual(tables.map((t) => [t.schema, t.name, t.type]), [['main', 'filter', 'view']]);
+        assert.deepStrictEqual(tables[0].columns.map((c) => c.name).slice(0, 3), ['id', 'name', 'city']);
+        assert.ok(payload.catalog!.functions.includes('sum'));
+      } finally {
+        document.dispose();
+      }
+    });
+
     it('runs a query, and serves statistics and filters of its result by result seq', async () => {
       const { provider, document } = providerAndDocument('filter.parquet');
       try {

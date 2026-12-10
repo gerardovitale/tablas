@@ -16,10 +16,14 @@ import type { FilterMessage, FilterPayload } from './filterMessage';
 import {
   queryPayload,
   QUERY_CANCELLED_MESSAGE,
+  QUERY_UNAVAILABLE_MESSAGE,
   RESULT_GONE_REASON,
+  type CatalogPayload,
+  type GetCatalogMessage,
   type QueryPayload,
   type RunQueryMessage,
 } from './queryMessage';
+import { catalogPayload } from './sqlCatalog';
 import type { StatsPayload } from './statsMessage';
 import { errorMessage, type ParsedTable } from './tableData';
 
@@ -156,6 +160,23 @@ export class QuerySession {
     } catch (err) {
       reportFilterFailure(err);
       return filterPayload(message, { failedReason: FILTER_FAILED_REASON });
+    }
+  }
+
+  /**
+   * The completion catalog (see `duckdbCatalog`), opening the engine first if this is the first
+   * use: for a CSV that means DuckDB sniffs the file before the first query. An engine that cannot
+   * open is the error text, so the popup can say so; it is retried on the next request.
+   */
+  public async catalog(message: GetCatalogMessage): Promise<CatalogPayload> {
+    try {
+      const opened = await this.opened();
+      if ('error' in opened) {
+        return { seq: message.seq, error: opened.error };
+      }
+      return await catalogPayload(message, opened, QUERY_UNAVAILABLE_MESSAGE);
+    } catch (err) {
+      return { seq: message.seq, error: errorMessage(err) };
     }
   }
 
