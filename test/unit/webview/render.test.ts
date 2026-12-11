@@ -6892,6 +6892,18 @@ describe('webview main.js sql completion', () => {
       }
       assert.ok(true);
     });
+
+    it('walks a long run of unclosed brackets once, not once per bracket', () => {
+      const { dom } = ready();
+      // Quadratic work on these takes minutes; linear takes well under a second even under coverage.
+      for (const text of ['('.repeat(50000) + ' select ', '(select '.repeat(12000)]) {
+        input(dom).value = text;
+        input(dom).setSelectionRange(text.length, text.length);
+        const started = Date.now();
+        ctrlSpace(dom);
+        assert.ok(Date.now() - started < 1500, `took ${Date.now() - started} ms for ${text.length} characters`);
+      }
+    });
   });
 
   describe('a catalog that was cut short', () => {

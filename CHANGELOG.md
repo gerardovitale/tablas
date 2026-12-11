@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - Viewing, filtering or sorting an Excel sheet with gaps (empty rows or cells between the data) no longer fills those gaps in memory for as long as the file stays open.
+- The SQL box's completion no longer stalls on a long run of unclosed brackets (opening the popup, for example with Ctrl+Space, after pasting thousands of `(` took seconds; now milliseconds).
 
 ## [0.3.0] - 2026-12-03
 

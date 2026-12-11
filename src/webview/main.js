@@ -3796,6 +3796,20 @@
       }
       for (const i of stack) { match[i] = n; }
     }
+    // Jump tables, so that a run of thousands of `(` is walked once, not once per bracket:
+    // `pastParens[i]` is the first token at or after i that is not `(`; `pastUnclosed[i]` the first that
+    // is not a `(` that is never closed.
+    /** @type {number[]} */
+    const pastParens = new Array(n + 1);
+    /** @type {number[]} */
+    const pastUnclosed = new Array(n + 1);
+    pastParens[n] = n;
+    pastUnclosed[n] = n;
+    for (let i = n - 1; i >= 0; i--) {
+      const paren = S[i].kind === 'punct' && S[i].text === '(';
+      pastParens[i] = paren ? pastParens[i + 1] : i;
+      pastUnclosed[i] = paren && match[i] >= n ? pastUnclosed[i + 1] : i;
+    }
     const isOpener = (/** @type {number} */ i) => S[i].kind === 'punct' && OPENERS[S[i].text] !== undefined;
     /** The token after `i`, stepping over a whole bracketed group. */
     const next = (/** @type {number} */ i, /** @type {number} */ b) => (isOpener(i) ? Math.min(match[i] + 1, b) : i + 1);
@@ -3824,14 +3838,14 @@
     };
     /** Does the query starting at `i` begin with SELECT/WITH/FROM/VALUES/TABLE, past any opening brackets? */
     const startsQuery = (/** @type {number} */ i) => {
-      while (i < n && S[i].text === '(') { i++; }
-      return i < n && SUBQUERY_STARTERS.has(S[i].kw);
+      const j = pastParens[i];
+      return j < n && SUBQUERY_STARTERS.has(S[j].kw);
     };
     /** Drops brackets that wrap the whole of [a, b). */
     const unwrap = (/** @type {number} */ a, /** @type {number} */ b) => {
       while (a < b && S[a].text === '(') {
         const m = match[a];
-        if (m === b - 1) { a++; b--; } else if (m >= n && b === n) { a++; } else { break; }
+        if (m === b - 1) { a++; b--; } else if (m >= n && b === n) { a = Math.min(pastUnclosed[a], b); } else { break; }
       }
       return /** @type {[number, number]} */ ([a, b]);
     };
