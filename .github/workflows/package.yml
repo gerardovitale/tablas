@@ -26,8 +26,8 @@ jobs:
     name: lint, types, unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -50,8 +50,8 @@ jobs:
           - { target: win32-x64, os: windows-latest }
           - { target: win32-arm64, os: windows-11-arm }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -62,7 +62,7 @@ jobs:
       - run: npm run compile:production
       - run: node scripts/smoke-package.js
       - run: vsce package --target ${{ matrix.target }} -o tablas-${{ matrix.target }}.vsix
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vsix-${{ matrix.target }}
           path: tablas-${{ matrix.target }}.vsix
@@ -80,7 +80,7 @@ jobs:
           - { target: alpine-x64, os: ubuntu-latest }
           - { target: alpine-arm64, os: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: build, smoke-test and package in node:20-alpine
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e HUSKY=0 \
@@ -92,7 +92,7 @@ jobs:
               node scripts/smoke-package.js
               vsce package --target ${{ matrix.target }} -o tablas-${{ matrix.target }}.vsix
             '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vsix-${{ matrix.target }}
           path: tablas-${{ matrix.target }}.vsix
