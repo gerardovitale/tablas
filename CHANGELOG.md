@@ -16,7 +16,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Running a query from the SQL box no longer stalls on a long unterminated `/*` comment (a 100k-character paste blocked the extension host for about a second per Run; now milliseconds).
 - The SQL box now parses and binds a query once instead of twice, so a `read_csv` or remote source is not sniffed or fetched twice per Run, and a refused `EXPORT DATABASE '<folder>'` no longer creates its folder.
 - Viewing, filtering or sorting an Excel sheet with gaps (empty rows or cells between the data) no longer fills those gaps in memory for as long as the file stays open.
-- The SQL box's completion no longer stalls on a long run of unclosed brackets (opening the popup, for example with Ctrl+Space, after pasting thousands of `(` took seconds; now milliseconds).
 
 ## [0.3.0] - 2026-12-03
 
