@@ -1590,6 +1590,8 @@ describe('duckdbRunQuery (the read-only SQL box)', () => {
           ['CREATE TABLE t AS SELECT 1', /a CREATE statement/],
           ['INSERT INTO orders VALUES (9, 9, 9)', /an INSERT statement/],
           ['DROP TABLE orders', /a DROP statement/],
+          // The first word is found as DuckDB's lexer finds it, not only in the plain case.
+          [`SELECT 1; \u00a0EXPORT DATABASE '${path.join(dir, 'exp')}'`, /an EXPORT statement/],
           // A read first must not let a later write through.
           [`SELECT 1; COPY (SELECT 1) TO '${target}'`, /a COPY statement/],
         ];
@@ -1602,6 +1604,8 @@ describe('duckdbRunQuery (the read-only SQL box)', () => {
           }
         }
         assert.strictEqual(fsSync.existsSync(target), false, 'a refused COPY must not write its file');
+        // Refused by its first word, before anything binds it: binding creates the folder.
+        assert.strictEqual(fsSync.existsSync(path.join(dir, 'exp')), false, 'a refused EXPORT must not create its folder');
         assert.strictEqual((await readDuckdbTable(handle, 'orders')).rowCount, 3);
       });
     } finally {
@@ -1634,6 +1638,23 @@ describe('duckdbRunQuery (the read-only SQL box)', () => {
       });
     } finally {
       fsSync.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs several statements in order and returns the last one, binding each once', async () => {
+    const outcome = await run('multi-table.duckdb', 'SELECT 1 AS a; -- note\nSELECT 2 AS b; SELECT 3 AS c');
+    assert.ok(outcome && 'data' in outcome);
+    if (outcome && 'data' in outcome) {
+      assert.deepStrictEqual(outcome.data.headers, ['c']);
+      assert.deepStrictEqual(outcome.data.rows, [['3']]);
+    }
+  });
+
+  it('answers a huge unterminated block comment at once, with DuckDB\'s own error', async () => {
+    const outcome = await run('multi-table.duckdb', '/*' + ' '.repeat(90_000));
+    assert.ok(outcome && 'error' in outcome);
+    if (outcome && 'error' in outcome) {
+      assert.notStrictEqual(outcome.error, 'Type a query to run.');
     }
   });
 

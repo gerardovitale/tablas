@@ -13,6 +13,7 @@ import {
   version,
   type DuckDBConnection,
   type DuckDBDataChunk,
+  type DuckDBPreparedStatement,
   type DuckDBResult,
   type DuckDBType,
   type Json,
@@ -48,6 +49,7 @@ import type { SortRequest } from './filterMessage';
 import { SORT_ROW_NUMBER } from './sort';
 import { QUERY_CANCELLED_MESSAGE, RESULT_GONE_REASON, type QueryOutcome } from './queryMessage';
 import { describeSniffedFormat, looksLikeSuffix, sniffFormat } from './formatSniff';
+import { leadingWords } from './sqlScan';
 import { quoteIdentifier, quoteIdentifierIfNeeded, quoteSqlString } from './sqlNames';
 import {
   clampMaxRows,
@@ -1161,6 +1163,28 @@ const READ_STATEMENT_TYPES: ReadonlySet<StatementType> = new Set([
 const EXPLAIN_ANALYZE_PATTERN = /\banaly[sz]e\b/i;
 const EXPLAIN_ANALYZE_REFUSAL = 'EXPLAIN ANALYZE runs the statement it explains, so it is not available here. Use EXPLAIN instead.';
 
+// Writers recognisable by their first word, refused before anything is prepared:
+// binding can already act (`EXPORT DATABASE '<dir>'` creates `<dir>` while binding).
+// Every other text (`WITH .. INSERT`, `PRAGMA ..`) is typed by `prepare`, which stays
+// the authority.
+const REFUSED_LEADING_WORDS: ReadonlyMap<string, StatementType> = new Map([
+  ['COPY', StatementType.COPY],
+  ['EXPORT', StatementType.EXPORT],
+  ['INSTALL', StatementType.LOAD],
+  ['LOAD', StatementType.LOAD],
+  ['ATTACH', StatementType.ATTACH],
+  ['DETACH', StatementType.DETACH],
+  ['CREATE', StatementType.CREATE],
+  ['INSERT', StatementType.INSERT],
+  ['UPDATE', StatementType.UPDATE],
+  ['DELETE', StatementType.DELETE],
+  ['DROP', StatementType.DROP],
+  ['ALTER', StatementType.ALTER],
+  ['CALL', StatementType.CALL],
+  ['SET', StatementType.SET],
+  ['VACUUM', StatementType.VACUUM],
+]);
+
 function refusal(statementType: StatementType): string {
   const label = statementType === StatementType.LOAD ? 'INSTALL or LOAD' : (StatementType[statementType] ?? 'different');
   const article = /^[AEIOU]/.test(label) ? 'an' : 'a';
@@ -1210,16 +1234,22 @@ export function duckdbRunQuery(
   maxRowsInput: number,
   options: { shouldRun?: () => boolean; resultSeq?: number; signal?: AbortSignal } = {}
 ): Promise<QueryOutcome | undefined> {
-  // Comments and semicolons alone are no query either (DuckDB answers them with
-  // "Error in native callback"). Only used for this check, so a `--` inside a
-  // string literal being stripped too is harmless.
-  if (/^[\s;]*$/.test(sql.replace(/\/\*[\s\S]*?\*\//g, '').replace(/--[^\n]*/g, ''))) {
-    return Promise.resolve({ error: 'Type a query to run.' });
-  }
   if (sql.length > queryLimits.maxSqlLength) {
     return Promise.resolve({
       error: `The query is too long (${sql.length.toLocaleString()} characters; the limit is ${queryLimits.maxSqlLength.toLocaleString()}).`,
     });
+  }
+  const words = leadingWords(sql);
+  // Comments and semicolons alone are no query either (DuckDB answers them with
+  // "Error in native callback").
+  if (words.length === 0) {
+    return Promise.resolve({ error: 'Type a query to run.' });
+  }
+  for (const word of words) {
+    const refused = REFUSED_LEADING_WORDS.get(word);
+    if (refused !== undefined) {
+      return Promise.resolve({ error: refusal(refused) });
+    }
   }
   const { signal } = options;
   const cancelled: QueryOutcome = { error: QUERY_CANCELLED_MESSAGE, cancelled: true };
@@ -1235,19 +1265,17 @@ export function duckdbRunQuery(
     const onAbort = (): void => handle.connection.interrupt();
     signal?.addEventListener('abort', onAbort);
     let stream: DuckDBResult | undefined;
+    // Bound once: these are what runs below, so the text is never parsed or bound again.
+    const prepared: DuckDBPreparedStatement[] = [];
     try {
       const statements = await handle.connection.extractStatements(sql);
       for (let i = 0; i < statements.count; i++) {
         if (signal?.aborted) {
           return cancelled;
         }
-        const prepared = await statements.prepare(i);
-        const { statementType } = prepared;
-        try {
-          prepared.destroySync();
-        } catch {
-          // best effort: only the type was wanted, and GC frees it anyway
-        }
+        const statement = await statements.prepare(i);
+        prepared.push(statement);
+        const { statementType } = statement;
         if (!READ_STATEMENT_TYPES.has(statementType)) {
           return { error: refusal(statementType) };
         }
@@ -1264,7 +1292,18 @@ export function duckdbRunQuery(
       if (signal?.aborted) {
         return cancelled;
       }
-      stream = await handle.connection.stream(sql);
+      // As `connection.stream(sql)` does: all but the last run to completion (and are freed), the last streams.
+      for (let i = 0; i < prepared.length - 1; i++) {
+        try {
+          await prepared[i].run();
+        } finally {
+          prepared[i].destroySync();
+        }
+        if (signal?.aborted) {
+          return cancelled;
+        }
+      }
+      stream = await prepared[prepared.length - 1].stream();
       const headers = stream.columnNames();
       const types = stream.columnTypes();
       // Streamed, so `SELECT * FROM huge_table` never materializes more than `cap` + one chunk.
@@ -1357,6 +1396,13 @@ export function duckdbRunQuery(
         stream?.closeSync();
       } catch {
         // best effort: the connection is only blocked if the result stays open
+      }
+      for (const statement of prepared) {
+        try {
+          statement.destroySync();
+        } catch {
+          // best effort: GC frees it anyway
+        }
       }
     }
   });

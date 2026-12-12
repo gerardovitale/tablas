@@ -5,7 +5,7 @@ Open follow-ups for Tablas that are not done yet. When an item ships, delete it 
 - **Priority:** P1 = blocks the first Marketplace release, or an advertised behavior is broken or can freeze the extension host; P2 = soon after release (scale, robustness, top features); P3 = cleanup and polish.
 - **Size:** S = under an hour, M = a few hours, L = a day or more.
 
-Current milestone: **0.1.0 is published** (2026-11-21, all 8 platform targets). Next: confirm it works as installed from the Marketplace (P-3). In-table find is done and waits in `[Unreleased]` for the next release.
+Current milestone: **0.3.0 is published** (2026-12-03; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace (P-3). In-table find is done and waits in `[Unreleased]` for the next release.
 
 ## Release order
 
@@ -95,10 +95,6 @@ The host does `COUNT(*)`, a `maxRows` read and the dbt descriptions for the sele
 
 `TableRef.name` for a table outside `main` is `schema.table`, so a `main` table `"a.b"` and table `b` in schema `a` get the same id, and the picker, reads, stats and filters resolve both to the last one listed (silent wrong data). Same for a schema name with a dot. Acceptance: an unambiguous id for non-`main` refs (or qualify the `main` one on a duplicate), with a fixture holding both.
 
-### Q-6 · The SQL box binds every statement twice, and `EXPORT DATABASE` leaves a folder · P3 · M
-
-Each statement is `prepare`d to learn its type (binding, which for `read_csv`/remote sources can mean sniffing or fetching), then `streamAndReadUntil(sql)` parses and binds the whole text again. A refused `EXPORT DATABASE '<dir>'` still creates `<dir>` while binding. Acceptance: classify without binding, or run the prepared statements instead of re-parsing, and refuse by leading keyword before preparing.
-
 ### Q-7 · Per-file last-table entries are never pruned · P3 · S
 
 `tablas.lastTable:<uri>` stays in `workspaceState` for every file ever opened. (The SQL box no longer stores query text, so there are no `tablas.lastQuery:*` keys to prune; no build that wrote them was ever published.) Acceptance: cap the number of remembered files (drop the least recently used) or drop entries for files that no longer exist.
@@ -117,9 +113,9 @@ Cosmetic. The big mismatch seen in the V-1 smoke test (a dark window painted wit
 
 Acceptance: for Dark+, Light+, One Dark Pro and a high-contrast theme, a sample query (keywords, functions, types, strings, numbers, comments, quoted identifiers, operators, plain identifiers) shows the same colors as a `.sql` editor tab, side by side (Developer: Inspect Editor Tokens and Scopes lists each token's scope). Add the finer token classes if needed (extend `SQL_TOKEN_CLASSES`, the tokenizer, the CSS variables and the tests together).
 
-### Q-10 · The comment-stripping regex is quadratic on an unterminated `/*` · P3 · S
+### Q-21 · The statements before the last one of a multi-statement query are fully materialized · P3 · S
 
-The statement splitter/classifier in the SQL path strips comments with a regex that backtracks on a `/*` that never closes: a 100k-character paste blocks the extension host for about 0.8 s per Run. Acceptance: replace it with a single forward scan (like `tokenizeSql` in the webview), with a test on a 100k `/*` input that finishes in milliseconds.
+`duckdbRunQuery` runs every statement but the last with `run()` (what node-api's `runUntilLast` did too), which buffers its whole result with no row or byte cap; only the 30 s limit bounds it. `SELECT * FROM huge_table; SELECT 1` fills the extension host with the first result. Acceptance: `stream()` those statements, `fetchChunk()` until done without keeping the rows (or stop at once), close each result, and add a test with a wide first statement.
 
 ### Q-18 · The old result's table is dropped before the webview shows the new one · P3 · S
 
@@ -136,7 +132,7 @@ The completion popup reads the columns of CTEs and subqueries from the query tex
 - a select item with no alias that is an expression (DuckDB names it after the expression's text), and `COLUMNS(..)`;
 - `* RENAME (..)`, `PIVOT` / `UNPIVOT` output, and the columns of an `UNNEST` or a `LATERAL` join.
 
-Acceptance: decide whether a host request may bind a fragment to learn its columns (for example `DESCRIBE <fragment>` under `runExclusive`, with a short timeout, debounced, and only for a fragment the statement guard accepts). Binding can sniff or fetch, and a refused `EXPORT DATABASE '<dir>'` still creates its folder while binding (Q-6), so read-only binding may need Q-6 first. If it is allowed, the columns it returns appear in the popup like the others, with tests against fixtures. Otherwise say in `CLAUDE.md` that the text scan is the whole story and close this.
+Acceptance: decide whether a host request may bind a fragment to learn its columns (for example `DESCRIBE <fragment>` under `runExclusive`, with a short timeout, debounced, and only for a fragment the statement guard accepts). Binding can sniff or fetch, so it would need the same care as the statement guard (refuse by leading keyword first, bind once). If it is allowed, the columns it returns appear in the popup like the others, with tests against fixtures. Otherwise say in `CLAUDE.md` that the text scan is the whole story and close this.
 
 ### Q-16 follow-ups: SQL for SQLite and XLSX · P3 · M
 

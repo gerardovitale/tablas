@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Column sort.** An arrow beside each column name (shown when you point at the header, and always on the sorted column) sorts the whole table by that column: ascending, then descending, then back to the file's own order. It sorts every row, not just those on screen, and works together with the filters, on every format and on a SQL result. Empty cells (and NULL) go last both ways, and rows with equal values keep their order. Numbers sort by value: in a CSV or Excel sheet, numeric text sorts as a number, before other text. Text sorts by character code (`B` before `a`), the way DuckDB and SQLite do. A refresh keeps the sort.
 
 ### Fixed
+- Running a query from the SQL box no longer stalls on a long unterminated `/*` comment (a 100k-character paste blocked the extension host for about a second per Run; now milliseconds).
+- The SQL box now parses and binds a query once instead of twice, so a `read_csv` or remote source is not sniffed or fetched twice per Run, and a refused `EXPORT DATABASE '<folder>'` no longer creates its folder.
 - Viewing, filtering or sorting an Excel sheet with gaps (empty rows or cells between the data) no longer fills those gaps in memory for as long as the file stays open.
 - The SQL box's completion no longer stalls on a long run of unclosed brackets (opening the popup, for example with Ctrl+Space, after pasting thousands of `(` took seconds; now milliseconds).
 
