@@ -25,21 +25,40 @@ function isWordPart(ch: string): boolean {
  * result means there is nothing to run (only whitespace, `;` and closed comments).
  */
 export function leadingWords(sql: string): string[] {
+  return statementTokens(sql, 1, false).map((tokens) => tokens[0]);
+}
+
+/**
+ * The first `count` tokens of each statement that has any content, scanned like `leadingWords`
+ * (so a comment, string or quoted name never shows up as a token): a word is upper-cased, a quoted
+ * name, a string or a `$$` body is `''`, and any other character (punctuation, a digit) is that
+ * character itself (all of them `''` when `punctuation` is false), so `PRAGMA main.table_info(t)` is `PRAGMA`, `MAIN`, `.`, `TABLE_INFO`, `(` and
+ * `PRAGMA query_only = 0` has `=` where the first has `.`. Used to read what a `PRAGMA` names. With
+ * `stopAfter`, scanning ends once that many statements have their `count` tokens.
+ */
+export function statementTokens(sql: string, count: number, punctuation = true, stopAfter?: number): string[][] {
   const n = sql.length;
-  const words: string[] = [];
-  let started = false; // the statement being read has produced its first token
-  const begin = (word: string): void => {
-    if (!started) {
-      words.push(word);
-      started = true;
+  const statements: string[][] = [];
+  let current: string[] | undefined; // the statement being read, once it has produced a token
+  const add = (token: string): void => {
+    if (current === undefined) {
+      current = [];
+      statements.push(current);
+    }
+    if (current.length < count) {
+      current.push(token);
     }
   };
   let i = 0;
   while (i < n) {
+    // `stopAfter` statements have their tokens: the rest of the text is not scanned.
+    if (stopAfter !== undefined && statements.length >= stopAfter && current !== undefined && current.length >= count) {
+      break;
+    }
     const ch = sql[i];
     const next = sql[i + 1];
     if (ch === ';') {
-      started = false;
+      current = undefined;
       i++;
     } else if (WHITESPACE.test(ch)) {
       i++;
@@ -51,7 +70,7 @@ export function leadingWords(sql: string): string[] {
     } else if (ch === '/' && next === '*') {
       const close = endOfBlockComment(sql, i);
       if (close === -1) {
-        begin(''); // unterminated: DuckDB reports it, so it counts as content
+        add(''); // unterminated: DuckDB reports it, so it counts as content
       }
       i = close === -1 ? n : close;
     } else if (isWordStart(ch)) {
@@ -61,21 +80,21 @@ export function leadingWords(sql: string): string[] {
       }
       // `E'..'` is an escape string: the letter belongs to the string, not to a word.
       const isEscapeString = j === i + 1 && (ch === 'E' || ch === 'e') && sql[j] === "'";
-      begin(isEscapeString ? '' : sql.slice(i, j).toUpperCase());
+      add(isEscapeString ? '' : sql.slice(i, j).toUpperCase());
       i = isEscapeString ? endOfQuoted(sql, j, true) : j;
+    } else if (ch === "'" || ch === '"') {
+      add('');
+      i = endOfQuoted(sql, i, false);
+    } else if (ch === '$' && next === '$') {
+      add('');
+      const close = sql.indexOf('$$', i + 2);
+      i = close === -1 ? n : close + 2;
     } else {
-      begin('');
-      if (ch === "'" || ch === '"') {
-        i = endOfQuoted(sql, i, false);
-      } else if (ch === '$' && next === '$') {
-        const close = sql.indexOf('$$', i + 2);
-        i = close === -1 ? n : close + 2;
-      } else {
-        i++;
-      }
+      add(punctuation ? ch : '');
+      i++;
     }
   }
-  return words;
+  return statements;
 }
 
 /** Index just past the (nesting) block comment that opens at `start`; -1 when it never closes. */

@@ -24,6 +24,17 @@ const extensionConfig = {
   minify: production,
 };
 
+// The SQL box's worker thread for SQLite files (src/sqliteQueryWorker.ts): its own bundle, since a
+// worker needs a file of its own. sql.js stays external here too (its .wasm is found with
+// require.resolve), and nothing of DuckDB or `vscode` may end up in it.
+/** @type {import('esbuild').BuildOptions} */
+const workerConfig = {
+  ...extensionConfig,
+  entryPoints: ['src/sqliteQueryWorker.ts'],
+  outfile: 'dist/sqliteQueryWorker.js',
+  external: ['sql.js'],
+};
+
 /** @type {import('esbuild').BuildOptions} */
 const webviewConfig = {
   entryPoints: ['src/webview/main.js'],
@@ -38,15 +49,17 @@ const webviewConfig = {
 
 async function build() {
   if (watch) {
-    const [extCtx, webCtx] = await Promise.all([
+    const contexts = await Promise.all([
       esbuild.context(extensionConfig),
+      esbuild.context(workerConfig),
       esbuild.context(webviewConfig),
     ]);
-    await Promise.all([extCtx.watch(), webCtx.watch()]);
+    await Promise.all(contexts.map((context) => context.watch()));
     console.log('Watching for changes...');
   } else {
     await Promise.all([
       esbuild.build(extensionConfig),
+      esbuild.build(workerConfig),
       esbuild.build(webviewConfig),
     ]);
     console.log('Build complete.');

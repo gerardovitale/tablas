@@ -48,7 +48,7 @@ import {
 
 type SqlJsStatic = Awaited<ReturnType<typeof initSqlJs>>;
 type SqliteDatabase = InstanceType<SqlJsStatic['Database']>;
-type SqlCellValue = number | string | Uint8Array | null;
+export type SqlCellValue = number | string | Uint8Array | null;
 
 export interface SqliteHandle {
   readonly db: SqliteDatabase;
@@ -85,12 +85,12 @@ function loadSqlJs(): Promise<SqlJsStatic> {
  * cannot pass for text; NULL stays NULL. Every read of a table's rows goes through this, in SQL,
  * so the table, a filter's rows and the filter predicate all see one text.
  */
-function sqliteTextExpr(column: string): string {
+export function sqliteTextExpr(column: string): string {
   return `CASE typeof(${column}) WHEN 'blob' THEN quote(${column}) ELSE CAST(${column} AS TEXT) END`;
 }
 
 /** A row read through `sqliteTextExpr`: every value is text or NULL. */
-function textRow(values: SqlCellValue[]): Cell[] {
+export function textRow(values: SqlCellValue[]): Cell[] {
   return values.map((value) => (value === null ? null : String(value)));
 }
 
@@ -293,8 +293,7 @@ function buildColumnStats(
 }
 
 /** The uncached work behind `sqliteTableStats`; may throw. */
-function computeSqliteStats(handle: SqliteHandle, tableName: string): TableStats | undefined {
-  const quotedTable = quoteIdentifier(tableName);
+function computeSqliteStats(handle: SqliteHandle, quotedTable: string, tableInfoSql: string | null): TableStats | undefined {
   const totalRowCount = Number(handle.db.exec(`SELECT COUNT(*) FROM ${quotedTable}`)[0]?.values[0]?.[0] ?? 0);
   // Zero rows still need the column names, which db.exec drops (see readSqliteTable).
   const probe = handle.db.prepare(`SELECT * FROM ${quotedTable} LIMIT 0`);
@@ -335,7 +334,7 @@ function computeSqliteStats(handle: SqliteHandle, tableName: string): TableStats
   }
   // Declared types, by position (`table_info` lists a table's or view's columns in result order).
   // An expression column has none. Skipped when the counts disagree rather than guess.
-  const declared = handle.db.exec(`PRAGMA table_info(${quotedTable})`)[0]?.values ?? [];
+  const declared = tableInfoSql === null ? [] : (handle.db.exec(tableInfoSql)[0]?.values ?? []);
   if (declared.length === columns.length) {
     declared.forEach((info, i) => {
       const type = typeof info[2] === 'string' ? clipNativeType(info[2]) : '';
@@ -358,17 +357,33 @@ function computeSqliteStats(handle: SqliteHandle, tableName: string): TableStats
  * is remembered per handle.
  */
 export function sqliteTableStats(handle: SqliteHandle, tableName: string): TableStats | undefined {
-  const cached = statsCache.lookup(handle, tableName);
+  const quoted = quoteIdentifier(tableName);
+  return sqliteSourceStats(handle, tableName, quoted, `PRAGMA table_info(${quoted})`);
+}
+
+/**
+ * `sqliteTableStats` for any readable source: `quotedTable` is how SQL names it (a table, a view,
+ * or a query result's `temp."..."` table) and `key` what its outcome is remembered under, which
+ * must be unique for the handle's lifetime (a result's table name is). `tableInfoSql` is the
+ * `PRAGMA table_info(..)` that names the declared types (`null`: the source has none).
+ */
+export function sqliteSourceStats(
+  handle: SqliteHandle,
+  key: string,
+  quotedTable: string,
+  tableInfoSql: string | null
+): TableStats | undefined {
+  const cached = statsCache.lookup(handle, key);
   if (cached.hit) {
     return cached.stats;
   }
   let stats: TableStats | undefined;
   try {
-    stats = computeSqliteStats(handle, tableName);
+    stats = computeSqliteStats(handle, quotedTable, tableInfoSql);
   } catch (err) {
     reportStatsFailure(err);
   }
-  statsCache.store(handle, tableName, stats);
+  statsCache.store(handle, key, stats);
   return stats;
 }
 
@@ -428,11 +443,21 @@ export function sqliteTableFilter(
   maxRows: number,
   sort?: SortRequest
 ): FilterOutcome {
+  return sqliteSourceFilter(handle, quoteIdentifier(tableName), specs, maxRows, sort);
+}
+
+/** `sqliteTableFilter` for any readable source named `quotedTable` in SQL (see `sqliteSourceStats`). */
+export function sqliteSourceFilter(
+  handle: SqliteHandle,
+  quotedTable: string,
+  specs: readonly ColumnFilterSpec[],
+  maxRows: number,
+  sort?: SortRequest
+): FilterOutcome {
   let state: FilterState | undefined;
   try {
     // Registering the UDF can throw (e.g. a closed database), so it lives inside the try.
     state = filterStateFor(handle);
-    const quotedTable = quoteIdentifier(tableName);
     const columnNames = columnNamesOf(handle, quotedTable);
     const columnCount = columnNames.length;
     if (columnCount === 0 || hasUnknownColumn(specs, columnCount, sort)) {
@@ -543,7 +568,7 @@ const KINDS_COLUMN_CHUNK = 250;
  * columns, which are renamed `c0..cN` so a view with duplicate names works. Never throws: a column
  * whose kind could not be read is `other` (drawn as text), and the statistics decide the rest.
  */
-function sqliteColumnKinds(handle: SqliteHandle, quotedTable: string, columnCount: number, rowLimit: number): ColumnKind[] {
+export function sqliteColumnKinds(handle: SqliteHandle, quotedTable: string, columnCount: number, rowLimit: number): ColumnKind[] {
   const kinds = new Array<ColumnKind>(columnCount).fill(rowLimit === 0 ? 'empty' : 'other');
   if (rowLimit === 0) {
     return kinds;

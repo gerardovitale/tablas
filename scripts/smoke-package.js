@@ -59,6 +59,9 @@ function checkLayout(files) {
   if (!files.includes('dist/extension.js')) {
     fail('dist/extension.js is not packaged (run `npm run compile:production` first)');
   }
+  if (!files.includes('dist/sqliteQueryWorker.js')) {
+    fail('dist/sqliteQueryWorker.js is not packaged (the SQL box for SQLite files needs it)');
+  }
   if (files.length > MAX_FILES) {
     fail(`${files.length} files, expected at most ${MAX_FILES}:\n  ${files.join('\n  ')}`);
   }
@@ -88,6 +91,7 @@ import * as path from 'path';
 import { duckdbRunQuery, parseDuckdb } from './src/duckdbParser';
 import { isFileSqlError, openFileSqlEngine } from './src/fileSqlEngine';
 import { parseSqlite } from './src/sqliteParser';
+import { SqliteQueryEngine } from './src/sqliteQueryEngine';
 (async () => {
   const read = (file: string) => new Uint8Array(fs.readFileSync(file));
   const [duckdbFile, sqliteFile, parquetFile, csvFile] = process.argv.slice(2);
@@ -127,6 +131,19 @@ import { parseSqlite } from './src/sqliteParser';
     }
     result[name] = { tables: outcome.data.tables.map((t) => t.name), rows: outcome.data.data.rowCount };
   }
+  // The SQL box over a SQLite file: the packaged worker script (next to this file) in its own thread.
+  const engine = new SqliteQueryEngine({
+    workerPath: path.join(__dirname, 'sqliteQueryWorker.js'),
+    loadBytes: async () => read(sqliteFile),
+  });
+  const table = (result.sqlite as { tables: string[] }).tables[0];
+  const sqlOutcome = await engine.run('select count(*) as n from "' + table + '"', 10, 1);
+  engine.dispose();
+  if (!sqlOutcome || 'error' in sqlOutcome) {
+    console.error('sqlite SQL box failed: ' + JSON.stringify(sqlOutcome));
+    process.exit(1);
+  }
+  result['sqlite-sql'] = { rows: Number(sqlOutcome.data.rows[0][0]) };
   console.log(JSON.stringify(result));
   process.exit(0);
 })();
@@ -165,7 +182,7 @@ async function runFromScratchFolder(files) {
         fail(`${format} opened but showed no data: ${output}`);
       }
     }
-    for (const format of ['parquet', 'csv', 'csv-bytes']) {
+    for (const format of ['parquet', 'csv', 'csv-bytes', 'sqlite-sql']) {
       if (!result[format] || !(result[format].rows > 0)) {
         fail(`${format} SQL engine opened but returned no rows: ${output}`);
       }

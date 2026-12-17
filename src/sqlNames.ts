@@ -48,10 +48,11 @@ export function quoteSqlString(text: string): string {
 /**
  * `name` as it is written in SQL: bare when it is a plain identifier (letters, digits and
  * underscores, not starting with a digit) that is not a keyword, quoted otherwise.
- * DuckDB folds the case of bare names, so `Sales` and `sales` are the same table.
+ * DuckDB folds the case of bare names, so `Sales` and `sales` are the same table. `keywords` are the
+ * lower-case words the engine does not accept as a bare name (DuckDB's by default).
  */
-export function quoteIdentifierIfNeeded(name: string): string {
-  return PLAIN_IDENTIFIER.test(name) && !DUCKDB_NON_UNRESERVED_KEYWORDS.has(name.toLowerCase())
+export function quoteIdentifierIfNeeded(name: string, keywords: ReadonlySet<string> = DUCKDB_NON_UNRESERVED_KEYWORDS): string {
+  return PLAIN_IDENTIFIER.test(name) && !keywords.has(name.toLowerCase())
     ? name
     : quoteIdentifier(name);
 }
@@ -76,6 +77,6 @@ export function viewNameForFile(fileName: string): string {
 }
 
 /** The starting query of the box for a file exposed as `viewName`. */
-export function suggestQueryFor(viewName: string): string {
-  return `select * from ${quoteIdentifierIfNeeded(viewName)} limit 5`;
+export function suggestQueryFor(viewName: string, keywords?: ReadonlySet<string>): string {
+  return `select * from ${quoteIdentifierIfNeeded(viewName, keywords)} limit 5`;
 }

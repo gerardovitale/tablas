@@ -5,7 +5,7 @@ Open follow-ups for Tablas that are not done yet. When an item ships, delete it 
 - **Priority:** P1 = blocks the first Marketplace release, or an advertised behavior is broken or can freeze the extension host; P2 = soon after release (scale, robustness, top features); P3 = cleanup and polish.
 - **Size:** S = under an hour, M = a few hours, L = a day or more.
 
-Current milestone: **0.4.0 is published** (2026-12-12; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3). `[Unreleased]` holds the SQLite `-wal` fix and the multi-statement query fix.
+Current milestone: **0.4.0 is published** (2026-12-12; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3). `[Unreleased]` holds the SQL box for SQLite, the SQLite `-wal` fix and the multi-statement query fix.
 
 ## Release order
 
@@ -130,9 +130,13 @@ The completion popup reads the columns of CTEs and subqueries from the query tex
 
 Acceptance: decide whether a host request may bind a fragment to learn its columns (for example `DESCRIBE <fragment>` under `runExclusive`, with a short timeout, debounced, and only for a fragment the statement guard accepts). Binding can sniff or fetch, so it would need the same care as the statement guard (refuse by leading keyword first, bind once). If it is allowed, the columns it returns appear in the popup like the others, with tests against fixtures. Otherwise say in `CLAUDE.md` that the text scan is the whole story and close this.
 
-### Q-16 follow-ups: SQL for SQLite and XLSX · P3 · M
+### Q-16 follow-up: SQL for XLSX · P3 · M
 
-Parquet and CSV shipped (see CHANGELOG). Still open: SQLite through `sql.js` (a read-only SQL box over its own engine, or by attaching the file to the in-memory DuckDB with its `sqlite` extension, which needs a network `INSTALL`, so not by default), and XLSX (DuckDB's Excel reader needs the same). Decide per format whether the box is worth a second engine.
+Parquet, CSV and SQLite shipped (see CHANGELOG). Still open: XLSX (DuckDB's Excel reader needs a network `INSTALL`, which the box refuses on purpose). Decide whether the box is worth a second engine for workbooks (for example the sheet's rows loaded into a temp table of the in-memory DuckDB, with every cell as text and no type detection).
+
+### Q-21 · The SQLite SQL box sees the file as of its first query, and a cancel loses the results · P3 · M
+
+The SQLite engine runs on its own copy of the database in a worker thread (CLAUDE.md, "SQL box for SQLite"): the bytes are read when the first request needs them and kept for respawns, so a file that changed since (or a `-wal` that grew) is not seen until the tab is reopened, and a Cancel or the 30 s limit ends the thread, which loses the open result (its stats and filters answer "no longer available"; the rows on screen stay). It also holds the file several times in memory while the box is in use (the viewer's handle, the engine's kept bytes for respawns, the copy sent to the worker and sql.js's own), which is a problem for a very large file. Acceptance: decide whether either matters. Options: re-read the file when its size/mtime changed before a run (`fileStamp`-style, as for DuckDB's reload; the SQLite viewer has no refresh yet, R-6), or keep the result's rows on the host so a respawn can restore them.
 
 ### W-1 · The table picker hard-codes DuckDB's `main` schema in the webview · P3 · S
 

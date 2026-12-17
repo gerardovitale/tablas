@@ -9,6 +9,19 @@ import {
   type SqliteHandle,
 } from './sqliteParser';
 import { resolveSqliteWal, sqliteWalLimits } from './sqliteWal';
+import { SqliteQueryEngine } from './sqliteQueryEngine';
+import { suggestSqliteQuery } from './sqliteQuery';
+import {
+  queryPayload,
+  routeQueryMessage,
+  QUERY_UNAVAILABLE_MESSAGE,
+  RESULT_GONE_REASON,
+  type CatalogPayload,
+  type GetCatalogMessage,
+  type QueryPayload,
+  type RunQueryMessage,
+} from './queryMessage';
+import { watchSqlTheme } from './sqlThemeHost';
 import { reportStatsFailure } from './columnStats';
 import {
   filterPayload,
@@ -19,7 +32,7 @@ import {
 } from './filter';
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
-import { emptyMultiTableData, errorMessage, type MultiTableParseOutcome } from './tableData';
+import { emptyMultiTableData, errorMessage, type MultiTableData, type MultiTableParseOutcome } from './tableData';
 import { initWebview } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
 
@@ -47,6 +60,24 @@ async function readSqliteWal(uri: vscode.Uri): Promise<{ wal?: Uint8Array; skipp
   }
 }
 
+/**
+ * The file's bytes with its `-wal` applied (`resolveSqliteWal`), and what that did, as a line for the
+ * user. The log is read **before** the file, so a checkpoint in between is harmless (BACKLOG R-6
+ * has the case that is not). `prefetched` predates the log: it is used only when there is none.
+ */
+async function readSqliteBytes(
+  uri: vscode.Uri,
+  prefetched?: Uint8Array
+): Promise<{ bytes: Uint8Array; note?: string }> {
+  const { wal, skipped } = await readSqliteWal(uri);
+  const read = prefetched !== undefined && wal === undefined ? prefetched : await vscode.workspace.fs.readFile(uri);
+  return resolveSqliteWal(read, { wal, skipped, name: `${path.posix.basename(uri.path)}-wal` });
+}
+
+/** What the SQL box says about the copy it runs on (shown under the box). */
+export const SQLITE_QUERY_NOTE =
+  'Queries run on a copy of the file read when the first one runs, so later changes to the file are not seen until you reopen it.';
+
 export class SqliteDocument implements vscode.CustomDocument {
   /** `prefetched`: see `DuckdbDocument`; the first load uses it instead of reading the file again. */
   constructor(
@@ -68,7 +99,15 @@ export class SqliteDocument implements vscode.CustomDocument {
   handle?: SqliteHandle;
   /** `seq` of the newest `filter` request received; an older one still queued is dropped. */
   filterSeq = 0;
+  /** The SQL box's engine (a worker thread with its own copy of the database), created on first use. */
+  query?: SqliteQueryEngine;
+  /** `seq` of the newest `run-query` received; an older one still queued never runs. */
+  querySeq = 0;
+  /** The run in flight (or waiting its turn) and how to stop it (see `handleCancelQuery`). */
+  queryRun?: { seq: number; controller: AbortController };
   dispose(): void {
+    this.queryRun?.controller.abort();
+    this.query?.dispose();
     this.handle?.close();
   }
 }
@@ -110,6 +149,23 @@ export class SqliteEditorProvider
     // handles every subsequent 'select-table' request against the same
     // already-open database.
     let hasLoadedInitial = false;
+    let panelDisposed = false;
+    const post = (message: unknown): void => {
+      if (panelDisposed) {
+        return;
+      }
+      try {
+        void webview.postMessage(message).then(undefined, () => undefined);
+      } catch {
+        // webview went away between the check and the call
+      }
+    };
+    // The SQL box's colours come from the active theme: sent after the ready handshake, and again when it changes.
+    const theme = watchSqlTheme(post);
+    webviewPanel.onDidDispose(() => {
+      panelDisposed = true;
+      theme.dispose();
+    });
     webview.onDidReceiveMessage(async (message) => {
       if (message?.type === 'ready') {
         // A real webview only posts 'ready' once per panel lifetime, but
@@ -123,6 +179,7 @@ export class SqliteEditorProvider
           return;
         }
         hasLoadedInitial = true;
+        void theme.send();
         const outcome = await this.loadInitial(document);
         await webview.postMessage({ type: 'sqlite-data', payload: outcome });
         this._onDidPostSqliteData.fire(outcome);
@@ -135,33 +192,56 @@ export class SqliteEditorProvider
           this._onDidPostSqliteData.fire(outcome);
         }
       } else if (isGetStatsMessage(message)) {
-        const payload = await this.handleGetStats(document, message.table);
+        const payload = await this.handleGetStats(document, message.table, message.result);
         if (payload) {
-          await webview.postMessage(statsDataMessage(payload, message.seq));
+          post(statsDataMessage(payload, message.seq));
         }
       } else if (isFilterMessage(message)) {
         const payload = await this.handleFilter(document, message);
         if (payload) {
-          await webview.postMessage(filterDataMessage(payload));
+          post(filterDataMessage(payload));
         }
+      } else {
+        await routeQueryMessage(
+          message,
+          {
+            run: (run) => this.handleRunQuery(document, run),
+            cancel: (seq) => this.handleCancelQuery(document, seq),
+            close: (seq) => this.handleCloseResult(document, seq),
+            catalog: (request) => this.handleGetCatalog(document, request),
+          },
+          post
+        );
       }
     });
+  }
+
+  /** The SQL box offered next to the table: the capability, the starting query and what the box runs on. */
+  private withQuery(data: MultiTableData): MultiTableData {
+    if (data.tables.length === 0) {
+      return data;
+    }
+    return {
+      ...data,
+      capabilities: { query: true },
+      querySuggestion: suggestSqliteQuery(data.selectedTable),
+      queryNote: SQLITE_QUERY_NOTE,
+    };
+  }
+
+  /** The document's SQL engine, started on first use from the bytes of the file (read again then). */
+  private engineFor(document: SqliteDocument): SqliteQueryEngine {
+    document.query ??= new SqliteQueryEngine({
+      workerPath: path.join(this.context.extensionPath, 'dist', 'sqliteQueryWorker.js'),
+      loadBytes: async () => (await readSqliteBytes(document.uri)).bytes,
+    });
+    return document.query;
   }
 
   /** First load: reads the file, opens the database, stashes the handle, reads the first table. */
   private async loadInitial(document: SqliteDocument): Promise<MultiTableParseOutcome> {
     try {
-      // The log before the file, so a checkpoint in between is harmless (BACKLOG R-6 has the
-      // case that is not). `prefetched` predates the log: use it only when there is none.
-      const { wal, skipped } = await readSqliteWal(document.uri);
-      const prefetched = document.takePrefetched();
-      const read =
-        prefetched !== undefined && wal === undefined ? prefetched : await vscode.workspace.fs.readFile(document.uri);
-      const { bytes, note } = resolveSqliteWal(read, {
-        wal,
-        skipped,
-        name: `${path.posix.basename(document.uri.path)}-wal`,
-      });
+      const { bytes, note } = await readSqliteBytes(document.uri, document.takePrefetched());
       if (bytes.byteLength === 0 && note === undefined) {
         return {
           success: true,
@@ -177,7 +257,7 @@ export class SqliteEditorProvider
       document.handle = opened;
 
       const tables = listSqliteTables(opened);
-      const data = readSelectedTable(opened, tables, undefined, getMaxRowsSetting());
+      const data = this.withQuery(readSelectedTable(opened, tables, undefined, getMaxRowsSetting()));
       return { success: true, data, errors: [] };
     } catch (err) {
       const message = errorMessage(err);
@@ -208,9 +288,12 @@ export class SqliteEditorProvider
     if (!document.handle) {
       return undefined;
     }
+    // A table pick ends the query result: a run still going is stopped, and the result's table is dead weight.
+    document.queryRun?.controller.abort();
+    void document.query?.dropResult().catch(() => undefined);
     try {
       const tables = listSqliteTables(document.handle);
-      const data = readSelectedTable(document.handle, tables, table, getMaxRowsSetting());
+      const data = this.withQuery(readSelectedTable(document.handle, tables, table, getMaxRowsSetting()));
       return { success: true, data, errors: [] };
     } catch (err) {
       const message = errorMessage(err);
@@ -228,9 +311,18 @@ export class SqliteEditorProvider
    * Returns `undefined` if the database isn't open yet; an unknown or
    * missing table (or a failure) yields a payload without `stats`.
    */
-  public async handleGetStats(document: SqliteDocument, table?: string): Promise<StatsPayload | undefined> {
+  public async handleGetStats(document: SqliteDocument, table?: string, result?: number): Promise<StatsPayload | undefined> {
     if (!document.handle) {
       return undefined;
+    }
+    if (result !== undefined) {
+      // A query result the SQL box's engine kept as a table; `undefined` stats if it is gone.
+      try {
+        return { result, stats: await document.query?.resultStats(result) };
+      } catch (err) {
+        reportStatsFailure(err);
+        return { result, stats: undefined };
+      }
     }
     try {
       const known = table !== undefined && listSqliteTables(document.handle).some((t) => t.name === table);
@@ -265,6 +357,24 @@ export class SqliteEditorProvider
     if (plan.kind === 'invalid') {
       return plan.payload;
     }
+    if (message.result !== undefined) {
+      // A query result: the same filter over the result's own table in the SQL engine. Wait in its
+      // queue first (that is where a stale request is overtaken), then drop the request if a newer one came.
+      try {
+        const engine = document.query;
+        if (!engine) {
+          return filterPayload(message, { failedReason: RESULT_GONE_REASON });
+        }
+        await engine.settled();
+        if (document.filterSeq !== message.seq) {
+          return undefined;
+        }
+        return filterPayload(message, await engine.resultFilter(message.result, plan.specs, getMaxRowsSetting(), plan.sort));
+      } catch (err) {
+        reportFilterFailure(err);
+        return filterPayload(message, { failedReason: FILTER_FAILED_REASON });
+      }
+    }
     await new Promise<void>((resolve) => setImmediate(resolve));
     if (document.filterSeq !== message.seq || !document.handle) {
       return undefined;
@@ -281,6 +391,63 @@ export class SqliteEditorProvider
     } catch (err) {
       reportFilterFailure(err);
       return filterPayload(message, { failedReason: FILTER_FAILED_REASON });
+    }
+  }
+
+  /**
+   * Runs the SQL the user typed in the query box (reads only, see `refuseSqliteQuery`) on the SQL
+   * engine's copy of the database and answers with the rows or the error text. Every request gets
+   * an answer, except one a newer request overtook while it waited: that returns `undefined`. A
+   * newer run stops this one if it is still going. Public so an integration test can call it.
+   */
+  public async handleRunQuery(document: SqliteDocument, message: RunQueryMessage): Promise<QueryPayload | undefined> {
+    if (!document.handle) {
+      return queryPayload(message, { error: QUERY_UNAVAILABLE_MESSAGE });
+    }
+    document.querySeq = message.seq;
+    document.queryRun?.controller.abort();
+    const run = { seq: message.seq, controller: new AbortController() };
+    document.queryRun = run;
+    try {
+      const outcome = await this.engineFor(document).run(message.sql, getMaxRowsSetting(), message.seq, {
+        shouldRun: () => document.querySeq === message.seq,
+        signal: run.controller.signal,
+      });
+      return outcome === undefined ? undefined : queryPayload(message, outcome);
+    } catch (err) {
+      return queryPayload(message, { error: errorMessage(err) });
+    } finally {
+      if (document.queryRun === run) {
+        document.queryRun = undefined;
+      }
+    }
+  }
+
+  /** Stops the run `seq` if it is the one in flight (or waiting its turn); anything else is left alone. */
+  public handleCancelQuery(document: SqliteDocument, seq: number): void {
+    if (document.queryRun?.seq === seq) {
+      document.queryRun.controller.abort();
+    }
+  }
+
+  /** The webview stopped showing the result made by `run-query` `seq`: drop its table (a newer one is left alone). */
+  public async handleCloseResult(document: SqliteDocument, seq: number): Promise<void> {
+    try {
+      await document.query?.dropResult(seq);
+    } catch {
+      // the result goes with the engine anyway
+    }
+  }
+
+  /** The SQL box's completion catalog (tables with columns, functions, keywords); the error text when not available. */
+  public async handleGetCatalog(document: SqliteDocument, message: GetCatalogMessage): Promise<CatalogPayload> {
+    if (!document.handle) {
+      return { seq: message.seq, error: QUERY_UNAVAILABLE_MESSAGE };
+    }
+    try {
+      return { seq: message.seq, catalog: await this.engineFor(document).catalog() };
+    } catch (err) {
+      return { seq: message.seq, error: errorMessage(err) };
     }
   }
 }

@@ -367,4 +367,147 @@ describe('SqliteEditorProvider Integration', () => {
       assert.strictEqual(await provider.handleFilter(document, request(1, 'items', { column: 0, text: '1' })), undefined);
     });
   });
+
+  describe('SQL box (no webview involved)', function () {
+    // The first request starts the worker thread and reads the file into it.
+    this.timeout(30000);
+
+    async function openDocumentWithHandle(name: string) {
+      const provider = new SqliteEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const uri = fixtureUri(name);
+      const document = provider.openCustomDocument(uri);
+      const opened = await openSqliteDatabase(await vscode.workspace.fs.readFile(uri));
+      assert.ok(!('error' in opened), `fixture ${name} should open cleanly`);
+      if (!('error' in opened)) {
+        document.handle = opened;
+      }
+      return { provider, document };
+    }
+
+    const run = (seq: number, sql: string) => ({ type: 'run-query' as const, seq, sql });
+
+    it('offers the SQL box on a file with tables, with the starting query of the table shown', async () => {
+      const outcome = await openSqliteAndAwaitOutcome('multi-table.db');
+      assert.ok(outcome.success);
+      if (outcome.success) {
+        assert.deepStrictEqual(outcome.data.capabilities, { query: true });
+        assert.strictEqual(outcome.data.querySuggestion, `select * from ${outcome.data.selectedTable} limit 5`);
+        assert.match(outcome.data.queryNote ?? '', /copy of the file/);
+      }
+    });
+
+    it('does not offer it on a file without tables', async () => {
+      const outcome = await openSqliteAndAwaitOutcome('no-tables.db');
+      assert.ok(outcome.success);
+      if (outcome.success) {
+        assert.strictEqual(outcome.data.capabilities, undefined);
+      }
+    });
+
+    it('runs a query, then serves its statistics and filter, and drops it on close', async () => {
+      const { provider, document } = await openDocumentWithHandle('filter.db');
+      try {
+        const payload = await provider.handleRunQuery(document, run(5, 'select id, name, city from items order by id'));
+        assert.ok(payload && payload.data, JSON.stringify(payload));
+        assert.strictEqual(payload.seq, 5);
+        assert.strictEqual(payload.result, 5);
+        assert.strictEqual(payload.data.rowCount, 7);
+
+        const stats = await provider.handleGetStats(document, undefined, 5);
+        assert.strictEqual(stats?.result, 5);
+        assert.strictEqual(stats?.stats?.columns.length, 3);
+
+        const filtered = await provider.handleFilter(document, {
+          type: 'filter',
+          seq: 1,
+          result: 5,
+          filters: [{ column: 2, text: 'rome' }],
+        });
+        assert.strictEqual(filtered?.result, 5);
+        assert.deepStrictEqual(idsOf(filtered?.rows ?? []), [1, 4]);
+
+        await provider.handleCloseResult(document, 5);
+        assert.strictEqual((await provider.handleGetStats(document, undefined, 5))?.stats, undefined);
+        const gone = await provider.handleFilter(document, { type: 'filter', seq: 2, result: 5, filters: [{ column: 2, text: 'rome' }] });
+        assert.match(gone?.failedReason ?? '', /no longer available/);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('answers a query error as text and refuses a writer', async () => {
+      const { provider, document } = await openDocumentWithHandle('filter.db');
+      try {
+        assert.match((await provider.handleRunQuery(document, run(1, 'select * from nope')))?.error ?? '', /no such table/);
+        assert.match((await provider.handleRunQuery(document, run(2, 'delete from items')))?.error ?? '', /DELETE statement/);
+        const ok = await provider.handleRunQuery(document, run(3, 'select count(*) from items'));
+        assert.deepStrictEqual(ok?.data?.rows, [['7']]);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('stops a query that never ends when it is cancelled, and works again', async () => {
+      const { provider, document } = await openDocumentWithHandle('filter.db');
+      try {
+        await provider.handleRunQuery(document, run(1, 'select 1'));
+        const endless = 'with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) from c';
+        const running = provider.handleRunQuery(document, run(2, endless));
+        setTimeout(() => provider.handleCancelQuery(document, 2), 300);
+        const cancelled = await running;
+        assert.strictEqual(cancelled?.cancelled, true);
+        const again = await provider.handleRunQuery(document, run(3, 'select 7 as seven'));
+        assert.deepStrictEqual(again?.data?.rows, [['7']]);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('a newer run stops the older one, which answers cancelled', async () => {
+      const { provider, document } = await openDocumentWithHandle('filter.db');
+      try {
+        await provider.handleRunQuery(document, run(1, 'select 1'));
+        const endless = 'with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) from c';
+        const older = provider.handleRunQuery(document, run(2, endless));
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const newer = await provider.handleRunQuery(document, run(3, 'select 3 as three'));
+        assert.deepStrictEqual(newer?.data?.rows, [['3']]);
+        assert.strictEqual((await older)?.cancelled, true);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('a table pick drops the result', async () => {
+      const { provider, document } = await openDocumentWithHandle('multi-table.db');
+      try {
+        const payload = await provider.handleRunQuery(document, run(1, 'select * from orders'));
+        assert.strictEqual(payload?.result, 1);
+        provider.handleSelectTable(document, 'customers');
+        // The drop is queued behind nothing: a request for the result right after sees it gone.
+        const stats = await provider.handleGetStats(document, undefined, 1);
+        assert.strictEqual(stats?.stats, undefined);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('answers the completion catalog', async () => {
+      const { provider, document } = await openDocumentWithHandle('multi-table.db');
+      try {
+        const reply = await provider.handleGetCatalog(document, { type: 'get-catalog', seq: 4 });
+        assert.strictEqual(reply.seq, 4);
+        assert.deepStrictEqual(reply.catalog?.tables.map((t) => t.name), ['customer_totals', 'customers', 'orders']);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('answers that the file is not open when there is no database', async () => {
+      const provider = new SqliteEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const document = provider.openCustomDocument(fixtureUri('multi-table.db'));
+      assert.match((await provider.handleRunQuery(document, run(1, 'select 1')))?.error ?? '', /not open/);
+      assert.match((await provider.handleGetCatalog(document, { type: 'get-catalog', seq: 1 })).error ?? '', /not open/);
+    });
+  });
 });
