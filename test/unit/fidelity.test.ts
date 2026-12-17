@@ -92,6 +92,11 @@ describe('fidelity: every value shows as its source prints it', () => {
     assert.deepStrictEqual(table.headers, ['a', 'b', '']);
     assert.deepStrictEqual(table.rows, [['1', '2', '3'], ['4', '', '']]);
     assert.match(table.sourceNote ?? '', /2 rows have a different number of fields than the header/);
+    assert.strictEqual(table.raggedRows, 2);
+  });
+
+  it('CSV: a file whose rows all fit the header reports no ragged rows', () => {
+    assert.strictEqual(csvTable('fidelity.csv').raggedRows, undefined);
   });
 
   it('CSV: an empty line in a one-column file is an empty value', () => {

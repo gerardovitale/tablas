@@ -13,7 +13,7 @@ import type { SingleTableQueryInfo } from './tableData';
 
 /** Said under the box for a CSV: DuckDB reads the file on its own (PapaParse draws the table). */
 export const CSV_QUERY_NOTE =
-  'Column types are detected by DuckDB, so a value can print differently from the table (for example 9.50 as 9.5).';
+  'Column types are detected by DuckDB, so a value can print differently from the table (for example 9.50 as 9.5). In a file whose rows differ in length, a short row\'s missing values are NULL and extra columns are named column2, column3, ...';
 
 function fileNameOf(uri: vscode.Uri): string {
   return path.posix.basename(uri.path);

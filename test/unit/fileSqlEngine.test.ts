@@ -295,6 +295,39 @@ describe('openFileSqlEngine', () => {
       }
     });
 
+    it('reads a ragged file the table view widens: short rows are NULL-padded, extra fields get a column', async () => {
+      const handle = await open({
+        format: 'csv',
+        fileName: 'fidelity-ragged.csv',
+        fsPath: fixture('fidelity-ragged.csv'),
+        csv: { delimiter: ',', encoding: 'utf-8', ragged: true },
+      });
+      try {
+        const data = await rowsOf(handle, 'select * from "fidelity-ragged"');
+        assert.deepStrictEqual(data.headers, ['a', 'b', 'column2']);
+        assert.deepStrictEqual(data.rows, [['1', '2', '3'], ['4', null, null]]);
+      } finally {
+        handle.close();
+      }
+    });
+
+    it('pads a ragged file that also has a quoted line break', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-test-'));
+      try {
+        const file = path.join(dir, 'both.csv');
+        fs.writeFileSync(file, 'a,b\n"x\ny",2,3\n4\n');
+        const handle = await open({ format: 'csv', fileName: 'both.csv', fsPath: file, csv: { delimiter: ',', ragged: true } });
+        try {
+          const data = await rowsOf(handle, 'select * from "both"');
+          assert.deepStrictEqual(data.rows, [['x\ny', '2', '3'], ['4', null, null]]);
+        } finally {
+          handle.close();
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('opens a header-only and an empty file without failing', async () => {
       const headersOnly = await openFixture('headers-only.csv', 'csv');
       try {

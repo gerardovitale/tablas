@@ -269,6 +269,9 @@ export class CsvEditorProvider
       if (!outcome.success) {
         return outcome;
       }
+      if (outcome.data.raggedRows) {
+        document.readAs.ragged = true;
+      }
       const sourceNote = [outcome.data.sourceNote, describeEncoding(decoded)].filter(Boolean).join(' · ');
       // The SQL box is offered next to the table (see `queryInfoFor`).
       return { ...outcome, data: { ...outcome.data, sourceNote }, ...queryInfoFor(uri, 'csv') };

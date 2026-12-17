@@ -41,6 +41,11 @@ export interface FileSqlSource {
 export interface CsvReadOptions {
   delimiter?: string;
   encoding?: TextEncodingName;
+  /**
+   * The table view found rows with a different field count than the header: DuckDB's sniffer
+   * refuses such a file unless it pads (`null_padding`), which needs the single-threaded reader.
+   */
+  ragged?: boolean;
 }
 
 /**
@@ -118,10 +123,15 @@ function readerSql(format: FileSqlFormat, filePath: string, csv: CsvReadOptions 
   }
   // header = true: PapaParse (the table view) always takes the first row as the header, so the
   // sniffer must not decide otherwise; the delimiter and encoding are the ones the table used.
-  // Types are detected (an `id` column is a number to `sum()`).
+  // Types are detected (an `id` column is a number to `sum()`). A ragged file (`csv.ragged`) is read
+  // with null_padding, as the table view widens to the longest row and pads a short one: without it
+  // the sniffer refuses the file (`strict_mode` is not needed). The parallel scanner cannot pad
+  // across quoted line breaks, so `parallel = false`; only a ragged file pays for it. A short row's
+  // missing values are NULL here, empty in the table.
   const encoding = csv.encoding && duckdbEncoding(csv.encoding);
   return (
     `read_csv(${literal}, header = true` +
+    (csv.ragged ? ', null_padding = true, parallel = false' : '') +
     (csv.delimiter ? `, delim = ${quoteSqlString(csv.delimiter)}` : '') +
     (encoding ? `, encoding = ${quoteSqlString(encoding)}` : '') +
     ')'
@@ -266,14 +276,14 @@ async function addPositionedSource(
 /**
  * What the user sees when the view cannot be created: DuckDB's own message under a prefix naming
  * the engine. For a CSV it also says why a file the table shows fine can fail here: DuckDB's
- * reader is stricter than PapaParse (ragged rows, other encodings, odd delimiters).
+ * reader is stricter than PapaParse (other encodings, odd delimiters).
  */
 function describeOpenFailure(err: unknown, format: FileSqlFormat): string {
   // DuckDB appends the statement it was running (`LINE 1: CREATE VIEW ...`), which is ours, not the user's.
   const raw = errorMessage(err).replace(/\n+LINE \d+:[\s\S]*$/, '');
   const hint =
     format === 'csv'
-      ? '\n\nThe table view reads CSV more leniently than DuckDB does (rows of different lengths, other encodings, unusual delimiters).'
+      ? '\n\nThe table view reads CSV more leniently than DuckDB does (other encodings, unusual delimiters).'
       : '';
   return `Could not read the file with DuckDB ${version()}: ${raw}${hint}`;
 }

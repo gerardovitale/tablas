@@ -229,6 +229,7 @@ export function parseCsv(rawContent: string, maxRowsInput?: number, options: Csv
       columnCount: headers.length,
       totalRowCount: totalRows,
       sourceNote: notes.join(' · '),
+      ...(raggedRows > 0 && { raggedRows }),
     },
     errors,
   };

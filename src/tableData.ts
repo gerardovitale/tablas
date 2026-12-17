@@ -26,6 +26,11 @@ export interface ParsedTable {
    * encoding, rows whose field count differs from the header). Omitted when there is nothing to say.
    */
   sourceNote?: string;
+  /**
+   * CSV only: how many data rows have a different number of fields than the header. The host uses
+   * it to read the file in SQL the same way; the webview ignores it. Omitted when zero.
+   */
+  raggedRows?: number;
 }
 
 export type ColumnKind =

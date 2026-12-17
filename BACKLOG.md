@@ -196,10 +196,6 @@ Cells now show the source engine's text (`4.0` for a whole DuckDB DOUBLE or SQLi
 
 The delimiter is guessed from the first lines (`guessCsvDelimiter`; `.tsv`/`.tab` force a tab) and the encoding from a BOM or valid UTF-8, else Windows-1252; the first row is always the header. The source note says what was used, but nothing lets the user correct it. Acceptance: a command or a click on the note picks the delimiter, the encoding (incl. UTF-16 without a BOM) and whether row 1 is a header, remembered per file in `workspaceState`, and passed to table, stats, filters and the SQL engine alike (`CsvReadOptions`).
 
-### T-5 · CSV: the SQL panel cannot read a ragged file · P3 · S
-
-The table widens to fit a row with extra fields, but DuckDB's `read_csv` fails to sniff the same file (`fidelity-ragged.csv`). Acceptance: pass `null_padding = true` (and decide on `strict_mode`) so the view opens; a short row's missing values are then NULL in SQL and empty in the table: say so in `CSV_QUERY_NOTE` or match them.
-
 ### T-6 · XLSX: data that does not start at A1 · P3 · M
 
 Row 1 is always the header and column A the first column, so a sheet with a title block above its table, or a table starting at C5, shows the title as the header and leading empty columns. Acceptance: detect the used range (first non-empty row/column), or let the user choose the header row; show Excel tables (`ListObject`s) by name in the picker.
