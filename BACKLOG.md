@@ -5,7 +5,7 @@ Open follow-ups for Tablas that are not done yet. When an item ships, delete it 
 - **Priority:** P1 = blocks the first Marketplace release, or an advertised behavior is broken or can freeze the extension host; P2 = soon after release (scale, robustness, top features); P3 = cleanup and polish.
 - **Size:** S = under an hour, M = a few hours, L = a day or more.
 
-Current milestone: **0.3.0 is published** (2026-12-03; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace (P-3). In-table find is done and waits in `[Unreleased]` for the next release.
+Current milestone: **0.4.0 is published** (2026-12-12; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3). `[Unreleased]` holds the SQLite `-wal` fix and the multi-statement query fix.
 
 ## Release order
 
@@ -112,10 +112,6 @@ Cosmetic. The big mismatch seen in the V-1 smoke test (a dark window painted wit
 - Scope matching is a simplification of TextMate's (no parent selectors beyond `source.sql`, no `-`/`|`); semantic highlighting is not read (the built-in SQL has no semantic provider).
 
 Acceptance: for Dark+, Light+, One Dark Pro and a high-contrast theme, a sample query (keywords, functions, types, strings, numbers, comments, quoted identifiers, operators, plain identifiers) shows the same colors as a `.sql` editor tab, side by side (Developer: Inspect Editor Tokens and Scopes lists each token's scope). Add the finer token classes if needed (extend `SQL_TOKEN_CLASSES`, the tokenizer, the CSS variables and the tests together).
-
-### Q-21 · The statements before the last one of a multi-statement query are fully materialized · P3 · S
-
-`duckdbRunQuery` runs every statement but the last with `run()` (what node-api's `runUntilLast` did too), which buffers its whole result with no row or byte cap; only the 30 s limit bounds it. `SELECT * FROM huge_table; SELECT 1` fills the extension host with the first result. Acceptance: `stream()` those statements, `fetchChunk()` until done without keeping the rows (or stop at once), close each result, and add a test with a wide first statement.
 
 ### Q-18 · The old result's table is dropped before the webview shows the new one · P3 · S
 

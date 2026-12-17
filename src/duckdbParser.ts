@@ -1207,7 +1207,9 @@ export function suggestQuery(handle: DuckdbHandle, tableName: string): string {
 /**
  * Runs one SQL text from the query box and reads at most `maxRows` rows (it asks
  * DuckDB for one more, to know whether the result was cut). Several statements
- * run in order and the last one's result is returned, like the DuckDB CLI.
+ * run in order and the last one's result is returned, like the DuckDB CLI; the
+ * earlier ones are streamed to the end and their rows dropped, so none of them is
+ * ever held whole.
  *
  * Only read statements run (see `READ_STATEMENT_TYPES`): every statement is
  * prepared first, which binds but does not execute it, and anything else is
@@ -1292,12 +1294,25 @@ export function duckdbRunQuery(
       if (signal?.aborted) {
         return cancelled;
       }
-      // As `connection.stream(sql)` does: all but the last run to completion (and are freed), the last streams.
+      // All but the last are streamed to the end and their rows dropped (one chunk at a time, never
+      // the whole result: `run()` would buffer it), so an error late in the scan still fails the
+      // query. Each result is closed before the next statement uses the connection.
       for (let i = 0; i < prepared.length - 1; i++) {
+        let earlier: DuckDBResult | undefined;
         try {
-          await prepared[i].run();
+          earlier = await prepared[i].stream();
+          while (!signal?.aborted) {
+            const chunk = await earlier.fetchChunk();
+            if (!chunk || chunk.rowCount === 0) {
+              break;
+            }
+          }
         } finally {
-          prepared[i].destroySync();
+          try {
+            earlier?.closeSync();
+          } finally {
+            prepared[i].destroySync();
+          }
         }
         if (signal?.aborted) {
           return cancelled;

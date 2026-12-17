@@ -1650,6 +1650,50 @@ describe('duckdbRunQuery (the read-only SQL box)', () => {
     }
   });
 
+  it('streams the earlier statements instead of materializing them', async () => {
+    const { DuckDBPreparedStatement } = await import('@duckdb/node-api');
+    const original = DuckDBPreparedStatement.prototype.run;
+    DuckDBPreparedStatement.prototype.run = function () {
+      throw new Error('an earlier statement must not be run() whole');
+    };
+    try {
+      const outcome = await run('multi-table.duckdb', 'SELECT * FROM range(100000); SELECT 2 AS b');
+      assert.ok(outcome && 'data' in outcome, JSON.stringify(outcome));
+      if (outcome && 'data' in outcome) {
+        assert.deepStrictEqual(outcome.data.rows, [['2']]);
+      }
+    } finally {
+      DuckDBPreparedStatement.prototype.run = original;
+    }
+  });
+
+  it('still fails when an earlier statement errors late in its scan', async () => {
+    const outcome = await run(
+      'multi-table.duckdb',
+      "SELECT CASE WHEN i = 50000 THEN error('boom') ELSE i::VARCHAR END FROM range(100000) t(i); SELECT 1"
+    );
+    assert.ok(outcome && 'error' in outcome, JSON.stringify(outcome));
+    if (outcome && 'error' in outcome) {
+      assert.match(outcome.error, /boom/);
+    }
+  });
+
+  it('cancels while an earlier statement is being read and leaves the connection usable', async () => {
+    await withQueryHandle('multi-table.duckdb', async (handle) => {
+      const controller = new AbortController();
+      const pending = duckdbRunQuery(handle, "SELECT repeat('x', 1000) FROM range(5000000); SELECT 1", 10, {
+        signal: controller.signal,
+      });
+      setTimeout(() => controller.abort(), 50);
+      const started = Date.now();
+      const outcome = await pending;
+      assert.ok(outcome && 'error' in outcome && outcome.cancelled, JSON.stringify(outcome));
+      assert.ok(Date.now() - started < 10_000, 'cancel must not wait for the whole scan');
+      const next = await duckdbRunQuery(handle, 'SELECT 7 AS n', 10);
+      assert.ok(next && 'data' in next, JSON.stringify(next));
+    });
+  });
+
   it('answers a huge unterminated block comment at once, with DuckDB\'s own error', async () => {
     const outcome = await run('multi-table.duckdb', '/*' + ' '.repeat(90_000));
     assert.ok(outcome && 'error' in outcome);
