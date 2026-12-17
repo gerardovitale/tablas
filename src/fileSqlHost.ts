@@ -13,7 +13,10 @@ import type { SingleTableQueryInfo } from './tableData';
 
 /** Said under the box for a CSV: DuckDB reads the file on its own (PapaParse draws the table). */
 export const CSV_QUERY_NOTE =
-  'Column types are detected by DuckDB, so a value can print differently from the table (for example 9.50 as 9.5). In a file whose rows differ in length, a short row\'s missing values are NULL and extra columns are named column2, column3, ...';
+  'Column types are detected by DuckDB, so a value can print differently from the table (for example 9.50 as 9.5).';
+
+/** Added for a CSV whose rows differ in length: the table pads them with empty text, DuckDB with NULL. */
+export const CSV_RAGGED_NOTE = "A row with fewer fields than the table is wide gets NULL for the missing ones, and a column the header does not name is called column2, column3, ... (empty in the table).";
 
 function fileNameOf(uri: vscode.Uri): string {
   return path.posix.basename(uri.path);
@@ -25,23 +28,27 @@ export function fileViewName(uri: vscode.Uri): string {
 }
 
 /** A session that queries `uri` (opened on the first query): in place for a local file, else from a copy of its bytes. */
-export function createFileQuerySession(uri: vscode.Uri, format: FileSqlFormat, csv?: CsvReadOptions): QuerySession {
+export function createFileQuerySession(
+  uri: vscode.Uri,
+  format: FileSqlFormat,
+  csv?: CsvReadOptions | (() => CsvReadOptions | undefined)
+): QuerySession {
   return new QuerySession(() =>
     openFileSqlEngine({
       format,
       fileName: fileNameOf(uri),
       fsPath: uri.scheme === 'file' ? uri.fsPath : undefined,
       readBytes: async () => vscode.workspace.fs.readFile(uri),
-      csv,
+      csv: typeof csv === 'function' ? csv() : csv,
     })
   );
 }
 
 /** What the payload says about the box: it is available, starts on the file's view, and (CSV) the note. */
-export function queryInfoFor(uri: vscode.Uri, format: FileSqlFormat): SingleTableQueryInfo {
+export function queryInfoFor(uri: vscode.Uri, format: FileSqlFormat, options: { ragged?: boolean } = {}): SingleTableQueryInfo {
   return {
     capabilities: { query: true },
     querySuggestion: suggestQueryFor(fileViewName(uri)),
-    ...(format === 'csv' && { queryNote: CSV_QUERY_NOTE }),
+    ...(format === 'csv' && { queryNote: options.ragged ? `${CSV_QUERY_NOTE} ${CSV_RAGGED_NOTE}` : CSV_QUERY_NOTE }),
   };
 }

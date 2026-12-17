@@ -228,7 +228,8 @@ export class CsvEditorProvider
 
   /** The document's SQL engine, created (not yet opened) on first use. */
   private sqlSession(document: CsvDocument): QuerySession {
-    document.sql ??= createFileQuerySession(document.uri, 'csv', document.readAs);
+    // Read when the engine opens, not now: a reload of the table can replace `readAs`.
+    document.sql ??= createFileQuerySession(document.uri, 'csv', () => document.readAs);
     return document.sql;
   }
 
@@ -269,12 +270,13 @@ export class CsvEditorProvider
       if (!outcome.success) {
         return outcome;
       }
-      if (outcome.data.raggedRows) {
-        document.readAs.ragged = true;
+      const ragged = Boolean(outcome.data.raggedRows);
+      if (ragged) {
+        document.readAs.ragged = { headers: outcome.data.headers };
       }
       const sourceNote = [outcome.data.sourceNote, describeEncoding(decoded)].filter(Boolean).join(' · ');
       // The SQL box is offered next to the table (see `queryInfoFor`).
-      return { ...outcome, data: { ...outcome.data, sourceNote }, ...queryInfoFor(uri, 'csv') };
+      return { ...outcome, data: { ...outcome.data, sourceNote }, ...queryInfoFor(uri, 'csv', { ragged }) };
     } catch (err) {
       const message = errorMessage(err);
       return {

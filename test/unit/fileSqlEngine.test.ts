@@ -11,7 +11,7 @@ import {
   queryLimits,
   type DuckdbHandle,
 } from '../../src/duckdbParser';
-import { isFileSqlError, openFileSqlEngine, type FileSqlFormat, type FileSqlSource } from '../../src/fileSqlEngine';
+import { isFileSqlError, openFileSqlEngine, raggedColumnNames, type FileSqlFormat, type FileSqlSource } from '../../src/fileSqlEngine';
 import { resolveFilters } from '../../src/filter';
 
 const fixturesDir = path.join(process.cwd(), 'test', 'fixtures');
@@ -300,7 +300,7 @@ describe('openFileSqlEngine', () => {
         format: 'csv',
         fileName: 'fidelity-ragged.csv',
         fsPath: fixture('fidelity-ragged.csv'),
-        csv: { delimiter: ',', encoding: 'utf-8', ragged: true },
+        csv: { delimiter: ',', encoding: 'utf-8', ragged: { headers: ['a', 'b', ''] } },
       });
       try {
         const data = await rowsOf(handle, 'select * from "fidelity-ragged"');
@@ -316,10 +316,65 @@ describe('openFileSqlEngine', () => {
       try {
         const file = path.join(dir, 'both.csv');
         fs.writeFileSync(file, 'a,b\n"x\ny",2,3\n4\n');
-        const handle = await open({ format: 'csv', fileName: 'both.csv', fsPath: file, csv: { delimiter: ',', ragged: true } });
+        const handle = await open({ format: 'csv', fileName: 'both.csv', fsPath: file, csv: { delimiter: ',', ragged: { headers: ['a', 'b', ''] } } });
         try {
           const data = await rowsOf(handle, 'select * from "both"');
           assert.deepStrictEqual(data.rows, [['x\ny', '2', '3'], ['4', null, null]]);
+        } finally {
+          handle.close();
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('reads a row wider than the sniffer\'s sample, far down a ragged file', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-test-'));
+      try {
+        const file = path.join(dir, 'late.csv');
+        let text = 'a,b\n';
+        for (let i = 0; i < 30_000; i++) {
+          text += `${i},x\n`;
+        }
+        fs.writeFileSync(file, text + '1,2,3,4\n');
+        const handle = await open({
+          format: 'csv',
+          fileName: 'late.csv',
+          fsPath: file,
+          csv: { delimiter: ',', ragged: { headers: ['a', 'b', '', ''] } },
+        });
+        try {
+          const data = await rowsOf(handle, 'select count(*) as n, count(column3) as c3, any_value(typeof(a)) as t from late');
+          assert.deepStrictEqual(data.rows, [['30001', '1', 'BIGINT']]);
+        } finally {
+          handle.close();
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('names the columns of a ragged file uniquely: empty ones column<i>, repeats numbered', () => {
+      assert.deepStrictEqual(raggedColumnNames(['a', 'b', '']), ['a', 'b', 'column2']);
+      assert.deepStrictEqual(raggedColumnNames(['a', 'A', 'a', '', '']), ['a', 'A_1', 'a_2', 'column3', 'column4']);
+      assert.deepStrictEqual(raggedColumnNames(['column1', '', 'column1_1']), ['column1', 'column1_1', 'column1_1_1']);
+    });
+
+    it('opens a ragged file with duplicate and empty header names', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-test-'));
+      try {
+        const file = path.join(dir, 'dup.csv');
+        fs.writeFileSync(file, 'a,a,,c\n1,2,3,4,5\n6\n');
+        const handle = await open({
+          format: 'csv',
+          fileName: 'dup.csv',
+          fsPath: file,
+          csv: { delimiter: ',', ragged: { headers: ['a', 'a', '', 'c', ''] } },
+        });
+        try {
+          const data = await rowsOf(handle, 'select * from dup');
+          assert.deepStrictEqual(data.headers, ['a', 'a_1', 'column2', 'c', 'column4']);
+          assert.deepStrictEqual(data.rows, [['1', '2', '3', '4', '5'], ['6', null, null, null, null]]);
         } finally {
           handle.close();
         }

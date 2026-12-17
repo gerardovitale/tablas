@@ -42,10 +42,30 @@ export interface CsvReadOptions {
   delimiter?: string;
   encoding?: TextEncodingName;
   /**
-   * The table view found rows with a different field count than the header: DuckDB's sniffer
-   * refuses such a file unless it pads (`null_padding`), which needs the single-threaded reader.
+   * Set when the table view found rows with a different field count than the header; carries the
+   * table's headers (padded to the widest row). DuckDB's sniffer refuses such a file unless it
+   * pads (`null_padding`, which needs the single-threaded reader), and it takes the width from a
+   * sample of the first ~20k rows, so a wider row further down would still fail: the names fix it.
    */
-  ragged?: boolean;
+  ragged?: { headers: string[] };
+}
+
+/**
+ * Column names for `read_csv(names = ..)` of a ragged file: the table's headers, with an empty
+ * one called `column<i>` (DuckDB's own default, zero-based) and repeats numbered `a_1`, `a_2`
+ * (the names must be unique, case-insensitively).
+ */
+export function raggedColumnNames(headers: string[]): string[] {
+  const used = new Set<string>();
+  return headers.map((header, index) => {
+    const base = header === '' ? `column${index}` : header;
+    let name = base;
+    for (let n = 1; used.has(name.toLowerCase()); n++) {
+      name = `${base}_${n}`;
+    }
+    used.add(name.toLowerCase());
+    return name;
+  });
 }
 
 /**
@@ -125,13 +145,16 @@ function readerSql(format: FileSqlFormat, filePath: string, csv: CsvReadOptions 
   // sniffer must not decide otherwise; the delimiter and encoding are the ones the table used.
   // Types are detected (an `id` column is a number to `sum()`). A ragged file (`csv.ragged`) is read
   // with null_padding, as the table view widens to the longest row and pads a short one: without it
-  // the sniffer refuses the file (`strict_mode` is not needed). The parallel scanner cannot pad
+  // the sniffer refuses the file (`strict_mode` is not needed), and `names` fixes the width at the
+  // widest row, because the sniffer's sample may not reach it. The parallel scanner cannot pad
   // across quoted line breaks, so `parallel = false`; only a ragged file pays for it. A short row's
   // missing values are NULL here, empty in the table.
   const encoding = csv.encoding && duckdbEncoding(csv.encoding);
   return (
     `read_csv(${literal}, header = true` +
-    (csv.ragged ? ', null_padding = true, parallel = false' : '') +
+    (csv.ragged
+      ? `, null_padding = true, parallel = false, names = [${raggedColumnNames(csv.ragged.headers).map(quoteSqlString).join(', ')}]`
+      : '') +
     (csv.delimiter ? `, delim = ${quoteSqlString(csv.delimiter)}` : '') +
     (encoding ? `, encoding = ${quoteSqlString(encoding)}` : '') +
     ')'

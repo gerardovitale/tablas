@@ -286,6 +286,38 @@ describe('CsvEditorProvider Integration', () => {
       }
     });
 
+    it('queries a ragged file the way the table shows it: the table\'s width, NULL for the missing fields', async () => {
+      const { provider, document } = providerAndDocument('fidelity-ragged.csv');
+      try {
+        // The table's own load is what tells the SQL engine the file is ragged.
+        const outcome = await provider['loadAndParseCsv'](document);
+        assert.ok(outcome.success);
+        if (outcome.success) {
+          assert.strictEqual(outcome.data.raggedRows, 2);
+          assert.ok(outcome.queryNote?.includes('NULL for the missing ones'));
+        }
+        const payload = await provider.handleRunQuery(document, {
+          type: 'run-query',
+          seq: 3,
+          sql: 'select * from "fidelity-ragged"',
+        });
+        assert.strictEqual(payload?.error, undefined);
+        assert.deepStrictEqual(payload?.data?.headers, ['a', 'b', 'column2']);
+        assert.deepStrictEqual(payload?.data?.rows, [['1', '2', '3'], ['4', null, null]]);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('does not tell a well-formed file about ragged rows', async () => {
+      const outcome = await openCsvAndAwaitOutcome('filter.csv');
+      assert.ok(outcome.success);
+      if (outcome.success) {
+        assert.strictEqual(outcome.queryNote?.includes('NULL for the missing ones'), false);
+        assert.strictEqual(outcome.data.raggedRows, undefined);
+      }
+    });
+
     it('lists the file\'s view and its columns for completion, and leaves a result\'s table out', async () => {
       const { provider, document } = providerAndDocument('filter.csv');
       try {

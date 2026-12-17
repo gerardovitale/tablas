@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
-- The SQL panel now opens a CSV whose rows differ in length (it failed with a sniffing error while the table showed the file fine): short rows get NULL for the missing values and extra fields get columns named `column2`, `column3`, ...
+- The SQL panel now opens a CSV whose rows differ in length (it failed with a sniffing error while the table showed the file fine), also when a longer row comes far down the file: short rows get NULL for the missing values and extra fields get columns named `column2`, `column3`, ...
 - A SQL query of several statements no longer holds the whole result of the earlier ones in memory (`SELECT * FROM big_table; SELECT 1` filled the extension host with the first result); they are read to the end and dropped one chunk at a time.
 - **A SQLite database in WAL mode now shows the changes that are still in its `-wal` file.** A database whose writer was stopped without a clean close (or is still running) keeps its recent changes in `<file>-wal` until a checkpoint, and the main file alone can be an old snapshot with the schema and one row. Tablas now replays the committed part of the `-wal` onto an in-memory copy when it opens the file (nothing on disk is written), and the line beside the row count says how many pages came from it. A log that cannot be read (damaged, from another page size) is left out and the line says why. A 0-byte `.db` next to a SQLite `-wal` opens as SQLite instead of DuckDB. The file is read as of when it was opened; there is no refresh for SQLite yet.
 
