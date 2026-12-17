@@ -3,7 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { Workbook, type Worksheet } from 'exceljs';
 import { statsHooks, statsLimits, STATS_TOO_LARGE_REASON } from '../../src/columnStats';
-import { formatXlsxDate, listXlsxSheets, openXlsxWorkbook, parseXlsx, readXlsxSheet, xlsxRowsForFilter, xlsxSheetFilter, xlsxSheetStats } from '../../src/xlsxParser';
+import { formatXlsxDate, listXlsxSheets, openXlsxWorkbook, parseXlsx, readSelectedSheet, readXlsxSheet, xlsxRowsForFilter, xlsxSheetFilter, xlsxSheetStats } from '../../src/xlsxParser';
 import { filterLimits, FILTER_TOO_LARGE_REASON, FILTER_UNKNOWN_COLUMN_REASON, resolveFilters } from '../../src/filter';
 import { FILTER_CASES, idsOf } from './filterCases';
 import { SORT_CASES, TYPED_TS_SORT } from './sortCases';
@@ -567,6 +567,10 @@ describe('reading a sparse sheet', () => {
     readXlsxSheet(ws, 5);
     assert.deepStrictEqual(held(ws), before, 'after reading the table');
 
+    const kinds = readSelectedSheet(ws.workbook, listXlsxSheets(ws.workbook), 'sparse').data.columnKinds;
+    assert.deepStrictEqual([kinds?.length, kinds?.[0], kinds?.[9]], [10, 'integer', 'text']);
+    assert.deepStrictEqual(held(ws), before, 'after reading the column kinds');
+
     const resolved = resolveFilters([{ column: 0, text: '=1' }]);
     assert.ok(!('errors' in resolved));
     const filtered = xlsxSheetFilter(ws, resolved.specs, 100);
@@ -767,5 +771,39 @@ describe('XLSX date cells as ISO text', () => {
     const stats = xlsxSheetStats(ws)!;
     assert.strictEqual(stats.columns[1].min, '2024-01-01 10:30:00');
     assert.strictEqual(stats.columns[3].max, '2024-01-01 10:30:00');
+  });
+});
+
+describe('XLSX column kinds', () => {
+  async function sheetBytes(fill: (ws: Worksheet) => void): Promise<Uint8Array> {
+    const workbook = new Workbook();
+    fill(workbook.addWorksheet('s'));
+    return new Uint8Array((await workbook.xlsx.writeBuffer()) as ArrayBuffer);
+  }
+
+  it('reads the kind of each column from the cells\' stored values', async () => {
+    const bytes = await sheetBytes((ws) => {
+      ws.addRow(['int', 'dec', 'text', 'digits', 'date', 'bool', 'blank', 'mixed']);
+      ws.addRow([1, 1.5, 'a', '007', new Date(Date.UTC(2024, 0, 1)), true, null, 1]);
+      ws.addRow([2, 2, 'b', '010', new Date(Date.UTC(2024, 0, 2)), false, null, 'x']);
+    });
+    const result = await parseXlsx(bytes);
+    assert.ok(result.success);
+    if (result.success) {
+      assert.deepStrictEqual(result.data.data.columnKinds, ['integer', 'float', 'text', 'text', 'date', 'boolean', 'empty', 'mixed']);
+    }
+  });
+
+  it('counts a formula by its result', async () => {
+    const bytes = await sheetBytes((ws) => {
+      ws.addRow(['f']);
+      ws.addRow([{ formula: '1+1', result: 2 }]);
+      ws.addRow([{ formula: '0', result: 0 }]);
+    });
+    const result = await parseXlsx(bytes);
+    assert.ok(result.success);
+    if (result.success) {
+      assert.deepStrictEqual(result.data.data.columnKinds, ['integer']);
+    }
   });
 });

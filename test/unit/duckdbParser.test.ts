@@ -2202,3 +2202,37 @@ describe('a query result kept as a table', () => {
     });
   });
 });
+
+describe('column kinds sent with the rows', () => {
+  it('maps the table\'s DuckDB types: INTEGER integer, DECIMAL float, DATE date, VARCHAR text', async () => {
+    const handle = await openFixture('dates-and-decimals.duckdb');
+    try {
+      await listDuckdbTables(handle);
+      const table = await readDuckdbTable(handle, 'events');
+      assert.deepStrictEqual(table.columnKinds, ['integer', 'date', 'float', 'integer']);
+    } finally {
+      handle.close();
+    }
+    const people = await openFixture('simple.duckdb');
+    try {
+      await listDuckdbTables(people);
+      assert.deepStrictEqual((await readDuckdbTable(people, 'people')).columnKinds, ['integer', 'text', 'float', 'boolean']);
+    } finally {
+      people.close();
+    }
+  });
+
+  it('gives a query result the types of its columns, whatever the text looks like', async () => {
+    const handle = await openFixture('simple.duckdb');
+    try {
+      await listDuckdbTables(handle);
+      const outcome = await duckdbRunQuery(handle, "SELECT 1 AS a, 1.5 AS b, 'x' AS c, '007' AS d, DATE '2024-01-01' AS e", 10);
+      assert.ok(outcome && 'data' in outcome);
+      if (outcome && 'data' in outcome) {
+        assert.deepStrictEqual(outcome.data.columnKinds, ['integer', 'float', 'text', 'text', 'date']);
+      }
+    } finally {
+      handle.close();
+    }
+  });
+});

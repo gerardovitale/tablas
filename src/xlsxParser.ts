@@ -1,7 +1,9 @@
 import { ValueType, Workbook, type Cell, type CellValue, type Worksheet } from 'exceljs';
 import {
   clipNativeType,
+  ColumnKindCounter,
   ColumnStatsAccumulator,
+  type CellSink,
   DistinctBudget,
   exceedsStatsCellCap,
   reportStatsFailure,
@@ -140,7 +142,7 @@ function unwrapCellValue(cell: Cell): CellValue {
   return source.value;
 }
 
-function addXlsxCellToStats(acc: ColumnStatsAccumulator, cell: Cell | undefined): void {
+function addXlsxCellToStats(acc: CellSink, cell: Cell | undefined): void {
   const value = cell ? unwrapCellValue(cell) : null;
   if (cell === undefined || value === null || value === undefined) {
     acc.addNull();
@@ -364,8 +366,27 @@ export function readSelectedSheet(
   }
   const target = pickTable(tables, desiredSheet);
   const worksheet = workbook.getWorksheet(target);
-  const data = worksheet ? readXlsxSheet(worksheet, maxRowsInput) : emptyParsedTable();
+  const data = worksheet ? withXlsxColumnKinds(worksheet, readXlsxSheet(worksheet, maxRowsInput)) : emptyParsedTable();
   return { tables, selectedTable: target, data };
+}
+
+/**
+ * `table` (the rows `readXlsxSheet` just read) with the kind of each column, from the cells'
+ * stored values like the statistics (a number is numeric, `007` typed as text stays text). Counts
+ * the rows sent only; `findRow`/`findCell` so a sparse sheet gets no empty cells.
+ */
+function withXlsxColumnKinds(worksheet: Worksheet, table: ParsedTable): ParsedTable {
+  if (table.columnCount === 0) {
+    return table;
+  }
+  const counters = Array.from({ length: table.columnCount }, () => new ColumnKindCounter());
+  for (let r = 2; r < 2 + table.rowCount; r++) {
+    const row = worksheet.findRow(r);
+    for (let c = 1; c <= table.columnCount; c++) {
+      addXlsxCellToStats(counters[c - 1], row?.findCell(c));
+    }
+  }
+  return { ...table, columnKinds: counters.map((counter) => counter.kind()) };
 }
 
 /** Opens an XLSX workbook from raw file bytes, sniffing the ZIP header first. */

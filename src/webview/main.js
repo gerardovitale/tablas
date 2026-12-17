@@ -142,8 +142,9 @@
    *          rowsHidden?: boolean, statsSeq?: number,
    *          numEligible?: Array<'integer' | 'float' | undefined>, numChosen?: boolean[],
    *          numDecimals?: Array<number | null | undefined>, numKey?: string,
-   *          numFormat?: Array<{ decimals: number | null } | null>,
-   *          numCols?: Array<{ fracWidth: number, decimals: number | null } | null>,
+   *          numFormat?: Array<{ decimals?: number | null, plain?: boolean } | null>,
+   *          kinds?: import('../../src/tableData').ColumnKind[],
+   *          numCols?: Array<NumCol | null>,
    *          resultSeq?: number, isResult?: boolean,
    *          rowHeight?: number, scrollQueued?: boolean,
    *          shownRows?: Array<Array<string | null>>, sel?: Selection, selectionEl?: HTMLElement,
@@ -658,9 +659,10 @@
   }
 
   /**
-   * Draws the Accounting format for the columns that are numeric by the statistics' type (never by
-   * sniffing the shown cells: `007` in a text column must stay left) AND that the user ticked.
-   * It is drawing only (see `buildRows`); the cell text is never changed. With `redraw` the rows
+   * Decides how the numeric columns are drawn: every column that is numeric by its type (the
+   * statistics', else the kind the host sent with the rows; never by sniffing the shown cells:
+   * `007` in a text column must stay left) is right-aligned, and the ones the user also ticked get
+   * the Accounting format. It is drawing only (see `buildRows`); the cell text is never changed. With `redraw` the rows
    * on screen are drawn again, but only when what the columns show changed.
    * @param {NonNullable<typeof currentView>} view
    * @param {boolean} redraw
@@ -668,12 +670,17 @@
   function applyNumericFormat(view, redraw) {
     const eligible = view.numEligible || [];
     const chosen = view.numChosen || [];
-    const format = view.headers.map((_, i) => (eligible[i] && chosen[i] ? { decimals: effectiveDecimals(view, i) } : null));
+    // Per column: the Accounting format (ticked, by the statistics' type), or only the alignment
+    // (every numeric column), or null for text.
+    const format = view.headers.map((_, i) => {
+      if (eligible[i] && chosen[i]) { return { decimals: effectiveDecimals(view, i) }; }
+      return numericKindAt(view, i) !== undefined ? { plain: true } : null;
+    });
     const key = format.some(Boolean) ? JSON.stringify(format) : '';
     if (key === (view.numKey || '')) { return; }
     view.numKey = key;
     view.numFormat = format;
-    if (key !== '') { applyNumberMarks(); }
+    if (format.some((f) => f && !f.plain)) { applyNumberMarks(); }
     format.forEach((f, i) => { if (view.ths[i]) { view.ths[i].classList.toggle('is-num', !!f); } });
     if (!view.shownRows) { return; }
     view.numCols = key !== '' ? computeNumCols(format, view.shownRows) : undefined;
@@ -686,6 +693,27 @@
       paintSelection(view);
     }
   }
+
+  /**
+   * The numeric kind of a column, or undefined for anything else: the statistics' type once they
+   * (or a refresh's restored copy) are known, else the kind the host sent with the rows, so a
+   * numeric column is right-aligned from the first paint and also when the statistics are skipped.
+   * @param {NonNullable<typeof currentView>} view
+   * @param {number} column
+   * @returns {'integer' | 'float' | undefined}
+   */
+  function numericKindAt(view, column) {
+    const kind = view.numEligible ? view.numEligible[column] : view.kinds && view.kinds[column];
+    return kind === 'integer' || kind === 'float' ? kind : undefined;
+  }
+
+  /**
+   * How one numeric column is drawn: `plain` = only right-aligned with tabular digits (every
+   * integer/decimal column, the text untouched); otherwise the Accounting format (see below).
+   * @typedef {{ fracWidth: number, decimals: number | null, plain?: boolean }} NumCol
+   */
+  /** @type {NumCol} */
+  const PLAIN_NUMBER_COLUMN = { fracWidth: 0, decimals: null, plain: true };
 
   const NUMBER_PARTS = /^([+-]?)(\d*)(\.\d*)?$/;
   // Longer runs are drawn as plain right-aligned text: the ghost padding below is one attribute per cell.
@@ -709,17 +737,20 @@
   }
 
   /**
-   * Per column: null for a column that is not in the Accounting format, else the width of its
+   * Per column: null for text, `PLAIN_NUMBER_COLUMN` for a column that is only aligned, else for the
+   * Accounting format the width of its
    * fractions (the point included) that every cell is filled up to so the points line up: the
    * chosen decimals plus the point, or, for every stored digit (`decimals` null), the widest
    * fraction among the rows being shown.
-   * @param {Array<{ decimals: number | null } | null>} format
+   * @param {Array<{ decimals?: number | null, plain?: boolean } | null>} format
    * @param {Array<Array<string | null>>} rows
+   * @returns {Array<NumCol | null>}
    */
   function computeNumCols(format, rows) {
     return format.map((f, c) => {
       if (!f) { return null; }
-      if (f.decimals !== null) { return { fracWidth: f.decimals === 0 ? 0 : f.decimals + 1, decimals: f.decimals }; }
+      if (f.plain) { return PLAIN_NUMBER_COLUMN; }
+      if (f.decimals !== null && f.decimals !== undefined) { return { fracWidth: f.decimals === 0 ? 0 : f.decimals + 1, decimals: f.decimals }; }
       let fracWidth = 0;
       for (const row of rows) {
         const cell = row[c];
@@ -1608,7 +1639,7 @@
    * stay exactly as they are.
    * @param {HTMLElement} tbody
    * @param {Array<Array<string | null>>} rows
-   * @param {Array<{ fracWidth: number, decimals: number | null } | null>=} numCols see `buildRows`
+   * @param {Array<NumCol | null>=} numCols see `buildRows`
    */
   function renderRows(tbody, rows, numCols) {
     tbody.textContent = '';
@@ -1622,9 +1653,9 @@
    * @param {Array<Array<string | null>>} rows
    * @param {number} start
    * @param {number} end
-   * @param {Array<{ fracWidth: number, decimals: number | null } | null>=} numCols per column: null (or absent) for a
-   *   column drawn as text, else what the numeric columns need to line up on their decimal point
-   *   (see `applyNumericFormat`)
+   * @param {Array<NumCol | null>=} numCols per column: null (or absent) for a column drawn as text,
+   *   `plain` for a numeric column that is only right-aligned, else what a column in the Accounting
+   *   format needs to line up on its decimal point (see `applyNumericFormat`)
    */
   function buildRows(rows, start, end, numCols) {
     const fragment = document.createDocumentFragment();
@@ -1644,11 +1675,14 @@
         if (cell === null) {
           // NULL, unlike an empty string: the word is drawn by CSS (`td.is-null::before`), so the
           // cell holds no text and copy and filters see the data, not the label.
-          td.className = num ? 'is-null num' : 'is-null';
+          td.className = !num ? 'is-null' : num.plain ? 'is-null is-number' : 'is-null num';
           td.title = 'NULL';
-          if (num) { td.appendChild(accClose(false)); }
+          if (num && !num.plain) { td.appendChild(accClose(false)); }
         } else {
-          if (num) {
+          if (num && num.plain) {
+            td.className = 'is-number';
+            appendCellText(td, cell);
+          } else if (num) {
             // A column in the Accounting format (see "Accounting format"): drawn around the text, never instead of it.
             td.className = 'num';
             const parts = splitNumber(cell);
@@ -2730,6 +2764,7 @@
       statsBar,
       tableName,
       headers: data.headers,
+      kinds: data.columnKinds,
       descriptions,
       rowCount: data.rowCount,
       totalRowCount: data.totalRowCount,
@@ -2755,6 +2790,8 @@
     const created = /** @type {NonNullable<typeof currentView>} */ (currentView);
     setSort(created, undefined);
     wireFind(created);
+    // Numeric columns (by the host's kinds) are aligned before the first row is drawn.
+    applyNumericFormat(created, false);
     showRows(created, data.rows);
     wrapper.addEventListener('scroll', () => queueWindowSync(created), { passive: true });
     wrapper.addEventListener('mousedown', (event) => onTableMouseDown(created, event));

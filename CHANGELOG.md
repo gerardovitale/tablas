@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Numeric columns are right-aligned**, in every format and in SQL results, from the first paint: integer and decimal columns (and their header names) now sit on the right with digits of equal width, so magnitudes line up. The column's kind comes with the rows (DuckDB and Parquet from the column type, SQLite from the stored values, CSV and Excel from the cells, so `007` stays text), and it no longer waits for the column statistics, which may be skipped for a very large table. The text of a cell is not changed. The Accounting format is still opt-in per column and adds the separators and the decimal-point alignment on top.
+
 ### Fixed
 - The SQL panel now opens a CSV whose rows differ in length (it failed with a sniffing error while the table showed the file fine), also when a longer row comes far down the file: short rows get NULL for the missing values and extra fields get columns named `column2`, `column3`, ...
 - A SQL query of several statements no longer holds the whole result of the earlier ones in memory (`SELECT * FROM big_table; SELECT 1` filled the extension host with the first result); they are read to the end and dropped one chunk at a time.

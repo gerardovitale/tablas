@@ -31,6 +31,13 @@ export interface ParsedTable {
    * it to read the file in SQL the same way; the webview ignores it. Omitted when zero.
    */
   raggedRows?: number;
+  /**
+   * The kind of each column (parallel to `headers`), decided by the host: the source's own types
+   * (DuckDB, Parquet, SQL results) or, for sources without them, the rows sent (CSV, XLSX, SQLite).
+   * The webview right-aligns `integer`/`float` columns from the first paint with it, before the
+   * statistics (which cover the whole table and replace it) arrive. Omitted = unknown, drawn as text.
+   */
+  columnKinds?: ColumnKind[];
 }
 
 export type ColumnKind =

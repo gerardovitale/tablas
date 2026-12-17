@@ -7002,8 +7002,10 @@ describe('webview main.js Accounting format', () => {
   it('does nothing until a column is ticked', () => {
     const { dom } = loadWebview();
     show(dom, ['n'], [['1234567.5'], ['3']], kinds('float'), []);
+    // Aligned by its type (see "numeric columns are right-aligned"), but not in the Accounting format.
     assert.strictEqual(doc(dom).querySelectorAll('td.num').length, 0);
-    assert.strictEqual(doc(dom).querySelectorAll('th.is-num').length, 0);
+    assert.strictEqual(doc(dom).querySelectorAll('td.is-number').length, 2);
+    assert.strictEqual(doc(dom).querySelectorAll('th.is-num').length, 1);
     assert.strictEqual(doc(dom).querySelectorAll('.grp').length, 0);
   });
 
@@ -7024,7 +7026,9 @@ describe('webview main.js Accounting format', () => {
     assert.deepStrictEqual([column(dom, 0)[0].classList.contains('num'), column(dom, 1)[0].classList.contains('num')], [false, true]);
     assert.strictEqual(column(dom, 1)[0].textContent, '5678');
     tick(dom, 1, false);
-    assert.strictEqual(doc(dom).querySelectorAll('td.num, th.is-num, .grp').length, 0);
+    // Unticked: back to plain right alignment, not to left.
+    assert.strictEqual(doc(dom).querySelectorAll('td.num, .grp').length, 0);
+    assert.ok(column(dom, 1)[0].classList.contains('is-number'));
     assert.strictEqual(column(dom, 1)[0].textContent, '5678');
   });
 
@@ -7483,5 +7487,156 @@ describe('webview main.js Accounting format', () => {
       assert.ok(column(dom, 0)[0].classList.contains('num'));
       assert.strictEqual(column(dom, 0)[0].querySelectorAll('.grp').length, 1);
     });
+  });
+});
+
+describe('webview main.js numeric columns are right-aligned', () => {
+  afterEach(closeWebviews);
+
+  const doc = (dom: JSDOM) => dom.window.document;
+  const stats = (...types: ColumnStats['type'][]): TableStats => ({
+    columns: types.map((type) => ({ type, nullCount: 0, distinctCount: 1 })),
+  });
+  const send = (dom: JSDOM, rows: Array<Array<string | null>>, columnKinds?: ColumnStats['type'][]) =>
+    sendCsvData(dom, {
+      success: true,
+      errors: [],
+      data: { headers: ['n', 'label'], rows, rowCount: rows.length, columnCount: 2, ...(columnKinds && { columnKinds }) },
+    });
+  const cells = (dom: JSDOM, c: number) =>
+    Array.from(doc(dom).querySelectorAll<HTMLElement>('#csv-table tbody tr:not(.row-spacer)')).map(
+      (tr) => tr.querySelectorAll<HTMLElement>('td:not(.row-num)')[c]
+    );
+  const headerCells = (dom: JSDOM) => Array.from(doc(dom).querySelectorAll<HTMLElement>('#csv-table thead tr:first-child th:not(.row-num)'));
+
+  it('aligns a column the host calls numeric on the first paint, before any statistics', () => {
+    const { dom } = loadWebview(undefined, null);
+    send(dom, [['10', 'a'], ['9', 'b']], ['integer', 'text']);
+    assert.ok(cells(dom, 0).every((td) => td.classList.contains('is-number')));
+    assert.ok(cells(dom, 1).every((td) => !td.classList.contains('is-number')));
+    assert.deepStrictEqual(headerCells(dom).map((th) => th.classList.contains('is-num')), [true, false]);
+    assert.deepStrictEqual(cells(dom, 0).map((td) => td.textContent), ['10', '9']);
+  });
+
+  it('aligns decimals too, and leaves mixed, text, boolean, date and unknown kinds left', () => {
+    for (const [kind, aligned] of [['float', true], ['mixed', false], ['text', false], ['boolean', false], ['date', false], ['empty', false]] as const) {
+      const { dom } = loadWebview(undefined, null);
+      send(dom, [['1', 'a']], [kind, 'text']);
+      assert.strictEqual(cells(dom, 0)[0].classList.contains('is-number'), aligned, kind);
+    }
+    const { dom } = loadWebview(undefined, null);
+    send(dom, [['1', 'a']]);
+    assert.strictEqual(doc(dom).querySelectorAll('td.is-number, th.is-num').length, 0);
+  });
+
+  it('draws a NULL in a numeric column aligned too, with no text in the cell', () => {
+    const { dom } = loadWebview(undefined, null);
+    send(dom, [[null, 'a'], ['1', 'b']], ['integer', 'text']);
+    const nullCell = cells(dom, 0)[0];
+    assert.ok(nullCell.classList.contains('is-null') && nullCell.classList.contains('is-number'));
+    assert.strictEqual(nullCell.textContent, '');
+  });
+
+  it('lets the statistics (the whole table) have the last word', () => {
+    replyStats = stats('mixed', 'text');
+    const { dom } = loadWebview();
+    send(dom, [['10', 'a']], ['integer', 'text']);
+    assert.strictEqual(doc(dom).querySelectorAll('td.is-number, th.is-num').length, 0);
+    replyStats = stats('integer', 'integer');
+    const second = loadWebview();
+    send(second.dom, [['10', '5']], ['text', 'text']);
+    assert.strictEqual(doc(second.dom).querySelectorAll('td.is-number').length, 2);
+  });
+
+  it('keeps the host\'s kinds when the statistics fail or are skipped', () => {
+    for (const reply of [undefined, { skippedReason: 'too big' }]) {
+      const { dom } = loadWebview(undefined, (request) => ({ table: request.table, seq: request.seq, stats: reply }));
+      send(dom, [['10', 'a']], ['integer', 'text']);
+      assert.ok(cells(dom, 0)[0].classList.contains('is-number'), JSON.stringify(reply));
+    }
+  });
+
+  it('draws a column in the Accounting format as that, not as plain', () => {
+    replyStats = stats('integer', 'text');
+    const { dom } = loadWebview();
+    send(dom, [['1234', 'a']], ['integer', 'text']);
+    const strip = doc(dom).querySelector<HTMLButtonElement>('#csv-table thead button.col-profile[data-col="0"]')!;
+    strip.click();
+    const box = doc(dom).querySelector<HTMLInputElement>('#stats-card .card-format input')!;
+    box.checked = true;
+    box.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    assert.ok(cells(dom, 0)[0].classList.contains('num'));
+    assert.ok(!cells(dom, 0)[0].classList.contains('is-number'));
+    assert.strictEqual(cells(dom, 0)[0].textContent, '1234');
+  });
+
+  it('keeps the alignment on the rows of a filter reply', () => {
+    replyStats = undefined;
+    const { dom, postedMessages } = loadWebview();
+    send(dom, [['1', 'Rome'], ['2', 'Oslo']], ['integer', 'text']);
+    const box = doc(dom).querySelector<HTMLInputElement>('#csv-table thead tr:nth-child(2) input')!;
+    box.value = 'Rome';
+    box.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    const request = postedMessages.filter((m) => (m as { type: string }).type === 'filter').at(-1) as { seq: number };
+    dom.window.dispatchEvent(
+      new dom.window.MessageEvent('message', {
+        data: { type: 'filter-data', payload: { seq: request.seq, rows: [['1', 'Rome']], matchCount: 1 } },
+      })
+    );
+    assert.strictEqual(cells(dom, 0).length, 1);
+    assert.ok(cells(dom, 0)[0].classList.contains('is-number'));
+  });
+
+  it('keeps the alignment in the rows of a virtualized window', () => {
+    const { dom } = loadWebview(undefined, null);
+    const win = dom.window as unknown as { Element: { prototype: { getBoundingClientRect: () => unknown } }; HTMLElement: { prototype: object } };
+    win.Element.prototype.getBoundingClientRect = function (this: Element) {
+      const height = this.tagName === 'TBODY' ? this.children.length * 20 : 0;
+      return { height, width: 0, top: 0, left: 0, right: 0, bottom: height, x: 0, y: 0 };
+    };
+    Object.defineProperty(win.HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get(this: HTMLElement) { return this.classList.contains('scroll-wrapper') ? 400 : 0; },
+    });
+    send(dom, Array.from({ length: 2000 }, (_, i) => [String(i), 'x']), ['integer', 'text']);
+    assert.ok(doc(dom).querySelectorAll('tr.row-spacer').length > 0, 'the table is windowed');
+    const drawn = cells(dom, 0);
+    assert.ok(drawn.length > 0 && drawn.length < 2000);
+    assert.ok(drawn.every((td) => td.classList.contains('is-number')));
+  });
+
+  it('aligns the numeric columns of a query result from the kinds the host sent', () => {
+    const { dom, postedMessages } = loadWebview(undefined, null);
+    sendDuckdbData(dom, {
+      success: true,
+      errors: [],
+      data: {
+        tables: [{ name: 'a', type: 'table' }],
+        selectedTable: 'a',
+        data: { headers: ['x'], rows: [['1']], rowCount: 1, columnCount: 1, columnKinds: ['text'] },
+        capabilities: { query: true },
+        querySuggestion: 'select 1',
+      },
+    });
+    doc(dom).querySelector<HTMLButtonElement>('button.sql-toggle')!.click();
+    doc(dom).querySelector<HTMLTextAreaElement>('textarea.query-input')!.value = 'select 1 as n, \'a\' as t';
+    doc(dom).querySelector<HTMLButtonElement>('button.query-run')!.click();
+    const run = postedMessages.filter((m) => (m as { type: string }).type === 'run-query').at(-1) as { seq: number };
+    dom.window.dispatchEvent(
+      new dom.window.MessageEvent('message', {
+        data: {
+          type: 'query-data',
+          payload: {
+            seq: run.seq,
+            data: { headers: ['n', 't'], rows: [['1', 'a']], rowCount: 1, columnCount: 2, columnKinds: ['integer', 'text'] },
+            truncated: false,
+            elapsedMs: 1,
+          },
+        },
+      })
+    );
+    assert.ok(doc(dom).querySelector('.result-chip'));
+    assert.ok(cells(dom, 0)[0].classList.contains('is-number'));
+    assert.ok(!cells(dom, 1)[0].classList.contains('is-number'));
   });
 });

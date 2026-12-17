@@ -2,6 +2,7 @@ import Papa from 'papaparse';
 import {
   computeStringTableStats,
   exceedsStatsCellCap,
+  inferColumnKinds,
   reportStatsFailure,
   skippedStats,
   STATS_TOO_LARGE_REASON,
@@ -229,6 +230,7 @@ export function parseCsv(rawContent: string, maxRowsInput?: number, options: Csv
       columnCount: headers.length,
       totalRowCount: totalRows,
       sourceNote: notes.join(' · '),
+      columnKinds: inferColumnKinds(headers.length, rows),
       ...(raggedRows > 0 && { raggedRows }),
     },
     errors,

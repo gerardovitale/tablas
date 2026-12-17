@@ -853,3 +853,63 @@ describe('sqliteTableFilter', () => {
       }));
   });
 });
+
+describe('readSqliteTable column kinds', () => {
+  async function withTable(sql: string[], read: (handle: SqliteHandle) => void): Promise<void> {
+    const handle = await openFixture('empty.db');
+    try {
+      for (const statement of sql) {
+        handle.db.run(statement);
+      }
+      read(handle);
+    } finally {
+      handle.close();
+    }
+  }
+
+  it('reads the kind from the stored values, not from the declared type', async () => {
+    await withTable(
+      [
+        'CREATE TABLE t (i INTEGER, r REAL, s TEXT, d INTEGER, n INTEGER, m)',
+        "INSERT INTO t VALUES (1, 1.5, 'a', 'oops', NULL, 1)",
+        "INSERT INTO t VALUES (2, 2, 'b', 3, NULL, 'x')",
+      ],
+      (handle) => {
+        // d is declared INTEGER but holds text; m holds both; n only NULLs.
+        assert.deepStrictEqual(readSqliteTable(handle, 't').columnKinds, ['integer', 'float', 'text', 'mixed', 'empty', 'mixed']);
+      }
+    );
+  });
+
+  it('counts only the rows it sends', async () => {
+    await withTable(['CREATE TABLE t (n)', 'INSERT INTO t VALUES (1), (2), (\'x\')'], (handle) => {
+      assert.deepStrictEqual(readSqliteTable(handle, 't', 2).columnKinds, ['integer']);
+    });
+  });
+
+  it('is empty for every column of an empty table', async () => {
+    await withTable(['CREATE TABLE t (a INTEGER, b TEXT)'], (handle) => {
+      assert.deepStrictEqual(readSqliteTable(handle, 't').columnKinds, ['empty', 'empty']);
+    });
+  });
+
+  it('covers a table wider than one chunk of columns, and a view with duplicate names', async () => {
+    const columns = Array.from({ length: 300 }, (_, i) => `c${i} ${i % 2 === 0 ? 'INTEGER' : 'TEXT'}`);
+    const values = Array.from({ length: 300 }, (_, i) => (i % 2 === 0 ? String(i) : `'v${i}'`));
+    await withTable(
+      [
+        `CREATE TABLE wide (${columns.join(', ')})`,
+        `INSERT INTO wide VALUES (${values.join(', ')})`,
+        'CREATE TABLE a (x INTEGER)',
+        'INSERT INTO a VALUES (1)',
+        'CREATE VIEW dup AS SELECT x, x FROM a',
+      ],
+      (handle) => {
+        const kinds = readSqliteTable(handle, 'wide').columnKinds;
+        assert.strictEqual(kinds?.length, 300);
+        assert.ok(kinds?.every((kind, i) => kind === (i % 2 === 0 ? 'integer' : 'text')));
+        assert.deepStrictEqual(readSqliteTable(handle, 'dup').columnKinds, ['integer', 'integer']);
+      }
+    );
+  });
+});

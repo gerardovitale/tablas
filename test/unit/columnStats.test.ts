@@ -8,6 +8,9 @@ import {
   emptyColumnStats,
   exceedsStatsCellCap,
   histogramFromCounts,
+  inferColumnKinds,
+  kindFromCounts,
+  ColumnKindCounter,
   MAX_STAT_STRING_LENGTH,
   MAX_TRACKED_DISTINCT,
   planHistogram,
@@ -512,5 +515,76 @@ describe('reportStatsFailure', () => {
     // console.warn can't be stubbed inside VS Code's extension host, so just
     // check the default log is callable without throwing.
     assert.doesNotThrow(() => statsHooks.log());
+  });
+});
+
+describe('inferColumnKinds (the kinds sent with a CSV\'s rows)', () => {
+  it('calls a column of integers integer, decimals float, and integers with decimals float', () => {
+    assert.deepStrictEqual(
+      inferColumnKinds(3, [['1', '1.5', '1'], ['-2', '2', '2.5'], ['+3', '', '3']]),
+      ['integer', 'float', 'float']
+    );
+  });
+
+  it('keeps `007` and other text as text, and numbers with text as mixed', () => {
+    assert.deepStrictEqual(inferColumnKinds(2, [['007', '1'], ['010', 'N/A']]), ['text', 'mixed']);
+  });
+
+  it('ignores blank and null cells, and an all-blank column is empty', () => {
+    assert.deepStrictEqual(inferColumnKinds(2, [['', null], ['  ', '4']]), ['empty', 'integer']);
+  });
+
+  it('classifies booleans and ISO dates like the statistics do', () => {
+    assert.deepStrictEqual(inferColumnKinds(2, [['true', '2024-01-31'], ['False', '2024-02-30']]), ['boolean', 'mixed']);
+  });
+
+  it('is empty for a table with no rows', () => {
+    assert.deepStrictEqual(inferColumnKinds(2, []), ['empty', 'empty']);
+  });
+
+  it('agrees with the statistics for the same values', () => {
+    const columns: string[][] = [
+      ['1', '2', ''], ['1.5', '2', 'x'], ['true', 'false'], ['2024-01-01', '2024-01-02'], ['a', 'b'], ['', ' '], ['007', '1'], ['1e5', '3'],
+    ];
+    for (const values of columns) {
+      assert.strictEqual(inferColumnKinds(1, values.map((v) => [v]))[0], inferAll(values).type, JSON.stringify(values));
+    }
+  });
+});
+
+describe('kindFromCounts', () => {
+  const none = { ints: 0, floats: 0, bools: 0, dates: 0, texts: 0, others: 0 };
+
+  it('picks the one kind present, float when decimals are there, mixed for several', () => {
+    assert.strictEqual(kindFromCounts({ ...none, ints: 2 }), 'integer');
+    assert.strictEqual(kindFromCounts({ ...none, ints: 2, floats: 1 }), 'float');
+    assert.strictEqual(kindFromCounts({ ...none, bools: 1 }), 'boolean');
+    assert.strictEqual(kindFromCounts({ ...none, dates: 1 }), 'date');
+    assert.strictEqual(kindFromCounts({ ...none, texts: 1 }), 'text');
+    assert.strictEqual(kindFromCounts({ ...none, others: 1 }), 'other');
+    assert.strictEqual(kindFromCounts({ ...none, ints: 1, texts: 1 }), 'mixed');
+  });
+
+  it('falls back to the declared kind, else empty, when nothing is counted', () => {
+    assert.strictEqual(kindFromCounts(none), 'empty');
+    assert.strictEqual(kindFromCounts(none, 'integer'), 'integer');
+  });
+});
+
+describe('ColumnKindCounter', () => {
+  it('counts a date that is not finite as other, as the accumulator does', () => {
+    const counter = new ColumnKindCounter();
+    counter.addDate(Number.NaN);
+    assert.strictEqual(counter.kind(), 'other');
+  });
+
+  it('takes native values: numbers by integer-ness, booleans, text, nulls', () => {
+    const counter = new ColumnKindCounter();
+    counter.addNull();
+    counter.addNumber(1, true);
+    counter.addNumber(1.5, false);
+    assert.strictEqual(counter.kind(), 'float');
+    counter.addBoolean();
+    assert.strictEqual(counter.kind(), 'mixed');
   });
 });

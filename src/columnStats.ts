@@ -286,17 +286,150 @@ export class DistinctBudget {
   constructor(public remaining: number = statsLimits.distinctBudget) {}
 }
 
+/** How many non-null values of each kind a column holds; `kindFromCounts` turns it into the column's kind. */
+export interface KindCounts {
+  ints: number;
+  floats: number;
+  bools: number;
+  dates: number;
+  texts: number;
+  others: number;
+}
+
+/**
+ * A column's kind from its value counts: one kind present is that kind (integers and decimals
+ * together are `float`), several are `mixed`, none is `declared` (else `empty`). The one place
+ * this is decided, for the statistics and for the kinds sent with the rows.
+ */
+export function kindFromCounts(counts: KindCounts, declared?: ColumnKind): ColumnKind {
+  const numeric = counts.ints > 0 || counts.floats > 0;
+  const kindCount =
+    (numeric ? 1 : 0) +
+    (counts.bools > 0 ? 1 : 0) +
+    (counts.dates > 0 ? 1 : 0) +
+    (counts.texts > 0 ? 1 : 0) +
+    (counts.others > 0 ? 1 : 0);
+  if (kindCount === 0) {
+    return declared ?? 'empty';
+  }
+  if (kindCount > 1) {
+    return 'mixed';
+  }
+  if (numeric) {
+    return counts.floats > 0 ? 'float' : 'integer';
+  }
+  if (counts.bools > 0) {
+    return 'boolean';
+  }
+  if (counts.dates > 0) {
+    return 'date';
+  }
+  if (counts.texts > 0) {
+    return 'text';
+  }
+  return 'other';
+}
+
+/** What a parser feeds one column's values to: `ColumnStatsAccumulator` for statistics, `ColumnKindCounter` for kinds only. */
+export type CellSink = Pick<
+  ColumnStatsAccumulator,
+  'addNull' | 'addNumber' | 'addBoolean' | 'addDate' | 'addText' | 'addOther'
+>;
+
+/**
+ * Classifies one CSV cell's text (`inferKind`) and feeds it to `sink`; blank after trimming is a
+ * null. The one place the CSV rules turn text into values, for the statistics and for the kinds.
+ */
+function feedInferred(sink: CellSink, raw: string): void {
+  const s = raw.trim();
+  if (s === '') {
+    sink.addNull();
+    return;
+  }
+  const inferred = inferKind(s);
+  switch (inferred.kind) {
+    case 'integer':
+      sink.addNumber(inferred.value, true, s);
+      break;
+    case 'float':
+      sink.addNumber(inferred.value, false, s);
+      break;
+    case 'boolean':
+      sink.addBoolean(inferred.value === 1);
+      break;
+    case 'date':
+      sink.addDate(inferred.value, s);
+      break;
+    default:
+      sink.addText(s);
+  }
+}
+
+/** Counts a column's kinds and keeps nothing else (no distinct values, extremes or histogram). */
+export class ColumnKindCounter implements CellSink {
+  private readonly counts: KindCounts = { ints: 0, floats: 0, bools: 0, dates: 0, texts: 0, others: 0 };
+
+  addNull(): void {
+    // nulls do not decide a kind
+  }
+
+  addNumber(_n: number, isInteger: boolean): void {
+    if (isInteger) {
+      this.counts.ints++;
+    } else {
+      this.counts.floats++;
+    }
+  }
+
+  addBoolean(): void {
+    this.counts.bools++;
+  }
+
+  addDate(ms: number): void {
+    // as the accumulator: a date that is not finite is "other"
+    if (Number.isFinite(ms)) {
+      this.counts.dates++;
+    } else {
+      this.counts.others++;
+    }
+  }
+
+  addText(): void {
+    this.counts.texts++;
+  }
+
+  addOther(): void {
+    this.counts.others++;
+  }
+
+  kind(): ColumnKind {
+    return kindFromCounts(this.counts);
+  }
+}
+
+/**
+ * The kind of each column of text rows, for the rows a CSV sends (blank cells are null, `007` is
+ * text). Counts only: the whole-table statistics replace it when they arrive.
+ */
+export function inferColumnKinds(columnCount: number, rows: ReadonlyArray<ReadonlyArray<string | null>>): ColumnKind[] {
+  const counters = Array.from({ length: columnCount }, () => new ColumnKindCounter());
+  for (const row of rows) {
+    for (let c = 0; c < columnCount; c++) {
+      const cell = row[c];
+      if (cell != null) {
+        feedInferred(counters[c], cell);
+      }
+    }
+  }
+  return counters.map((counter) => counter.kind());
+}
+
 export class ColumnStatsAccumulator {
   private readonly declared: ColumnKind | undefined;
   private readonly budget: DistinctBudget | undefined;
 
   private nulls = 0;
-  private ints = 0;
-  private floats = 0;
-  private bools = 0;
-  private dates = 0;
-  private texts = 0;
-  private others = 0;
+  private readonly counts: KindCounts = { ints: 0, floats: 0, bools: 0, dates: 0, texts: 0, others: 0 };
 
   private readonly distinct = new Set<DistinctKey>();
   private distinctCapped = false;
@@ -352,9 +485,9 @@ export class ColumnStatsAccumulator {
    */
   addNumber(n: number, isInteger: boolean, display?: string): void {
     if (isInteger) {
-      this.ints++;
+      this.counts.ints++;
     } else {
-      this.floats++;
+      this.counts.floats++;
     }
     // The original text doubles as the distinct key for integers a double
     // can't represent exactly, so 2^53+1 and 2^53 stay distinct.
@@ -376,16 +509,16 @@ export class ColumnStatsAccumulator {
   }
 
   addBoolean(b: boolean): void {
-    this.bools++;
+    this.counts.bools++;
     this.track(b);
   }
 
   addDate(ms: number, display?: DisplaySource): void {
     if (!Number.isFinite(ms)) {
-      this.others++;
+      this.counts.others++;
       return;
     }
-    this.dates++;
+    this.counts.dates++;
     this.track(`\u0000d${ms}`);
     if (ms < this.dateMin) {
       this.dateMin = ms;
@@ -398,7 +531,7 @@ export class ColumnStatsAccumulator {
   }
 
   addText(s: string): void {
-    this.texts++;
+    this.counts.texts++;
     this.track(s);
     if (this.textMin === undefined || s < this.textMin) {
       this.textMin = s;
@@ -410,62 +543,16 @@ export class ColumnStatsAccumulator {
 
   /** Non-null value we can't summarise (nested, binary, ...): no distinct tracking. */
   addOther(): void {
-    this.others++;
+    this.counts.others++;
   }
 
   /** CSV path: classify a raw cell string. Blank (after trim) is null. */
   addInferred(raw: string): void {
-    const s = raw.trim();
-    if (s === '') {
-      this.nulls++;
-      return;
-    }
-    const inferred = inferKind(s);
-    switch (inferred.kind) {
-      case 'integer':
-        this.addNumber(inferred.value, true, s);
-        break;
-      case 'float':
-        this.addNumber(inferred.value, false, s);
-        break;
-      case 'boolean':
-        this.addBoolean(inferred.value === 1);
-        break;
-      case 'date':
-        this.addDate(inferred.value, s);
-        break;
-      default:
-        this.addText(s);
-    }
+    feedInferred(this, raw);
   }
 
   private resolveType(): ColumnKind {
-    const numeric = this.ints > 0 || this.floats > 0;
-    const kindCount =
-      (numeric ? 1 : 0) +
-      (this.bools > 0 ? 1 : 0) +
-      (this.dates > 0 ? 1 : 0) +
-      (this.texts > 0 ? 1 : 0) +
-      (this.others > 0 ? 1 : 0);
-    if (kindCount === 0) {
-      return this.declared ?? 'empty';
-    }
-    if (kindCount > 1) {
-      return 'mixed';
-    }
-    if (numeric) {
-      return this.floats > 0 ? 'float' : 'integer';
-    }
-    if (this.bools > 0) {
-      return 'boolean';
-    }
-    if (this.dates > 0) {
-      return 'date';
-    }
-    if (this.texts > 0) {
-      return 'text';
-    }
-    return 'other';
+    return kindFromCounts(this.counts, this.declared);
   }
 
   /**

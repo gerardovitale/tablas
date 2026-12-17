@@ -7,6 +7,7 @@ import {
   clipStat,
   exceedsStatsCellCap,
   histogramFromCounts,
+  kindFromCounts,
   planHistogram,
   reportStatsFailure,
   skippedStats,
@@ -93,6 +94,11 @@ function textRow(values: SqlCellValue[]): Cell[] {
   return values.map((value) => (value === null ? null : String(value)));
 }
 
+/** The names `c0..cN-1` a read renames a table's columns to, so views with duplicate or odd names work. */
+function columnAliases(columnCount: number): string[] {
+  return Array.from({ length: columnCount }, (_, i) => `c${i}`);
+}
+
 /** How `textSelect` sorts: the sort, and the SQL for each row's position in the table's own order. */
 interface SqliteSortPlan {
   sort: SortRequest;
@@ -108,7 +114,7 @@ interface SqliteSortPlan {
  * same blank, so they tie too.
  */
 function textSelect(quotedTable: string, columnCount: number, where = '', limit?: number, sorted?: SqliteSortPlan): string {
-  const aliases = Array.from({ length: columnCount }, (_, i) => `c${i}`);
+  const aliases = columnAliases(columnCount);
   const source = sorted
     ? `WITH s(${[...aliases, SORT_ROW_NUMBER].join(', ')}) AS (SELECT *, ${sorted.rowOrder} FROM ${quotedTable}) `
     : `WITH s(${aliases.join(', ')}) AS (SELECT * FROM ${quotedTable}) `;
@@ -216,19 +222,9 @@ const STATS_VALUES_PER_COLUMN = 8;
 // instead of re-scanning.
 const statsCache = new StatsCache<SqliteHandle>();
 
-function resolveSqliteKind(ints: number, reals: number, texts: number, blobs: number): ColumnKind {
-  const numeric = ints + reals > 0;
-  const kinds = (numeric ? 1 : 0) + (texts > 0 ? 1 : 0) + (blobs > 0 ? 1 : 0);
-  if (kinds === 0) {
-    return 'empty';
-  }
-  if (kinds > 1) {
-    return 'mixed';
-  }
-  if (numeric) {
-    return reals > 0 ? 'float' : 'integer';
-  }
-  return texts > 0 ? 'text' : 'other';
+/** A column's kind from its `typeof()` counts (`blobs`: everything that is neither number nor text). */
+function sqliteKindOf(ints: number, reals: number, texts: number, blobs: number): ColumnKind {
+  return kindFromCounts({ ints, floats: reals, texts, others: blobs, bools: 0, dates: 0 });
 }
 
 /**
@@ -249,7 +245,7 @@ function buildColumnStats(
   const ints = Number(intsRaw ?? 0);
   const reals = Number(realsRaw ?? 0);
   const texts = Number(textsRaw ?? 0);
-  const type = resolveSqliteKind(ints, reals, texts, nonNull - ints - reals - texts);
+  const type = sqliteKindOf(ints, reals, texts, nonNull - ints - reals - texts);
 
   const stats: ColumnStats = { type, nullCount: total - nonNull };
   if (type === 'other') {
@@ -493,7 +489,7 @@ export function sqliteTableFilter(
 
 /** How many rows of `quotedTable` (columns renamed `c0..cN`) satisfy `where`. */
 function countWhere(handle: SqliteHandle, quotedTable: string, columnCount: number, where: string): number {
-  const aliases = Array.from({ length: columnCount }, (_, i) => `c${i}`);
+  const aliases = columnAliases(columnCount);
   const sql = `WITH s(${aliases.join(', ')}) AS (SELECT * FROM ${quotedTable}) SELECT COUNT(*) FROM s WHERE ${where}`;
   return Number(handle.db.exec(sql)[0]?.values[0]?.[0] ?? 0);
 }
@@ -533,7 +529,46 @@ export function readSqliteTable(
     rowCount: rows.length,
     columnCount: headers.length,
     totalRowCount,
+    ...(headers.length > 0 && { columnKinds: sqliteColumnKinds(handle, quoted, headers.length, rows.length) }),
   };
+}
+
+// Columns per kinds query: four aggregates each, so 250 stays well under SQLite's 2000 result
+// columns, and a table of up to that many columns is read in one pass (a view is evaluated once).
+const KINDS_COLUMN_CHUNK = 250;
+
+/**
+ * The kind of each column over the first `rowLimit` rows (the ones sent), from `typeof()` storage
+ * classes like the statistics, never the declared types. Counts only, one pass per chunk of
+ * columns, which are renamed `c0..cN` so a view with duplicate names works. Never throws: a column
+ * whose kind could not be read is `other` (drawn as text), and the statistics decide the rest.
+ */
+function sqliteColumnKinds(handle: SqliteHandle, quotedTable: string, columnCount: number, rowLimit: number): ColumnKind[] {
+  const kinds = new Array<ColumnKind>(columnCount).fill(rowLimit === 0 ? 'empty' : 'other');
+  if (rowLimit === 0) {
+    return kinds;
+  }
+  try {
+    const aliases = columnAliases(columnCount);
+    const source = `WITH s(${aliases.join(', ')}) AS (SELECT * FROM ${quotedTable} LIMIT ${rowLimit}) `;
+    for (let start = 0; start < columnCount; start += KINDS_COLUMN_CHUNK) {
+      const chunk = aliases.slice(start, start + KINDS_COLUMN_CHUNK);
+      const selectList = chunk
+        .map((a) => `COUNT(${a}), SUM(typeof(${a}) = 'integer'), SUM(typeof(${a}) = 'real'), SUM(typeof(${a}) = 'text')`)
+        .join(', ');
+      const row = handle.db.exec(`${source}SELECT ${selectList} FROM s`)[0]?.values[0];
+      if (!row) {
+        continue;
+      }
+      chunk.forEach((_, i) => {
+        const [nonNull, ints, reals, texts] = row.slice(i * 4, i * 4 + 4).map((value) => Number(value ?? 0));
+        kinds[start + i] = sqliteKindOf(ints, reals, texts, nonNull - ints - reals - texts);
+      });
+    }
+  } catch (err) {
+    reportStatsFailure(err);
+  }
+  return kinds;
 }
 
 /**

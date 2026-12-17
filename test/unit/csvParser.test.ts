@@ -473,3 +473,21 @@ describe('delimiterForFileName', () => {
     assert.strictEqual(delimiterForFileName('data.csv'), undefined);
   });
 });
+
+describe('parseCsv column kinds', () => {
+  it('sends the kind of each column with the rows (a leading zero stays text)', () => {
+    const result = parseCsv('id,price,code,name\n1,1.5,007,a\n2,2,010,b\n');
+    assert.ok(result.success);
+    if (result.success) {
+      assert.deepStrictEqual(result.data.columnKinds, ['integer', 'float', 'text', 'text']);
+    }
+  });
+
+  it('counts only the rows it sends, and the statistics later decide for the whole file', () => {
+    const result = parseCsv('n\n1\n2\nN/A\n', 2);
+    assert.ok(result.success);
+    if (result.success) {
+      assert.deepStrictEqual(result.data.columnKinds, ['integer']);
+    }
+  });
+});

@@ -1389,6 +1389,7 @@ export function duckdbRunQuery(
           rows,
           rowCount: rows.length,
           columnCount: headers.length,
+          columnKinds: types.map((type) => duckdbKind(type.typeId)),
           ...(table !== undefined && total > rows.length && { totalRowCount: total }),
         },
         truncated: total > rows.length || capped,
@@ -1436,7 +1437,9 @@ export function readDuckdbTable(
     const countReader = await handle.connection.runAndReadAll(`SELECT COUNT(*) FROM ${quoted}`);
     const totalRowCount = Number(countReader.getRowsJson()[0]?.[0] ?? 0);
 
-    const headers = (await handle.connection.runAndReadAll(`SELECT * FROM ${quoted} LIMIT 0`)).columnNames();
+    const schemaReader = await handle.connection.runAndReadAll(`SELECT * FROM ${quoted} LIMIT 0`);
+    const headers = schemaReader.columnNames();
+    const columnKinds = headers.map((_, i) => duckdbKind(schemaReader.columnTypeId(i)));
     const rows = await readTextRows(handle, quoted, maxRows);
 
     return {
@@ -1445,6 +1448,7 @@ export function readDuckdbTable(
       rowCount: rows.length,
       columnCount: headers.length,
       totalRowCount,
+      columnKinds,
     };
   });
 }

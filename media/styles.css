@@ -1211,7 +1211,10 @@ td {
    the room of a closing parenthesis (visible only for a negative), so positives line up with
    negatives. The separators are the language's own (`--acc-group`, `--acc-decimal`, set by
    the webview from `Intl`). */
-td.num {
+/* `td.is-number` is every numeric column, no tick needed: right-aligned with tabular digits and the
+   text untouched. `td.num` is the same plus the Accounting spans above (`.acc-*`). */
+td.num,
+td.is-number {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
