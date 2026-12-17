@@ -12,7 +12,9 @@ fixture script, no extra `pip install` is needed. Run from the repo root:
 
 import os
 import sqlite3
+import shutil
 import sys
+import tempfile
 
 FIXTURES_DIR = os.path.join(os.path.dirname(__file__), '..', 'test', 'fixtures')
 
@@ -50,9 +52,51 @@ def build_fidelity(conn):
     )
 
 
+def write_wal_fixtures():
+    # wal.db + wal.db-wal -- a database in WAL mode stopped before its last checkpoint, as
+    # an app killed mid-run leaves it. wal.db alone holds one table and 2 rows (what the
+    # last checkpoint folded in); wal.db-wal holds the rest: 3 more rows, an UPDATE of row 1
+    # (so the newest frame of a page must win), a second table, and one DELETE. wal-only.db
+    # is a 0-byte main file next to a log holding everything (a database whose first
+    # transactions were never checkpointed). Python checkpoints and removes the log when the
+    # connection closes, so the files are copied while it is still open. Write only these with:
+    #
+    #     python3 scripts/generate-sqlite-fixtures.py wal
+    for name, checkpoint_first in (('wal', True), ('wal-only', False)):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, 'src.db')
+            conn = sqlite3.connect(source, isolation_level=None)
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA wal_autocheckpoint=0')
+            conn.execute('BEGIN')
+            conn.execute('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)')
+            conn.executemany('INSERT INTO items VALUES (?, ?)', [(1, 'one'), (2, 'two')])
+            conn.execute('COMMIT')
+            if checkpoint_first:
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            conn.execute("INSERT INTO items VALUES (3, 'three')")
+            conn.execute('BEGIN')
+            conn.executemany('INSERT INTO items VALUES (?, ?)', [(4, 'four'), (5, 'five')])
+            conn.execute("UPDATE items SET label = 'ONE (updated)' WHERE id = 1")
+            conn.execute('COMMIT')
+            conn.execute('CREATE TABLE extra (k TEXT, v INTEGER)')
+            conn.execute("INSERT INTO extra VALUES ('a', 1)")
+            conn.execute('DELETE FROM items WHERE id = 2')
+            if checkpoint_first:
+                shutil.copyfile(source, os.path.join(FIXTURES_DIR, f'{name}.db'))
+            else:
+                open(os.path.join(FIXTURES_DIR, f'{name}.db'), 'wb').close()
+            shutil.copyfile(source + '-wal', os.path.join(FIXTURES_DIR, f'{name}.db-wal'))
+            conn.close()
+            print(f'wrote {name}.db and {name}.db-wal')
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'fidelity':
         write('fidelity.db', build_fidelity)
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == 'wal':
+        write_wal_fixtures()
         return
     # simple.db -- mixed types mirroring simple.csv/simple.parquet's shape,
     # so readSqliteTable/stringifySqliteCell get real coverage of SQLite's

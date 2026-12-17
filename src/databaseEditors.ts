@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { DuckdbDocument, DuckdbEditorProvider } from './duckdbEditorProvider';
 import { SqliteDocument, SqliteEditorProvider } from './sqliteEditorProvider';
+import { isSqliteWalHeader, sqliteWalLimits } from './sqliteWal';
 import { databaseEngineFor, readFileHeadAt, sniffFormat, SNIFF_BYTES, type DatabaseEngine } from './formatSniff';
 import { CUSTOM_EDITOR_OPTIONS } from './webviewHtml';
 
@@ -25,6 +26,23 @@ async function readFileHead(uri: vscode.Uri, length: number): Promise<{ head?: U
 }
 
 /**
+ * Whether `<file>-wal` exists and starts like a SQLite write-ahead log (see `applySqliteWal`).
+ * Another file system has no partial read, so a log over the size the load accepts is not read.
+ */
+async function hasSqliteWalFile(uri: vscode.Uri): Promise<boolean> {
+  try {
+    const walUri = uri.with({ path: `${uri.path}-wal` });
+    if (uri.scheme !== 'file' && (await vscode.workspace.fs.stat(walUri)).size > sqliteWalLimits.maxBytes) {
+      return false;
+    }
+    const { head } = await readFileHead(walUri, 4);
+    return head !== undefined && isSqliteWalHeader(head);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * One database viewType (`tablas.sqliteViewer` for `.db`/`.sqlite`/`.sqlite3`,
  * `tablas.duckdbViewer` for `.duckdb`/`.ddb`) whose files open in the engine their
  * header names, not the one their extension suggests: `.db` is common for DuckDB
@@ -44,7 +62,10 @@ class DatabaseEditorRouter implements vscode.CustomReadonlyEditorProvider<Sqlite
 
   async openCustomDocument(uri: vscode.Uri): Promise<SqliteDocument | DuckdbDocument> {
     const { head, whole } = await readFileHead(uri, SNIFF_BYTES);
-    const engine = databaseEngineFor(head && sniffFormat(head), this.fallback);
+    const format = head && sniffFormat(head);
+    // A SQLite database whose first transactions are still only in `<file>-wal` has a 0-byte file.
+    const engine =
+      format === 'empty' && (await hasSqliteWalFile(uri)) ? 'sqlite' : databaseEngineFor(format, this.fallback);
     return engine === 'duckdb' ? new DuckdbDocument(uri, whole) : new SqliteDocument(uri, whole);
   }
 

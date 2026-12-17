@@ -5,6 +5,7 @@ import type { TablasApi } from '../../src/extension';
 import type { MultiTableParseOutcome } from '../../src/tableData';
 import { SqliteEditorProvider } from '../../src/sqliteEditorProvider';
 import { openSqliteDatabase } from '../../src/sqliteParser';
+import { resolveSqliteWal } from '../../src/sqliteWal';
 import { idsOf } from '../unit/filterCases';
 import { FILTER_UNKNOWN_TABLE_REASON } from '../../src/filter';
 
@@ -79,6 +80,40 @@ describe('SqliteEditorProvider Integration', () => {
       assert.strictEqual(outcome.data.selectedTable, 'people');
       assert.strictEqual(outcome.data.data.rowCount, 3);
     }
+  });
+
+  it('reads the -wal next to the file: wal.db shows what the last checkpoint does not have', async () => {
+    const outcome = await openSqliteAndAwaitOutcome('wal.db');
+    assert.ok(outcome.success);
+    const data = outcome.data;
+    assert.deepStrictEqual(data.tables.map((t) => t.name).sort(), ['extra', 'items']);
+    // `extra` exists only in the log, and sorts first: the first table shown is one the file alone lacks.
+    assert.strictEqual(data.selectedTable, 'extra');
+    assert.deepStrictEqual(data.data.rows, [['a', '1']]);
+    assert.match(data.data.sourceNote ?? '', /wal\.db-wal/);
+  });
+
+  it('keeps the -wal note when another table is picked', async () => {
+    const provider = new SqliteEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+    const { bytes, note } = resolveSqliteWal(
+      new Uint8Array(await vscode.workspace.fs.readFile(fixtureUri('wal.db'))),
+      { wal: new Uint8Array(await vscode.workspace.fs.readFile(fixtureUri('wal.db-wal'))), name: 'wal.db-wal' }
+    );
+    const document = provider.openCustomDocument(fixtureUri('wal.db'));
+    const opened = await openSqliteDatabase(bytes, note);
+    assert.ok(!('error' in opened));
+    document.handle = opened;
+    const switched = provider.handleSelectTable(document, 'items');
+    assert.ok(switched?.success);
+    assert.strictEqual(switched.data.selectedTable, 'items');
+    assert.match(switched.data.data.sourceNote ?? '', /wal\.db-wal/);
+    document.dispose();
+  });
+
+  it('opens a 0-byte file next to a SQLite -wal with SQLite, not DuckDB', async () => {
+    const outcome = await openSqliteAndAwaitOutcome('wal-only.db');
+    assert.ok(outcome.success);
+    assert.deepStrictEqual(outcome.data.tables.map((t) => t.name).sort(), ['extra', 'items']);
   });
 
   it('posts parsed sqlite-data for multi-table.db, listing every table and view', async () => {

@@ -1,5 +1,6 @@
 import initSqlJs from 'sql.js';
 import { looksLikeSuffix, sniffFormat } from './formatSniff';
+import { resolveSqliteWal, type SqliteLog } from './sqliteWal';
 import { quoteIdentifier } from './sqlNames';
 import {
   clipNativeType,
@@ -50,6 +51,11 @@ type SqlCellValue = number | string | Uint8Array | null;
 
 export interface SqliteHandle {
   readonly db: SqliteDatabase;
+  /**
+   * What the `-wal` file did to this open, as a line for the user (see `resolveSqliteWal`).
+   * `readSelectedTable` shows it beside the row count.
+   */
+  readonly walNote?: string;
   close(): void;
 }
 
@@ -153,9 +159,13 @@ function columnNamesOf(handle: SqliteHandle, quotedTable: string): string[] {
 }
 
 
-/** Opens a SQLite database from raw file bytes, sniffing the header first. */
+/**
+ * Opens a SQLite database from raw file bytes, sniffing the header first. `walNote` is what
+ * `resolveSqliteWal` said about the log the bytes were built with, kept on the handle.
+ */
 export async function openSqliteDatabase(
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  walNote?: string
 ): Promise<SqliteHandle | { error: ParseError }> {
   const format = sniffFormat(bytes);
   if (format !== 'sqlite') {
@@ -170,7 +180,7 @@ export async function openSqliteDatabase(
   try {
     const SQL = await loadSqlJs();
     const db = new SQL.Database(bytes);
-    return { db, close: () => db.close() };
+    return { db, walNote, close: () => db.close() };
   } catch (err) {
     const message = errorMessage(err);
     return { error: { type: 'SqliteError', code: 'OpenFailed', message } };
@@ -545,7 +555,8 @@ export function readSelectedTable(
     return emptyMultiTableData();
   }
   const target = pickTable(tables, desiredTable);
-  const data = readSqliteTable(handle, target, maxRowsInput);
+  const table = readSqliteTable(handle, target, maxRowsInput);
+  const data = handle.walNote === undefined ? table : { ...table, sourceNote: handle.walNote };
   return { tables, selectedTable: target, data };
 }
 
@@ -559,9 +570,11 @@ export function readSelectedTable(
 export async function parseSqlite(
   bytes: Uint8Array,
   maxRowsInput?: number,
-  selectedTable?: string
+  selectedTable?: string,
+  log?: SqliteLog
 ): Promise<MultiTableParseOutcome> {
-  if (bytes.byteLength === 0) {
+  const { bytes: resolved, note } = resolveSqliteWal(bytes, log);
+  if (resolved.byteLength === 0 && note === undefined) {
     return {
       success: true,
       data: emptyMultiTableData(),
@@ -569,7 +582,7 @@ export async function parseSqlite(
     };
   }
 
-  const opened = await openSqliteDatabase(bytes);
+  const opened = await openSqliteDatabase(resolved, note);
   if ('error' in opened) {
     return { success: false, errors: [opened.error] };
   }

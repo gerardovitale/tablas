@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **A SQLite database in WAL mode now shows the changes that are still in its `-wal` file.** A database whose writer was stopped without a clean close (or is still running) keeps its recent changes in `<file>-wal` until a checkpoint, and the main file alone can be an old snapshot with the schema and one row. Tablas now replays the committed part of the `-wal` onto an in-memory copy when it opens the file (nothing on disk is written), and the line beside the row count says how many pages came from it. A log that cannot be read (damaged, from another page size) is left out and the line says why. A 0-byte `.db` next to a SQLite `-wal` opens as SQLite instead of DuckDB. The file is read as of when it was opened; there is no refresh for SQLite yet.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added

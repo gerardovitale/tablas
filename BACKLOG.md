@@ -73,9 +73,9 @@ Acceptance:
 
 A `.wal`-only event, the 30 s cap, or the manual button re-reads and re-copies the full database (multi-GB warehouses cost a multi-GB read, a synchronous temp write and two temp copies at once), and the re-render closes an open stats card or picker. A failed refresh is retried (1 s, 3 s; `reloadWithRetry`) only when the file changed while it was read, so an unchanged broken file is read once. Acceptance: skip the swap and the re-render when size and mtime of the main file match the last load; consider a size guard for auto-refresh.
 
-### R-5 · A SQLite database's `-wal` is not read · P3 · S
+### R-6 · A SQLite file does not refresh when its `-wal` changes, and a checkpoint between the two reads is not detected · P3 · S
 
-sql.js opens the main file's bytes only, so a SQLite database in WAL mode whose writer is still open (or crashed) shows the last checkpoint, as DuckDB files did before their `.wal` was copied. Acceptance: find out whether sql.js can apply a `-wal` (it has no file system: probably by replaying it into an in-memory copy, or not at all); if not, say on the table that newer changes may be missing when a `-wal` sits next to the file.
+Since a SQLite file is opened with its `-wal` applied (`applySqliteWal`), the view is as of the open: there is no watcher or refresh button for SQLite (DuckDB has both), so a writer that keeps going is not followed, and a checkpoint that lands between the log's read and the file's read pairs a new file with an old log (applying a log again is harmless, so the log is read first; but a writer that checkpoints and then restarts the log with new salts between the two reads leaves an old log to be applied over a newer file, a mix of states). Acceptance: reuse `ReloadScheduler`/`ReloadRunner` for SQLite with a watcher on `<file>` and `<file>-wal`, and compare the file's stamp before and after the read like `handleReload` does.
 
 ### R-4 · `loadInitial` overwrites `document.handle` without closing the old one · P3 · S · pre-existing
 

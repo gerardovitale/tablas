@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 import {
   listSqliteTables,
   openSqliteDatabase,
@@ -7,6 +8,7 @@ import {
   sqliteTableStats,
   type SqliteHandle,
 } from './sqliteParser';
+import { resolveSqliteWal, sqliteWalLimits } from './sqliteWal';
 import { reportStatsFailure } from './columnStats';
 import {
   filterPayload,
@@ -20,6 +22,30 @@ import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsM
 import { emptyMultiTableData, errorMessage, type MultiTableParseOutcome } from './tableData';
 import { initWebview } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
+
+/**
+ * `<file>-wal`: its bytes, or nothing when there is none (the usual case: SQLite folds it into
+ * the file on the last connection's clean close), or `skipped` with the reason when it exists
+ * but is not read (over `sqliteWalLimits.maxBytes`, or unreadable), so the user is told.
+ * See `applySqliteWal`.
+ */
+async function readSqliteWal(uri: vscode.Uri): Promise<{ wal?: Uint8Array; skipped?: string }> {
+  const walUri = uri.with({ path: `${uri.path}-wal` });
+  let size: number;
+  try {
+    size = (await vscode.workspace.fs.stat(walUri)).size;
+  } catch {
+    return {};
+  }
+  if (size > sqliteWalLimits.maxBytes) {
+    return { skipped: `it is larger than ${Math.round(sqliteWalLimits.maxBytes / (1024 * 1024))} MB` };
+  }
+  try {
+    return { wal: await vscode.workspace.fs.readFile(walUri) };
+  } catch {
+    return { skipped: 'it could not be read' };
+  }
+}
 
 export class SqliteDocument implements vscode.CustomDocument {
   /** `prefetched`: see `DuckdbDocument`; the first load uses it instead of reading the file again. */
@@ -125,8 +151,18 @@ export class SqliteEditorProvider
   /** First load: reads the file, opens the database, stashes the handle, reads the first table. */
   private async loadInitial(document: SqliteDocument): Promise<MultiTableParseOutcome> {
     try {
-      const bytes = document.takePrefetched() ?? (await vscode.workspace.fs.readFile(document.uri));
-      if (bytes.byteLength === 0) {
+      // The log before the file, so a checkpoint in between is harmless (BACKLOG R-6 has the
+      // case that is not). `prefetched` predates the log: use it only when there is none.
+      const { wal, skipped } = await readSqliteWal(document.uri);
+      const prefetched = document.takePrefetched();
+      const read =
+        prefetched !== undefined && wal === undefined ? prefetched : await vscode.workspace.fs.readFile(document.uri);
+      const { bytes, note } = resolveSqliteWal(read, {
+        wal,
+        skipped,
+        name: `${path.posix.basename(document.uri.path)}-wal`,
+      });
+      if (bytes.byteLength === 0 && note === undefined) {
         return {
           success: true,
           data: emptyMultiTableData(),
@@ -134,7 +170,7 @@ export class SqliteEditorProvider
         };
       }
 
-      const opened = await openSqliteDatabase(bytes);
+      const opened = await openSqliteDatabase(bytes, note);
       if ('error' in opened) {
         return { success: false, errors: [opened.error] };
       }
