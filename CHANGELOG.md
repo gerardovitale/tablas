@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
 ### Added
 - **SQL for SQLite files.** The **SQL** panel now appears on `.db`/`.sqlite`/`.sqlite3` files too, with everything the DuckDB, Parquet and CSV panel has: read-only queries (a writer such as `INSERT`/`DROP`/`ATTACH` or a `PRAGMA` that changes a setting is refused, and nothing is ever written to your file), several statements in one run, a result with type badges, profiles, filters and sort, completion for your tables and columns and SQLite's functions and keywords, Cancel, and a 30 s limit. Queries run in a separate thread on their own copy of the database (read when you run the first one, with its `-wal` applied), so a query that never ends never freezes VS Code: Cancel or the time limit just ends it. Values show as SQLite prints them (`1.0`, `9007199254740993`, `X'00FF41'`). The viewer does not refresh a SQLite file, so queries see the file as of the first query until you reopen it.
 
