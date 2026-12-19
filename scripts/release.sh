@@ -1,5 +1,24 @@
 #!/usr/bin/env bash
-# Cuts a Tablas release in three steps, each of which stops if anything is off. See PUBLISHING.md.
+# Cuts a Tablas release, either in one action (`all`) or step by step, stopping if anything is off.
+# See PUBLISHING.md.
+#
+#   bash scripts/release.sh all <X.Y.Z> [--yes] [--keep-duckdb | --bump-duckdb]
+#       The whole release in one action: `prepare`, then shows the new changelog section and asks
+#       you to type the version (skipped with --yes; declining reverts the prepared files), then
+#       `ship`. THE PUSH PUBLISHES TO THE MARKETPLACE and a published version cannot be replaced.
+#       With --bump-duckdb it stops after `prepare` (the docs that name the engine pin need a
+#       look); then run `ship` yourself.
+#
+#   bash scripts/release.sh ship <X.Y.Z> [--yes]
+#       From a prepared tree (what `prepare` leaves): checks, runs the full `npm test` from a clean
+#       out/ (unit + integration; CI runs only the unit tests), commits exactly the release files as
+#       "Release X.Y.Z", tags vX.Y.Z and pushes main and the tag together (`git push --atomic`, with
+#       the pre-push hook's copy of the tests skipped: they just ran). It does not wait for a
+#       Package run: the tag starts the Publish workflow, which verifies the release, builds and
+#       smoke-tests all 8 targets and publishes only if all of that passed. A failing test leaves
+#       the prepared tree as it was; a failed push leaves the commit and tag local (retry the push).
+#
+# The three steps `all` and `ship` replace, which still work on their own:
 #
 #   bash scripts/release.sh prepare <X.Y.Z> [--bump-duckdb | --keep-duckdb]
 #       On a clean main that matches origin/main: checks the DuckDB engine pin against npm's
@@ -30,7 +49,8 @@ fail() { echo "release: $*" >&2; exit 1; }
 say() { echo "release: $*"; }
 
 usage() {
-  sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  # The leading comment block of this file.
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
   exit 2
 }
 
@@ -52,6 +72,18 @@ require_main_synced() {
     || fail "HEAD is not origin/main (pull or push first)"
 }
 
+require_no_tag() {
+  ! git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null || fail "tag $tag already exists"
+}
+
+# A prepared tree: on main, package.json and CHANGELOG.md at $version.
+require_prepared() {
+  [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] || fail "not on main"
+  [ "$(node -p "require('./package.json').version")" = "$version" ] \
+    || fail "package.json is not at $version (run prepare first)"
+  bash scripts/check-release.sh "$version"
+}
+
 require_new_version() {
   local current
   current="$(node -p "require('./package.json').version")"
@@ -60,7 +92,7 @@ require_new_version() {
     const newer = a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
     process.exit(newer > 0 ? 0 : 1);
   ' -- "$version" "$current" || fail "$version is not newer than package.json's $current"
-  ! git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null || fail "tag $tag already exists"
+  require_no_tag
 }
 
 # Prints the [Unreleased] section's body (nothing if it is empty).
@@ -151,25 +183,14 @@ prepare() {
   fi
   echo
   git status --short
-  echo
-  say "prepared $version. Review 'git diff', then: bash scripts/release.sh commit $version"
 }
 
-commit_release() {
-  [ $# -eq 0 ] || fail "commit: unexpected argument '$1'"
-  [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] || fail "not on main"
-  [ "$(node -p "require('./package.json').version")" = "$version" ] \
-    || fail "package.json is not at $version (run prepare first)"
-  bash scripts/check-release.sh "$version"
-
+# Commits exactly the release files as "Release X.Y.Z" (not pushed).
+make_release_commit() {
   # Only the release files may be in this commit.
   local other
   other="$(git status --porcelain --untracked-files=no | awk '{print $2}' | grep -vxF -f <(printf '%s\n' "${release_files[@]}") || true)"
   [ -z "$other" ] || fail "changes outside the release files: $other"
-
-  say "running npm test (unit + integration) from a clean out/"
-  rm -rf out
-  npm test
 
   git add -- "${release_files[@]}"
   git diff --cached --quiet && fail "nothing staged"
@@ -180,6 +201,50 @@ commit_release() {
 Bundles DuckDB $(duckdb_pin) (@duckdb/node-api), npm's latest."
   fi
   git commit --quiet -m "$message"
+}
+
+# The full suite (unit + integration; CI runs only the unit tests) from a clean out/: tsc never
+# deletes the compiled copy of a removed file.
+run_tests() {
+  say "running npm test (unit + integration) from a clean out/"
+  rm -rf out
+  npm test
+}
+
+# Prints the Publish run the tag started (it can take a few seconds to appear).
+show_publish_run() {
+  local publish="" attempt
+  for attempt in 1 2 3 4 5 6; do
+    publish="$(gh run list --workflow publish.yml --event push --json databaseId,headBranch \
+      --jq ".[] | select(.headBranch == \"$tag\") | .databaseId" 2>/dev/null | head -n 1)" || true
+    [ -n "$publish" ] && break
+    if [ "$attempt" -lt 6 ]; then sleep 10; fi
+  done
+  if [ -n "$publish" ]; then
+    say "Publish run: $(gh run view "$publish" --json url --jq .url)"
+    say "follow it with: gh run watch $publish"
+  else
+    say "tag pushed; the Publish run has not shown up yet: gh run list --workflow publish.yml"
+  fi
+}
+
+# Asks for the version to be typed unless $1 is "true" (--yes). Returns 1 when not confirmed.
+confirm_publish() {
+  [ "$1" = "true" ] && return 0
+  echo
+  echo "Releasing $version publishes Tablas $version to the VS Code Marketplace for all 8 targets."
+  echo "A published version cannot be replaced."
+  printf 'Type %s to continue: ' "$version"
+  local answer
+  read -r answer
+  [ "$answer" = "$version" ]
+}
+
+commit_release() {
+  [ $# -eq 0 ] || fail "commit: unexpected argument '$1'"
+  require_prepared
+  run_tests
+  make_release_commit
   git push origin main
   say "pushed $(git rev-parse --short HEAD). When its Package run is green: bash scripts/release.sh tag $version"
 }
@@ -196,7 +261,7 @@ tag_release() {
 
   require_main_synced
   [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "working tree is not clean"
-  ! git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null || fail "tag $tag already exists"
+  require_no_tag
   bash scripts/check-release.sh "$version" --on-main HEAD
 
   local sha run status conclusion
@@ -212,15 +277,7 @@ tag_release() {
   [ "$conclusion" = "success" ] || fail "Package run $run is '$conclusion', not success: $(gh run view "$run" --json url --jq .url)"
   say "Package run $run is green on all targets"
 
-  if ! $yes; then
-    echo
-    echo "Pushing $tag publishes Tablas $version to the VS Code Marketplace for all 8 targets."
-    echo "A published version cannot be replaced."
-    printf 'Type %s to continue: ' "$version"
-    local answer
-    read -r answer
-    [ "$answer" = "$version" ] || fail "not confirmed, nothing tagged"
-  fi
+  confirm_publish "$yes" || fail "not confirmed, nothing tagged"
 
   git tag -a "$tag" -m "Tablas $version"
   if ! git push origin "$tag"; then
@@ -228,23 +285,74 @@ tag_release() {
     fail "pushing $tag failed; the local tag was removed, nothing was published"
   fi
 
-  local publish=""
-  for _ in 1 2 3 4 5 6; do
-    publish="$(gh run list --workflow publish.yml --event push --json databaseId,headBranch \
-      --jq ".[] | select(.headBranch == \"$tag\") | .databaseId" | head -n 1)"
-    [ -n "$publish" ] && break
-    sleep 10
+  show_publish_run
+}
+
+ship_release() {
+  local yes=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes) yes=true ;;
+      *) fail "ship: unknown option '$1'" ;;
+    esac
+    shift
   done
-  if [ -n "$publish" ]; then
-    say "Publish run: $(gh run view "$publish" --json url --jq .url)"
-    say "follow it with: gh run watch $publish"
-  else
-    say "tag pushed; the Publish run has not shown up yet: gh run list --workflow publish.yml"
+
+  require_main_synced
+  require_no_tag
+  require_prepared
+  confirm_publish "$yes" || fail "not confirmed, nothing done"
+
+  # Tests first: a failure or an interrupt leaves the prepared tree untouched, with no commit or
+  # tag to take back.
+  run_tests
+  make_release_commit
+  git tag -a "$tag" -m "Tablas $version"
+
+  # One push for the commit and the tag, all or nothing; the Publish workflow starts with the tag.
+  # HUSKY=0 skips the pre-push hook's copy of the tests, which just ran.
+  if ! HUSKY=0 git push --atomic origin main "$tag"; then
+    fail "push failed, nothing was published. The commit and the tag are local; retry with: git push --atomic origin main $tag"
   fi
+  say "pushed $(git rev-parse --short HEAD) and $tag"
+  show_publish_run
+}
+
+release_all() {
+  local yes=false duckdb_flag=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes) yes=true ;;
+      --bump-duckdb|--keep-duckdb) duckdb_flag="$1" ;;
+      *) fail "all: unknown option '$1'" ;;
+    esac
+    shift
+  done
+
+  # `prepare` only edits the release files, so it runs before the question and shows the result.
+  prepare ${duckdb_flag:+"$duckdb_flag"}
+  if [ "$duckdb_flag" = "--bump-duckdb" ]; then
+    say "the DuckDB engine was bumped: review the docs above, then: bash scripts/release.sh ship $version"
+    return 0
+  fi
+  echo
+  echo "Releasing $version with this changelog:"
+  echo
+  awk -v h="## [$version]" 'index($0, h) == 1 { f = 1; next } /^## \[/ { f = 0 } f' CHANGELOG.md
+  confirm_publish "$yes" || {
+    git checkout --quiet -- "${release_files[@]}"
+    fail "not confirmed: the prepared changes were reverted, nothing was done"
+  }
+  ship_release --yes
 }
 
 case "$step" in
-  prepare) prepare "$@" ;;
+  all) release_all "$@" ;;
+  ship) ship_release "$@" ;;
+  prepare)
+    prepare "$@"
+    say "prepared $version. Review 'git diff', then: bash scripts/release.sh ship $version (or commit, then tag)"
+    ;;
   commit) commit_release "$@" ;;
   tag) tag_release "$@" ;;
   *) usage ;;

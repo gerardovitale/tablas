@@ -23,7 +23,9 @@ Tracks the release process. **0.1.0 was published on 2026-11-21 for all 8 target
 
 Nothing is published from a laptop. A published version cannot be replaced. **A release is a pushed `vX.Y.Z` tag.**
 
-`scripts/release.sh` runs steps 1-4 below with checks between them: `prepare X.Y.Z [--bump-duckdb|--keep-duckdb]` (DuckDB pin check, version, dated changelog), `commit X.Y.Z` (full `npm test`, commit, push), `tag X.Y.Z` (waits for a green Package run, asks you to type the version, pushes the tag). In Claude Code, `/release [X.Y.Z]` (`.claude/skills/release/SKILL.md`) drives the same script and adds the changelog review and the semver choice. The manual steps:
+**One action:** `bash scripts/release.sh all X.Y.Z [--keep-duckdb|--bump-duckdb]` (usage and mechanics are in the script's header). It prepares the version and dated changelog, asks you to type the version (`--yes` skips the prompt), runs the full `npm test` (the integration tests run nowhere else; CI runs lint, types and unit tests), commits `Release X.Y.Z`, tags `vX.Y.Z` and pushes both in one atomic push. It does not wait for the Package run on `main`: Publish's `verify` job, lint/types/unit tests and 8 builds must all pass before its publish job runs, so a broken build publishes nothing. In Claude Code, `/release [X.Y.Z]` (`.claude/skills/release/SKILL.md`) does this after checking the changelog and picking the version, asking once before it starts.
+
+**Step by step** (`prepare`, then `commit`, then `tag`; unlike `all`/`ship`, `tag` waits for a green Package run on `main`), or fully by hand:
 
 1. Bump `version` in `package.json` (and `package-lock.json`: `npm install --package-lock-only`), and turn `[Unreleased]` in `CHANGELOG.md` into a dated `## [X.Y.Z] - YYYY-MM-DD` section (the day you publish). Run `npm test`.
 2. Commit, push `main`, and wait for the **Package** workflow to be green on all 8 targets.
