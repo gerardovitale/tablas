@@ -52,6 +52,41 @@ def build_fidelity(conn):
     )
 
 
+def build_erd(conn):
+    """Foreign keys for the ER diagram: every shape `PRAGMA foreign_key_list` can report."""
+    conn.executescript('''
+        CREATE TABLE customers (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            referred_by INTEGER REFERENCES customers(id)      -- self-reference
+        );
+        CREATE TABLE products (
+            sku TEXT, region TEXT, price REAL,
+            PRIMARY KEY (sku, region)
+        ) WITHOUT ROWID;
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY,
+            customer_id INTEGER NOT NULL REFERENCES customers,   -- `to` omitted: the parent's primary key
+            coupon_id INTEGER REFERENCES coupons(id),            -- parent table does not exist
+            placed TEXT
+        );
+        CREATE TABLE order_lines (
+            order_id INTEGER NOT NULL REFERENCES orders(id),
+            sku TEXT NOT NULL, region TEXT NOT NULL, qty INTEGER,
+            FOREIGN KEY (sku, region) REFERENCES products(sku, region)   -- composite key
+        );
+        CREATE TABLE "Odd ""name"" 表" (
+            "id col" INTEGER PRIMARY KEY,
+            customer INTEGER REFERENCES CUSTOMERS(id)          -- parent spelled in another case
+        );
+        CREATE TABLE lonely (note TEXT);
+        CREATE VIEW big_orders AS SELECT * FROM orders;
+    ''')
+    wide = ', '.join(f'col_{i:02d} INTEGER' for i in range(1, 31))
+    conn.execute(f'CREATE TABLE wide (id INTEGER PRIMARY KEY, {wide})')
+    conn.execute("INSERT INTO customers VALUES (1, 'Acme', NULL), (2, 'Globex', 1)")
+
+
 def write_wal_fixtures():
     # wal.db + wal.db-wal -- a database in WAL mode stopped before its last checkpoint, as
     # an app killed mid-run leaves it. wal.db alone holds one table and 2 rows (what the
@@ -94,6 +129,9 @@ def write_wal_fixtures():
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'fidelity':
         write('fidelity.db', build_fidelity)
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == 'erd':
+        write('erd.db', build_erd)
         return
     if len(sys.argv) > 1 and sys.argv[1] == 'wal':
         write_wal_fixtures()
@@ -202,6 +240,7 @@ def main():
         conn.execute('CREATE TABLE tmp (x)')
         conn.execute('DROP TABLE tmp')
     write('no-tables.db', build_no_tables)
+    write('erd.db', build_erd)
 
     # corrupt.db -- not a SQLite file at all, to exercise the magic-byte
     # sniff in openSqliteDatabase.

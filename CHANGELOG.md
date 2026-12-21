@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **ER diagram for SQLite and DuckDB files.** A **Diagram** button next to **SQL** swaps the grid for an entity-relationship diagram of the file: one box per table and view (key marks, column names and types), one line per declared foreign key with crow's-foot ends, a dashed box for a table a key names but the file lacks. Pan by dragging, zoom with Ctrl/Cmd+wheel, pinch or the buttons, **Fit** brings it all into view. Point at a table to dim everything not related to it; double-click or press Enter to open it in the grid; the target in its header (or **F**) shows only that table and the tables it is related to, 1, 2 or all steps away, which is how a schema with hundreds of tables stays readable (a schema over 150 tables starts from the table you were viewing). DuckDB files with several schemas get a schema picker. A **Relationships** list gives the same keys as text, and **Copy as Mermaid** puts an `erDiagram` block on the clipboard for a README or pull request. The diagram follows a DuckDB refresh. Only declared keys are drawn; a file without any (dbt-built warehouses usually have none) shows its boxes and says so.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added

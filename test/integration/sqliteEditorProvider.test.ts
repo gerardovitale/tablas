@@ -390,7 +390,7 @@ describe('SqliteEditorProvider Integration', () => {
       const outcome = await openSqliteAndAwaitOutcome('multi-table.db');
       assert.ok(outcome.success);
       if (outcome.success) {
-        assert.deepStrictEqual(outcome.data.capabilities, { query: true });
+        assert.deepStrictEqual(outcome.data.capabilities, { query: true, erd: true });
         assert.strictEqual(outcome.data.querySuggestion, `select * from ${outcome.data.selectedTable} limit 5`);
         assert.match(outcome.data.queryNote ?? '', /copy of the file/);
       }
@@ -503,8 +503,25 @@ describe('SqliteEditorProvider Integration', () => {
       }
     });
 
+    it('answers the ER diagram, with a box for a parent table the file lacks', async () => {
+      const { provider, document } = await openDocumentWithHandle('erd.db');
+      try {
+        const payload = provider.handleGetErd(document, { type: 'get-erd', seq: 3 });
+        assert.strictEqual(payload.seq, 3);
+        assert.strictEqual(payload.error, undefined);
+        assert.strictEqual(payload.layout!.nodes.length, 9);
+        assert.ok(payload.layout!.nodes.some((n) => n.type === 'missing' && n.label === 'coupons'));
+        assert.ok(payload.relationships!.some((r) => r.text === 'orders(customer_id) → customers(id)'));
+        assert.deepStrictEqual(payload.tables.map((t) => t.name).includes('?missing:coupons'), false);
+      } finally {
+        document.dispose();
+      }
+    });
+
     it('answers that the file is not open when there is no database', async () => {
       const provider = new SqliteEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const gone = provider.openCustomDocument(fixtureUri('erd.db'));
+      assert.match(provider.handleGetErd(gone, { type: 'get-erd', seq: 1 }).error ?? '', /not open/);
       const document = provider.openCustomDocument(fixtureUri('multi-table.db'));
       assert.match((await provider.handleRunQuery(document, run(1, 'select 1')))?.error ?? '', /not open/);
       assert.match((await provider.handleGetCatalog(document, { type: 'get-catalog', seq: 1 })).error ?? '', /not open/);

@@ -38,6 +38,8 @@ import {
   type RunQueryMessage,
 } from './queryMessage';
 import { catalogPayload } from './sqlCatalog';
+import { duckdbErdPayload } from './duckdbErd';
+import { erdDataMessage, isGetErdMessage, type ErdPayload, type GetErdMessage } from './erdMessage';
 import { emptyMultiTableData, errorMessage, type MultiTableData, type MultiTableParseOutcome } from './tableData';
 import { ReloadRunner, ReloadScheduler, retryReload } from './reloadScheduler';
 import { columnDescriptionsFor, findTableRef, type TableTarget } from './dbt';
@@ -499,6 +501,8 @@ export class DuckdbEditorProvider
         if (payload) {
           post(filterDataMessage(payload));
         }
+      } else if (isGetErdMessage(message)) {
+        post(erdDataMessage(await this.handleGetErd(document, message)));
       } else {
         await routeQueryMessage(
           message,
@@ -649,7 +653,7 @@ export class DuckdbEditorProvider
     const handle = document.handle;
     return {
       ...data,
-      capabilities: { refresh: true, query: handle !== undefined },
+      capabilities: { refresh: true, query: handle !== undefined, erd: handle !== undefined },
       ...(handle !== undefined && data.selectedTable !== '' && { querySuggestion: suggestQuery(handle, data.selectedTable) }),
       ...(reloadAt !== undefined && {
         reload: { at: reloadAt, ...(previousRowCount !== undefined && { previousRowCount }) },
@@ -937,6 +941,11 @@ export class DuckdbEditorProvider
     if (document.handle) {
       await duckdbDropResult(document.handle, seq);
     }
+  }
+
+  /** The ER diagram of the open database (declared foreign keys). Public so an integration test can call it without a webview. */
+  public handleGetErd(document: DuckdbDocument, message: GetErdMessage): Promise<ErdPayload> {
+    return duckdbErdPayload(message, document.handle);
   }
 
   /**

@@ -90,6 +90,34 @@ async function writeSchemas() {
   ]);
 }
 
+// erd.duckdb -- foreign keys for the ER diagram: two schemas that each hold a
+// small related set (a single-column key, a composite key to a UNIQUE pair, a
+// key to a primary key made of two columns, a self-reference), a view, a table
+// with no relationship and a table with more than 25 columns (the diagram
+// shows only 25 rows per box). DuckDB refuses a key across schemas, so the
+// second schema's keys stay inside it. Write only it with:
+//
+//     node scripts/generate-duckdb-fixtures.js erd
+async function writeErd() {
+  const wide = Array.from({ length: 30 }, (_, i) => `col_${String(i + 1).padStart(2, '0')} INTEGER`).join(', ');
+  await write('erd.duckdb', [
+    'CREATE TABLE customers (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, referred_by INTEGER REFERENCES customers(id))',
+    'CREATE TABLE products (sku VARCHAR, region VARCHAR, price DOUBLE, PRIMARY KEY (sku, region))',
+    'CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), placed DATE)',
+    'CREATE TABLE order_lines (order_id INTEGER NOT NULL REFERENCES orders(id), sku VARCHAR NOT NULL, region VARCHAR NOT NULL, qty INTEGER, FOREIGN KEY (sku, region) REFERENCES products(sku, region))',
+    'CREATE TABLE lonely (note VARCHAR)',
+    `CREATE TABLE wide (id INTEGER PRIMARY KEY, ${wide})`,
+    'CREATE VIEW big_orders AS SELECT * FROM orders',
+    'CREATE SCHEMA hr',
+    'CREATE TABLE hr.departments (id INTEGER PRIMARY KEY, label VARCHAR)',
+    'CREATE TABLE hr.staff (id INTEGER PRIMARY KEY, department_id INTEGER REFERENCES hr.departments(id), name VARCHAR)',
+    // Two statements: DuckDB checks a key against rows committed before the statement.
+    `INSERT INTO customers VALUES (1, 'Acme', NULL)`,
+    `INSERT INTO customers VALUES (2, 'Globex', 1)`,
+    `INSERT INTO hr.departments VALUES (1, 'Ops')`,
+  ]);
+}
+
 // duckdb-content.db -- a DuckDB database under a SQLite extension, like the
 // DuckDB UI's `ui.db` or a dbt-duckdb `dev.db`: Tablas must open it as DuckDB
 // whatever viewType the extension picks. Write only it with:
@@ -161,6 +189,10 @@ async function main() {
   }
   if (process.argv[2] === 'schemas') {
     await writeSchemas();
+    return;
+  }
+  if (process.argv[2] === 'erd') {
+    await writeErd();
     return;
   }
   // simple.duckdb -- mixed types mirroring simple.csv/simple.parquet/
@@ -268,6 +300,7 @@ async function main() {
 
   await writeStorageV2();
   await writeSchemas();
+  await writeErd();
   await writeDuckdbContent();
 }
 

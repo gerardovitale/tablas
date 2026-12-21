@@ -1553,3 +1553,339 @@ th.has-description .col-name::after {
   white-space: pre-wrap;
   color: var(--vscode-foreground);
 }
+
+/* ── ER diagram ─────────────────────────────────────────
+   Replaces the grid (and the SQL box) while open: a toolbar, then a canvas holding one SVG that the
+   host laid out in character cells (see src/erd.ts). Text uses the editor's monospace font, the same
+   one the webview measured a cell in. Colours come from the theme; nothing is set inline (the CSP has
+   no 'unsafe-inline'), so every look here is a class. */
+
+.table-area[hidden],
+.erd-area[hidden] {
+  display: none;
+}
+
+.erd-area {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.erd-toggle[aria-pressed='true'],
+.erd-hop[aria-pressed='true'] {
+  color: var(--vscode-inputOption-activeForeground, var(--vscode-foreground));
+  background-color: var(--vscode-inputOption-activeBackground);
+  border-color: var(--vscode-inputOption-activeBorder, transparent);
+}
+
+.erd-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 0 12px 6px;
+  background-color: var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-editor-background));
+  border-bottom: 1px solid var(--vscode-editorGroup-border, var(--vscode-panel-border));
+}
+
+/* The picker brings its own padding and stacking; inside this bar it only needs to line up. */
+.erd-toolbar .table-selector {
+  padding: 6px 0 0;
+}
+
+.erd-toolbar .toolbar-button {
+  margin-top: 6px;
+}
+
+.erd-label {
+  margin-top: 6px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.erd-select {
+  padding: 2px 4px;
+  font: inherit;
+  color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
+  background-color: var(--vscode-dropdown-background, var(--vscode-input-background));
+  border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border, var(--vscode-editorGroup-border, transparent)));
+  border-radius: 2px;
+}
+
+.erd-select:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.erd-hops {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.erd-hops-caption,
+.erd-status {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.erd-hops-caption {
+  margin-right: 4px;
+}
+
+.erd-spacer {
+  flex: 1;
+}
+
+.erd-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.erd-note {
+  flex-shrink: 0;
+  padding: 6px 12px 0;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.erd-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+}
+
+.erd-canvas.is-panning {
+  cursor: grabbing;
+}
+
+.erd-canvas:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.erd-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* Measured once per drawing to get one cell of the font below. */
+.erd-probe {
+  position: absolute;
+  display: inline-block;
+  visibility: hidden;
+  line-height: 1.5;
+  white-space: pre;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--vscode-editor-font-size, 13px);
+}
+
+.erd-svg text {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--vscode-editor-font-size, 13px);
+  fill: var(--vscode-editor-foreground);
+  user-select: none;
+  pointer-events: none;
+}
+
+.erd-node {
+  cursor: pointer;
+}
+
+.erd-node:focus {
+  outline: none;
+}
+
+.erd-box {
+  fill: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  stroke: var(--vscode-editorWidget-border, var(--vscode-panel-border, var(--vscode-editorGroup-border)));
+  stroke-width: 1;
+}
+
+.erd-head {
+  fill: var(--vscode-sideBarSectionHeader-background, var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-editor-background)));
+}
+
+.erd-rule {
+  fill: none;
+  stroke: var(--vscode-editorWidget-border, var(--vscode-panel-border, var(--vscode-editorGroup-border)));
+}
+
+.erd-svg .erd-title {
+  font-weight: 600;
+}
+
+.erd-svg .erd-type,
+.erd-svg .erd-more {
+  fill: var(--vscode-descriptionForeground);
+}
+
+.erd-svg .erd-more {
+  font-style: italic;
+}
+
+.erd-svg .erd-mark {
+  font-size: calc(var(--vscode-editor-font-size, 13px) * 0.75);
+  font-weight: 700;
+}
+
+.erd-row.is-pk .erd-mark {
+  fill: var(--vscode-symbolIcon-keyForeground, var(--vscode-charts-yellow));
+}
+
+.erd-row.is-fk .erd-mark {
+  fill: var(--vscode-symbolIcon-referenceForeground, var(--vscode-charts-blue));
+}
+
+.erd-row.is-pk.is-fk .erd-col {
+  text-decoration: underline;
+  text-decoration-style: dotted;
+}
+
+/* A view is a dashed box, a table a foreign key names but the file lacks a dashed, faded one. */
+.erd-node.is-view .erd-box,
+.erd-node.is-missing .erd-box {
+  stroke-dasharray: 5 3;
+}
+
+.erd-node.is-missing .erd-head,
+.erd-node.is-missing .erd-box {
+  opacity: 0.65;
+}
+
+.erd-node.is-missing .erd-title {
+  font-style: italic;
+}
+
+.erd-node:focus-visible .erd-box,
+.erd-node.is-active .erd-box {
+  stroke: var(--vscode-focusBorder);
+  stroke-width: 2;
+}
+
+.erd-line,
+.erd-glyph {
+  fill: none;
+  stroke: var(--vscode-editorLineNumber-foreground, var(--vscode-descriptionForeground));
+  stroke-width: 1.25;
+}
+
+.erd-dot {
+  fill: var(--vscode-editor-background);
+  stroke: var(--vscode-editorLineNumber-foreground, var(--vscode-descriptionForeground));
+  stroke-width: 1.25;
+}
+
+.erd-edge.is-related .erd-line,
+.erd-edge.is-related .erd-glyph,
+.erd-edge.is-related .erd-dot {
+  stroke: var(--vscode-focusBorder, var(--vscode-charts-blue));
+  stroke-width: 2;
+}
+
+/* Hovering or focusing a table dims whatever is not directly related to it. */
+.erd-svg.has-highlight .erd-node:not(.is-related),
+.erd-svg.has-highlight .erd-edge:not(.is-related) {
+  opacity: 0.3;
+}
+
+/* "Focus on this table": a target in the header's corner, shown on hover or focus. */
+.erd-focus-button {
+  opacity: 0;
+  cursor: pointer;
+}
+
+.erd-node:hover .erd-focus-button,
+.erd-node:focus .erd-focus-button,
+.erd-focus-button:hover {
+  opacity: 1;
+}
+
+.erd-focus-hit {
+  fill: transparent;
+}
+
+.erd-focus-ring,
+.erd-focus-dot {
+  fill: none;
+  stroke: var(--vscode-descriptionForeground);
+  stroke-width: 1.25;
+}
+
+.erd-focus-button:hover .erd-focus-ring,
+.erd-focus-button:hover .erd-focus-dot {
+  stroke: var(--vscode-focusBorder, var(--vscode-foreground));
+}
+
+body.vscode-high-contrast .erd-box,
+body.vscode-high-contrast-light .erd-box,
+body.vscode-high-contrast .erd-rule,
+body.vscode-high-contrast-light .erd-rule {
+  stroke: var(--vscode-contrastBorder, var(--vscode-foreground));
+}
+
+body.vscode-high-contrast .erd-line,
+body.vscode-high-contrast .erd-glyph,
+body.vscode-high-contrast .erd-dot,
+body.vscode-high-contrast-light .erd-line,
+body.vscode-high-contrast-light .erd-glyph,
+body.vscode-high-contrast-light .erd-dot {
+  stroke: var(--vscode-foreground);
+}
+
+/* The same relationships as text: for scanning, for a screen reader, and to jump to a table. */
+.erd-relations {
+  flex-shrink: 0;
+  max-height: 30%;
+  overflow: auto;
+  border-top: 1px solid var(--vscode-editorGroup-border, var(--vscode-panel-border));
+  background-color: var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-editor-background));
+}
+
+.erd-relations > summary {
+  padding: 4px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.erd-relations > summary:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.erd-relation-list {
+  padding: 0 12px 6px;
+  list-style: none;
+}
+
+.erd-relation {
+  display: block;
+  width: 100%;
+  padding: 1px 4px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 12px;
+  text-align: left;
+  color: var(--vscode-foreground);
+  background: transparent;
+  border: 0;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.erd-relation:hover {
+  background-color: var(--vscode-list-hoverBackground);
+}
+
+.erd-relation:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}

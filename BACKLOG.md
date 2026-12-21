@@ -67,6 +67,17 @@ Acceptance:
 - Truncate the cell to the operand's precision (month, day, minute, second), treating `T` and a space as the same separator, in `compileCellPredicate` and in `filterPredicateSql`.
 - Add cases to `FILTER_CASES` (including `=`/`!=` on columns 6-7) and to the DuckDB differential test.
 
+## ER diagram follow-ups
+
+### E-1 · Only declared foreign keys are drawn · P2 · M
+dbt-built DuckDB warehouses declare almost none, so their diagram is boxes only. Candidates, each drawn as a distinct (dotted) edge: dbt `relationships` tests and `foreign_key` constraints from the manifest (`src/dbt.ts` already indexes it), and an opt-in naming heuristic (`customer_id` to `customers.id` when that column is a key). Acceptance: a fixture dbt project with a `relationships` test gives an edge between its two models, and Copy as Mermaid says which edges are not declared keys.
+
+### E-2 · No SVG/PNG export, no view-to-table lineage · P3 · M
+Copy as Mermaid is the only export. A save dialog for the SVG needs a host round trip (the webview cannot write files). Views are boxes without edges: neither engine gives their source tables without parsing the view's SQL.
+
+### E-3 · Layout is recomputed for every focus/hops change, and box positions are not draggable · P3 · S
+Fine at the 150-table cap (dagre is fast there); dragging a box to tidy a layout would need positions kept per diagram in the webview.
+
 ## Live refresh (DuckDB)
 
 ### R-2 · Every refresh re-reads the whole file, even when it did not change · P3 · S

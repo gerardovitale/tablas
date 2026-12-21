@@ -5,6 +5,8 @@ import * as vm from 'vm';
 import { JSDOM } from 'jsdom';
 import type { CsvParseOutcome } from '../../../src/csvParser';
 import { bucketIndex, planHistogram } from '../../../src/columnStats';
+import type { ErdModel, ErdTable } from '../../../src/erd';
+import { buildErdPayload, type ErdPayload } from '../../../src/erdMessage';
 import type {
   ColumnStats,
   MultiTableData,
@@ -7638,5 +7640,356 @@ describe('webview main.js numeric columns are right-aligned', () => {
     assert.ok(doc(dom).querySelector('.result-chip'));
     assert.ok(cells(dom, 0)[0].classList.contains('is-number'));
     assert.ok(!cells(dom, 1)[0].classList.contains('is-number'));
+  });
+});
+
+describe('webview main.js er diagram', () => {
+  afterEach(closeWebviews);
+
+  const doc = (dom: JSDOM) => dom.window.document;
+  const erdTable = (name: string, columns: string[] = ['id'], extra: Partial<ErdTable> = {}): ErdTable => ({
+    name,
+    table: name,
+    type: 'table',
+    columns: columns.map((c, i) => ({ name: c, type: 'INTEGER', ...(c === 'id' && i === 0 && { pk: 1 }) })),
+    ...extra,
+  });
+  /** customers <- orders <- order_lines, a lone table, and a key to a table the file lacks. */
+  const model: ErdModel = {
+    schemas: ['main'],
+    tables: [
+      erdTable('customers', ['id', 'name']),
+      erdTable('orders', ['id', 'customer_id', 'coupon_id']),
+      erdTable('order_lines', ['id', 'order_id']),
+      erdTable('lonely'),
+      erdTable('?missing:coupons', ['id'], { type: 'missing', table: 'coupons' }),
+    ],
+    edges: [
+      { from: 'orders', fromColumns: ['customer_id'], to: 'customers', toColumns: ['id'] },
+      { from: 'order_lines', fromColumns: ['order_id'], to: 'orders', toColumns: ['id'] },
+      { from: 'orders', fromColumns: ['coupon_id'], to: '?missing:coupons', toColumns: ['id'] },
+    ],
+  };
+
+  const gridPayload = (extra: Partial<MultiTableData> = {}): MultiTableParseOutcome => ({
+    success: true,
+    errors: [],
+    data: {
+      tables: [
+        { name: 'customers', type: 'table' },
+        { name: 'orders', type: 'table' },
+      ],
+      selectedTable: 'customers',
+      data: { headers: ['id', 'name'], rows: [['1', 'Acme']], rowCount: 1, columnCount: 2 },
+      capabilities: { query: true, erd: true },
+      querySuggestion: 'select 1',
+      ...extra,
+    },
+  });
+
+  const requests = (posted: unknown[]) =>
+    posted.filter((m) => (m as { type: string }).type === 'get-erd') as Array<{ type: string; seq: number; schema?: string; focus?: string; hops?: unknown }>;
+  const reply = (dom: JSDOM, payload: ErdPayload) =>
+    dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data: { type: 'erd-data', payload } }));
+  /** What the host would answer to the newest request, over `m`. */
+  const answer = (dom: JSDOM, posted: unknown[], m: ErdModel = model) => {
+    const request = requests(posted).at(-1)!;
+    const payload = buildErdPayload(m, { type: 'get-erd', seq: request.seq, schema: request.schema, focus: request.focus, hops: request.hops as 1 });
+    reply(dom, payload);
+    return payload;
+  };
+  const toggle = (dom: JSDOM) => doc(dom).querySelector<HTMLButtonElement>('button.erd-toggle')!;
+  const area = (dom: JSDOM) => doc(dom).querySelector<HTMLElement>('.erd-area')!;
+  const nodes = (dom: JSDOM) => Array.from(doc(dom).querySelectorAll<SVGElement>('.erd-node'));
+  const node = (dom: JSDOM, name: string) => nodes(dom).find((n) => n.getAttribute('data-name') === name)!;
+  const key = (dom: JSDOM, target: EventTarget, k: string, init: KeyboardEventInit = {}) =>
+    target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init }));
+  const click = (dom: JSDOM, target: Element) => target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  /** A page with the diagram open and the host's answer applied. */
+  function opened(m: ErdModel = model, payload: MultiTableParseOutcome = gridPayload()) {
+    const loaded = loadWebview(undefined, null);
+    sendDuckdbData(loaded.dom, payload);
+    toggle(loaded.dom).click();
+    answer(loaded.dom, loaded.postedMessages, m);
+    return loaded;
+  }
+  const transform = (dom: JSDOM) => doc(dom).querySelector('.erd-viewport')!.getAttribute('transform');
+
+  it('offers the Diagram button only when the host can draw one', () => {
+    const none = loadWebview(undefined, null);
+    sendDuckdbData(none.dom, gridPayload({ capabilities: { query: true } }));
+    assert.strictEqual(doc(none.dom).querySelector('button.erd-toggle'), null);
+    assert.strictEqual(doc(none.dom).querySelector('.erd-area'), null);
+
+    const some = loadWebview(undefined, null);
+    sendDuckdbData(some.dom, gridPayload());
+    assert.strictEqual(toggle(some.dom).getAttribute('aria-pressed'), 'false');
+    assert.strictEqual(area(some.dom).hidden, true);
+    assert.strictEqual(requests(some.postedMessages).length, 0, 'nothing is asked for until it is opened');
+  });
+
+  it('asks for the diagram when opened, and swaps the grid for it without rebuilding the grid', () => {
+    const { dom, postedMessages } = loadWebview(undefined, null);
+    sendDuckdbData(dom, gridPayload());
+    const table = doc(dom).querySelector('#csv-table')!;
+    toggle(dom).click();
+    assert.deepStrictEqual(requests(postedMessages).map((r) => ({ schema: r.schema, hops: r.hops })), [{ schema: 'main', hops: 1 }]);
+    assert.strictEqual(toggle(dom).getAttribute('aria-pressed'), 'true');
+    assert.strictEqual(area(dom).hidden, false);
+    assert.strictEqual(doc(dom).querySelector<HTMLElement>('.table-area')!.hidden, true);
+    assert.match(area(dom).textContent ?? '', /Loading diagram/);
+
+    answer(dom, postedMessages);
+    toggle(dom).click();
+    assert.strictEqual(area(dom).hidden, true);
+    assert.strictEqual(doc(dom).querySelector<HTMLElement>('.table-area')!.hidden, false);
+    assert.strictEqual(doc(dom).querySelector('#csv-table'), table, 'the grid is the same element');
+  });
+
+  it('draws a box per table and a line per relationship, as text and SVG elements only', () => {
+    const { dom } = opened();
+    assert.deepStrictEqual(nodes(dom).map((n) => n.getAttribute('data-name')).sort(), ['?missing:coupons', 'customers', 'lonely', 'order_lines', 'orders']);
+    assert.strictEqual(doc(dom).querySelectorAll('.erd-edge').length, 3);
+    const orders = node(dom, 'orders');
+    assert.strictEqual(orders.querySelector('.erd-title')!.textContent, 'orders');
+    assert.deepStrictEqual(Array.from(orders.querySelectorAll('.erd-col')).map((t) => t.textContent), ['id', 'customer_id', 'coupon_id']);
+    assert.deepStrictEqual(Array.from(orders.querySelectorAll('.erd-mark')).map((t) => t.textContent), ['PK', 'FK', 'FK']);
+    assert.ok(node(dom, '?missing:coupons').classList.contains('is-missing'));
+    assert.strictEqual(doc(dom).querySelector('.erd-status')!.textContent, '5 tables · 3 relationships');
+    assert.strictEqual(doc(dom).querySelectorAll('.erd-area img, .erd-area script').length, 0);
+  });
+
+  it('keeps a hostile table name as text', () => {
+    const evil = '<img src=x onerror=alert(1)>';
+    const m: ErdModel = { schemas: ['main'], tables: [erdTable(evil, ['<b>id</b>'])], edges: [] };
+    const { dom } = opened(m);
+    assert.strictEqual(node(dom, evil).querySelector('.erd-title')!.textContent, evil);
+    assert.strictEqual(doc(dom).querySelectorAll('.erd-area img, .erd-area b').length, 0);
+  });
+
+  it('ignores an answer to a request that was replaced', () => {
+    const { dom, postedMessages } = loadWebview(undefined, null);
+    sendDuckdbData(dom, gridPayload());
+    toggle(dom).click();
+    const first = requests(postedMessages)[0];
+    reply(dom, buildErdPayload(model, { type: 'get-erd', seq: first.seq + 99 }));
+    assert.strictEqual(nodes(dom).length, 0, 'a reply nobody asked for is dropped');
+    answer(dom, postedMessages);
+    assert.strictEqual(nodes(dom).length, 5);
+  });
+
+  it('shows the SQL box and the diagram by turns', () => {
+    const { dom } = opened();
+    doc(dom).querySelector<HTMLButtonElement>('button.sql-toggle')!.click();
+    assert.strictEqual(area(dom).hidden, true);
+    assert.strictEqual(toggle(dom).getAttribute('aria-pressed'), 'false');
+    assert.strictEqual(doc(dom).querySelector<HTMLElement>('.query-panel')!.hidden, false);
+    toggle(dom).click();
+    assert.strictEqual(area(dom).hidden, false);
+    assert.strictEqual(doc(dom).querySelector<HTMLElement>('.query-panel')!.hidden, true);
+    assert.strictEqual(doc(dom).querySelector('button.sql-toggle')!.getAttribute('aria-expanded'), 'false');
+  });
+
+  it('focuses on a table from its header target or the F key, and follows 1, 2 or all steps', () => {
+    const { dom, postedMessages } = opened();
+    click(dom, node(dom, 'orders').querySelector('.erd-focus-button')!);
+    assert.deepStrictEqual(requests(postedMessages).at(-1), { type: 'get-erd', seq: requests(postedMessages).at(-1)!.seq, schema: 'main', focus: 'orders', hops: 1 });
+    answer(dom, postedMessages);
+    assert.deepStrictEqual(nodes(dom).map((n) => n.getAttribute('data-name')).sort(), ['?missing:coupons', 'customers', 'order_lines', 'orders']);
+    assert.strictEqual(doc(dom).querySelector('.erd-hop[aria-pressed="true"]')!.textContent, '1');
+
+    const hops = Array.from(doc(dom).querySelectorAll<HTMLButtonElement>('.erd-hop'));
+    hops[2].click();
+    assert.strictEqual(requests(postedMessages).at(-1)!.hops, 'all');
+    answer(dom, postedMessages);
+
+    key(dom, node(dom, 'customers'), 'f');
+    assert.strictEqual(requests(postedMessages).at(-1)!.focus, 'customers');
+    answer(dom, postedMessages);
+
+    doc(dom).querySelector<HTMLButtonElement>('.erd-show-all')!.click();
+    assert.strictEqual(requests(postedMessages).at(-1)!.focus, undefined);
+    answer(dom, postedMessages);
+    assert.strictEqual(nodes(dom).length, 5);
+    assert.strictEqual(doc(dom).querySelector('.erd-hops'), null);
+  });
+
+  it('opens a table in the grid with Enter or a double click, and goes back to the grid', () => {
+    const { dom, postedMessages } = opened();
+    key(dom, node(dom, 'orders'), 'Enter');
+    assert.deepStrictEqual(postedMessages.filter((m) => (m as { type: string }).type === 'select-table'), [{ type: 'select-table', table: 'orders' }]);
+    assert.strictEqual(area(dom).hidden, true);
+    assert.strictEqual(doc(dom).querySelector<HTMLElement>('.table-area')!.hidden, false);
+  });
+
+  it('only closes the diagram for the table the grid already shows, and cannot open a missing one', () => {
+    const { dom, postedMessages } = opened();
+    node(dom, '?missing:coupons').dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }));
+    assert.strictEqual(area(dom).hidden, false);
+    node(dom, 'customers').dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }));
+    assert.strictEqual(area(dom).hidden, true);
+    assert.strictEqual(postedMessages.filter((m) => (m as { type: string }).type === 'select-table').length, 0);
+  });
+
+  it('lists the relationships as text and a click brings its table into focus', () => {
+    const { dom } = opened();
+    const items = Array.from(doc(dom).querySelectorAll<HTMLButtonElement>('.erd-relation'));
+    assert.deepStrictEqual(items.map((b) => b.textContent), [
+      'orders(customer_id) → customers(id)',
+      'order_lines(order_id) → orders(id)',
+      'orders(coupon_id) → coupons(id)',
+    ]);
+    assert.strictEqual(doc(dom).querySelector('.erd-relations > summary')!.textContent, 'Relationships (3)');
+    items[1].click();
+    assert.strictEqual(doc(dom).activeElement, node(dom, 'order_lines'));
+  });
+
+  it('dims everything but the neighbours of the table under the pointer or the keyboard', () => {
+    const { dom } = opened();
+    const svg = doc(dom).querySelector('.erd-svg')!;
+    node(dom, 'orders').dispatchEvent(new dom.window.MouseEvent('mouseenter'));
+    assert.ok(svg.classList.contains('has-highlight'));
+    assert.deepStrictEqual(nodes(dom).filter((n) => n.classList.contains('is-related')).map((n) => n.getAttribute('data-name')).sort(), ['?missing:coupons', 'customers', 'order_lines', 'orders']);
+    assert.strictEqual(doc(dom).querySelectorAll('.erd-edge.is-related').length, 3);
+    node(dom, 'orders').dispatchEvent(new dom.window.MouseEvent('mouseleave'));
+    assert.ok(!svg.classList.contains('has-highlight'));
+  });
+
+  it('zooms and fits with the buttons and the keyboard', () => {
+    const { dom } = opened();
+    assert.strictEqual(transform(dom), 'translate(16 16) scale(1)');
+    doc(dom).querySelector<HTMLButtonElement>('button.erd-zoom[aria-label="Zoom in"]')!.click();
+    // (jsdom has no layout: the window is 0 x 0, so the zoom pivots on the corner.)
+    assert.strictEqual(transform(dom), 'translate(20 20) scale(1.25)');
+    key(dom, doc(dom).querySelector('.erd-canvas')!, '-');
+    key(dom, doc(dom).querySelector('.erd-canvas')!, '-');
+    assert.match(transform(dom)!, /scale\(0\.8\)$/);
+    key(dom, doc(dom).querySelector('.erd-canvas')!, '0');
+    assert.strictEqual(transform(dom), 'translate(16 16) scale(1)');
+    key(dom, doc(dom).querySelector('.erd-canvas')!, 'ArrowRight');
+    assert.strictEqual(transform(dom), 'translate(-32 16) scale(1)');
+  });
+
+  it('copies the Mermaid text through the copy event', () => {
+    const { dom } = opened();
+    const copied: Array<[string, string]> = [];
+    (doc(dom) as unknown as { execCommand: (c: string) => boolean }).execCommand = () => {
+      const event = new dom.window.Event('copy', { bubbles: true, cancelable: true });
+      Object.assign(event, { clipboardData: { setData: (type: string, value: string) => copied.push([type, value]) } });
+      doc(dom).dispatchEvent(event);
+      return true;
+    };
+    doc(dom).querySelector<HTMLButtonElement>('button.erd-copy')!.click();
+    assert.strictEqual(copied.length, 1);
+    assert.strictEqual(copied[0][0], 'text/plain');
+    assert.ok(copied[0][1].startsWith('erDiagram\n'));
+    assert.ok(copied[0][1].includes('customers |o--o{ orders'));
+    assert.strictEqual(doc(dom).querySelector('.erd-status')!.textContent, 'Copied as Mermaid');
+  });
+
+  it('asks again after a refresh and keeps the diagram open and where it was zoomed', () => {
+    const { dom, postedMessages } = opened();
+    doc(dom).querySelector<HTMLButtonElement>('button.erd-zoom[aria-label="Zoom in"]')!.click();
+    sendDuckdbData(dom, gridPayload({ reload: { at: '2026-01-01T00:00:00.000Z' } }));
+    assert.strictEqual(area(dom).hidden, false);
+    assert.strictEqual(requests(postedMessages).length, 2);
+    assert.strictEqual(nodes(dom).length, 5, 'the old picture stays until the new one arrives');
+    answer(dom, postedMessages);
+    assert.strictEqual(transform(dom), 'translate(20 20) scale(1.25)');
+  });
+
+  it('asks again when it is opened after a refresh that came while it was closed', () => {
+    const { dom, postedMessages } = opened();
+    toggle(dom).click();
+    sendDuckdbData(dom, gridPayload({ reload: { at: '2026-01-01T00:00:00.000Z' } }));
+    assert.strictEqual(requests(postedMessages).length, 1, 'nothing is asked for while it is closed');
+    toggle(dom).click();
+    assert.strictEqual(requests(postedMessages).length, 2, 'the old picture is of the old database');
+    assert.match(area(dom).textContent ?? '', /Loading diagram/);
+    assert.strictEqual(nodes(dom).length, 0);
+    answer(dom, postedMessages);
+    assert.strictEqual(nodes(dom).length, 5);
+  });
+
+  it('does not keep an error as the answer, nor lose the choices because of it', () => {
+    const { dom, postedMessages } = opened();
+    click(dom, node(dom, 'orders').querySelector('.erd-focus-button')!);
+    const failed = requests(postedMessages).at(-1)!;
+    reply(dom, { seq: failed.seq, schema: 'main', schemas: [], tables: [], hops: 1, error: 'The file is not open' });
+    assert.match(area(dom).textContent ?? '', /The file is not open/);
+    toggle(dom).click();
+    toggle(dom).click();
+    const retry = requests(postedMessages).at(-1)!;
+    assert.ok(retry.seq > failed.seq, 'opening it again asks again');
+    assert.strictEqual(retry.focus, 'orders', 'the focus the user chose is kept');
+    answer(dom, postedMessages);
+    assert.strictEqual(nodes(dom).length > 0, true);
+  });
+
+  it('a double-click on the focus target focuses; it does not also open the table', () => {
+    const { dom, postedMessages } = opened();
+    const target = node(dom, 'orders').querySelector('.erd-focus-button')!;
+    target.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+    assert.strictEqual(postedMessages.filter((m) => (m as { type: string }).type === 'select-table').length, 0);
+    assert.strictEqual(area(dom).hidden, false);
+  });
+
+  it('gives way to the grid when a table is picked', () => {
+    const { dom } = opened();
+    sendDuckdbData(dom, gridPayload({ selectedTable: 'orders' }));
+    assert.strictEqual(area(dom).hidden, true);
+    assert.strictEqual(toggle(dom).getAttribute('aria-pressed'), 'false');
+  });
+
+  it('starts from the shown table when the schema is too large to draw whole, once', () => {
+    const { dom, postedMessages } = loadWebview(undefined, null);
+    sendDuckdbData(dom, gridPayload());
+    toggle(dom).click();
+    const tooLarge = { seq: requests(postedMessages).at(-1)!.seq, schema: 'main', schemas: ['main'], tables: [{ name: 'customers', type: 'table' as const }], hops: 1 as const, tooLarge: { tables: 900, max: 150 } };
+    reply(dom, tooLarge);
+    assert.strictEqual(requests(postedMessages).length, 2);
+    assert.strictEqual(requests(postedMessages)[1].focus, 'customers');
+    // Still too large around that table: no third request, the user is told.
+    reply(dom, { ...tooLarge, seq: requests(postedMessages).at(-1)!.seq, focus: 'customers' });
+    assert.strictEqual(requests(postedMessages).length, 2);
+    assert.match(doc(dom).querySelector('.erd-area .message')!.textContent!, /900 tables, too many/);
+  });
+
+  it('says so when there are no foreign keys, when the file was cut short, and when it failed', () => {
+    const plain: ErdModel = { schemas: ['main'], tables: [erdTable('a'), erdTable('b')], edges: [], truncated: true };
+    const { dom, postedMessages } = opened(plain);
+    const notes = Array.from(doc(dom).querySelectorAll('.erd-note')).map((n) => n.textContent);
+    assert.strictEqual(notes.length, 2);
+    assert.match(notes[0]!, /No foreign keys are declared in this file/);
+    assert.match(notes[1]!, /more tables or columns/);
+    assert.strictEqual(nodes(dom).length, 2);
+
+    click(dom, node(dom, 'a').querySelector('.erd-focus-button')!);
+    reply(dom, { seq: requests(postedMessages).at(-1)!.seq, schema: 'main', schemas: [], tables: [], hops: 1, error: 'boom' });
+    assert.strictEqual(doc(dom).querySelector('.erd-area .message.error')!.textContent, 'boom');
+    assert.strictEqual(doc(dom).querySelector('.erd-canvas'), null);
+  });
+
+  it('offers a schema picker for several schemas and draws the chosen one', () => {
+    const two: ErdModel = {
+      schemas: ['main', 'hr'],
+      tables: [erdTable('a'), erdTable('hr.staff', ['id'], { schema: 'hr', table: 'staff' })],
+      edges: [],
+    };
+    const { dom, postedMessages } = opened(two);
+    const select = doc(dom).querySelector<HTMLSelectElement>('select.erd-select')!;
+    assert.deepStrictEqual(Array.from(select.options).map((o) => o.value), ['main', 'hr']);
+    select.value = 'hr';
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    assert.strictEqual(requests(postedMessages).at(-1)!.schema, 'hr');
+    answer(dom, postedMessages, two);
+    assert.deepStrictEqual(nodes(dom).map((n) => n.getAttribute('data-name')), ['hr.staff']);
+    assert.strictEqual(doc(dom).querySelector('.erd-label') !== null, true);
+  });
+
+  it('has no Diagram button when the file has no tables', () => {
+    const { dom } = loadWebview(undefined, null);
+    sendDuckdbData(dom, { success: true, errors: [], data: { ...(gridPayload() as { data: MultiTableData }).data, tables: [] } });
+    assert.strictEqual(doc(dom).querySelector('button.erd-toggle'), null);
   });
 });

@@ -11,6 +11,8 @@ import {
 import { resolveSqliteWal, sqliteWalLimits } from './sqliteWal';
 import { SqliteQueryEngine } from './sqliteQueryEngine';
 import { suggestSqliteQuery } from './sqliteQuery';
+import { sqliteErdPayload } from './sqliteErd';
+import { erdDataMessage, isGetErdMessage, type ErdPayload, type GetErdMessage } from './erdMessage';
 import {
   queryPayload,
   routeQueryMessage,
@@ -201,6 +203,8 @@ export class SqliteEditorProvider
         if (payload) {
           post(filterDataMessage(payload));
         }
+      } else if (isGetErdMessage(message)) {
+        post(erdDataMessage(this.handleGetErd(document, message)));
       } else {
         await routeQueryMessage(
           message,
@@ -223,7 +227,7 @@ export class SqliteEditorProvider
     }
     return {
       ...data,
-      capabilities: { query: true },
+      capabilities: { query: true, erd: true },
       querySuggestion: suggestSqliteQuery(data.selectedTable),
       queryNote: SQLITE_QUERY_NOTE,
     };
@@ -437,6 +441,11 @@ export class SqliteEditorProvider
     } catch {
       // the result goes with the engine anyway
     }
+  }
+
+  /** The ER diagram of the open database (declared foreign keys). Public so an integration test can call it without a webview. */
+  public handleGetErd(document: SqliteDocument, message: GetErdMessage): ErdPayload {
+    return sqliteErdPayload(message, document.handle);
   }
 
   /** The SQL box's completion catalog (tables with columns, functions, keywords); the error text when not available. */

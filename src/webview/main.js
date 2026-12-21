@@ -1620,6 +1620,13 @@
   // Registered once. Leaves a copy alone when the user is copying from a text box or has
   // selected text elsewhere (the statistics card), so those keep working.
   document.addEventListener('copy', (event) => {
+    // The ER diagram's "Copy as Mermaid" button asked for this text.
+    if (erd.pendingCopy !== undefined && event.clipboardData) {
+      event.clipboardData.setData('text/plain', erd.pendingCopy);
+      event.preventDefault();
+      erd.pendingCopy = undefined;
+      return;
+    }
     const view = currentView;
     if (!view || !view.sel || !event.clipboardData) { return; }
     const active = document.activeElement;
@@ -2535,7 +2542,8 @@
   // webview host would forward it to the workbench. The SQL box is left alone.
   document.addEventListener('keydown', (event) => {
     const view = currentView;
-    if (!view) { return; }
+    // The grid is not on screen while the diagram is.
+    if (!view || erd.open) { return; }
     const key = (event.key || '').toLowerCase();
     const mod = event.metaKey || event.ctrlKey;
     /** @type {'open' | 'next' | 'prev' | undefined} */
@@ -2988,10 +2996,14 @@
    * header carrying the schema so the rows show the short table name; otherwise
    * Tables/Views group headers only appear when the source has both (XLSX sheets
    * are all "tables"). A table with a row-count estimate shows it as "~1.2K".
+   * The ER diagram reuses it to choose the table to focus on: `onPick` then replaces the
+   * `select-table` post (nothing is requested or marked busy), and `placeholder` is what the trigger
+   * says while `selectedTable` is undefined.
    * @param {import('../../src/tableData').TableRef[]} tables
-   * @param {string} selectedTable
+   * @param {string | undefined} selectedTable
+   * @param {{ onPick?: (name: string) => void, placeholder?: string }=} options
    */
-  function renderTableSelector(tables, selectedTable) {
+  function renderTableSelector(tables, selectedTable, options) {
     const uid = 'table-picker-' + (++pickerIdCounter);
     const hasBothKinds = tables.some((t) => t.type === 'view') && tables.some((t) => t.type !== 'view');
     // A ref without a schema is in DuckDB's `main` (and other sources have none at all).
@@ -3014,6 +3026,17 @@
     wrapper.appendChild(trigger);
 
     function renderTrigger() {
+      if (current === undefined) {
+        const label = (options && options.placeholder) || 'Choose a table';
+        trigger.textContent = '';
+        trigger.setAttribute('aria-label', label);
+        trigger.title = label;
+        const name = el('span', { class: 'picker-name picker-placeholder' });
+        name.textContent = label;
+        trigger.appendChild(name);
+        trigger.appendChild(pickerGlyph('M4 6l4 4 4-4'));
+        return;
+      }
       const ref = tables.find((t) => t.name === current);
       const type = ref && ref.type === 'view' ? 'view' : 'table';
       trigger.textContent = '';
@@ -3052,8 +3075,13 @@
         return;
       }
       current = name;
-      requestedTable = name;
       renderTrigger();
+      if (options && options.onPick) {
+        close(true);
+        options.onPick(name);
+        return;
+      }
+      requestedTable = name;
       // Cleared by the re-render that the host's reply triggers.
       wrapper.setAttribute('aria-busy', 'true');
       // Close (and refocus the trigger) before posting: a reply that lands
@@ -3358,6 +3386,14 @@
     // whatever the grid shows (the table, or the result), and the box's focus, caret and scroll.
     const carried = isReload ? captureReloadState() : undefined;
     const carriedBox = captureQueryUiState();
+    // A table pick (or the file opening) means "show me that table": the diagram gives way to the
+    // grid. A reload keeps it, and asks the host again below.
+    if (!isReload) { erd.open = false; }
+    if (outcome.success) {
+      erd.shownTable = outcome.data.selectedTable === '' ? undefined : outcome.data.selectedTable;
+      const shown = outcome.data.tables.find((t) => t.name === outcome.data.selectedTable);
+      erd.shownSchema = shown ? (shown.schema !== undefined ? shown.schema : 'main') : undefined;
+    }
     // A result on screen through a reload is kept as it is (its filters, strips and selection), only
     // moved into the rebuilt page; the re-run's answer then replaces it. (Scroll does not survive a move.)
     const canKeepResult = outcome.success && !!(outcome.data.capabilities && outcome.data.capabilities.query);
@@ -3369,12 +3405,18 @@
     const pickerHadFocus = !!active && active.closest('.table-selector') !== null;
     const refreshHadFocus = !!active && active.classList.contains('refresh-button');
     const sqlButtonHadFocus = !!active && active.classList.contains('sql-toggle');
+    const erdButtonHadFocus = !!active && active.classList.contains('erd-toggle');
     const cancelHadFocus = !!active && active.classList.contains('query-cancel');
     const findInput = active && active.classList.contains('find-input') ? /** @type {HTMLInputElement} */ (active) : undefined;
     const findSelection = findInput ? [findInput.selectionStart, findInput.selectionEnd] : undefined;
     clearApp();
     reloadStatusEl = undefined;
     if (!outcome.success || outcome.data.tables.length === 0) {
+      erd.open = false;
+      forgetErdData();
+      erd.area = undefined;
+      erd.tableArea = undefined;
+      erd.toggleButton = undefined;
       renderNoTables(outcome, refreshHadFocus);
       return;
     }
@@ -3389,6 +3431,11 @@
     query.note = outcome.data.queryNote || '';
     // The untouched box offers the suggestion of whichever table is shown.
     if (!query.textEdited) { query.text = query.suggestion; }
+    const canErd = !!(outcome.data.capabilities && outcome.data.capabilities.erd);
+    if (!canErd) {
+      erd.open = false;
+      forgetErdData();
+    }
     const selector = renderTableSelector(outcome.data.tables, outcome.data.selectedTable);
     const toolbar = el('div', { class: 'table-toolbar' });
     toolbar.appendChild(selector);
@@ -3397,6 +3444,14 @@
     if (canQuery) {
       sqlButton = renderSqlToggle();
       toolbar.appendChild(sqlButton);
+    }
+    /** @type {HTMLElement | undefined} */
+    let erdButton;
+    if (canErd) {
+      erdButton = renderErdToggle();
+      toolbar.appendChild(erdButton);
+    } else {
+      erd.toggleButton = undefined;
     }
     /** @type {HTMLElement | undefined} */
     let refreshButton;
@@ -3412,11 +3467,27 @@
       if (newTrigger) { newTrigger.focus(); }
     }
     if (sqlButtonHadFocus && sqlButton) { sqlButton.focus(); }
+    if (erdButtonHadFocus && erdButton) { erdButton.focus(); }
 
     if (canQuery) { app.appendChild(renderQueryPanel()); } else { query.panel = undefined; query.input = undefined; query.cancelButton = undefined; }
     const area = keptArea || el('div', { class: 'table-area' });
     app.appendChild(area);
     query.area = area;
+    erd.tableArea = area;
+    area.hidden = erd.open;
+    if (erd.open && query.panel) { query.panel.hidden = true; }
+    if (canErd) {
+      renderErdArea(app);
+      // A refresh changed the database under the picture: draw it again from the new one, keeping the zoom.
+      if (isReload && erd.open) {
+        requestErd();
+      } else if (isReload) {
+        // Closed: what was drawn last is of the old database, so the next opening asks again.
+        forgetErdData();
+      }
+    } else {
+      erd.area = undefined;
+    }
     const data = outcome.data;
     query.drawTable = tableDrawer(area, data.data, data.selectedTable, data.tableError, data.columnDescriptions);
     if (query.result) {
@@ -3452,6 +3523,806 @@
       if (findSelection && findSelection[0] !== null && findSelection[1] !== null) {
         box.setSelectionRange(findSelection[0], findSelection[1]);
       }
+    }
+  }
+
+  // ── ER diagram (sources whose host advertises `capabilities.erd`) ─────
+  //
+  // The host sends a finished layout (src/erd.ts: boxes and edges in character cells / text lines);
+  // this only draws it as SVG and lets the user pan, zoom, follow a table's relationships and open a
+  // table in the grid. Module state, like `query`: every payload rebuilds the page, and what the user
+  // chose (the schema, the focus table, the zoom) must survive that. The diagram is a sibling of the
+  // grid's `.table-area` (one is `hidden` while the other shows), so the grid's filters, scroll and
+  // any SQL result are untouched by looking at it.
+  const ERD_MIN_ZOOM = 0.1;
+  const ERD_MAX_ZOOM = 3;
+  /** Used when the font cannot be measured (hidden panel, jsdom). */
+  const ERD_FALLBACK_CELL = { w: 7.8, h: 20 };
+  const ERD_COPIED_NOTE_MS = 2000;
+  const ERD_PAN_STEP = 48;
+  const ERD_HOPS = /** @type {Array<{ value: 1 | 2 | 'all', label: string }>} */ ([
+    { value: 1, label: '1' },
+    { value: 2, label: '2' },
+    { value: 'all', label: 'All' },
+  ]);
+
+  const erd = {
+    open: false,
+    /** The user's choices; the host echoes what it used (a schema or table that is gone falls back). @type {string | undefined} */
+    schema: undefined,
+    /** @type {string | undefined} */
+    focus: undefined,
+    /** @type {1 | 2 | 'all'} */
+    hops: 1,
+    /** Webview-wide `get-erd` counter; only the newest reply is applied. */
+    seqCounter: 0,
+    /** @type {number | undefined} */
+    pending: undefined,
+    /** The last reply applied. @type {import('../../src/erdMessage').ErdPayload | undefined} */
+    data: undefined,
+    /** The next drawing is a new subject (not a refresh of the same one): fit it to the window. */
+    fit: true,
+    /** Pan and zoom, in px. */
+    view: { x: 16, y: 16, k: 1 },
+    /** The table the grid shows, and its schema: where "open" goes, and the first schema drawn. @type {string | undefined} */
+    shownTable: undefined,
+    /** @type {string | undefined} */
+    shownSchema: undefined,
+    /** A table too large to draw whole was answered with the shown table as focus once. */
+    autoFocusTried: false,
+    /** Text the next `copy` event puts on the clipboard (the Mermaid button). @type {string | undefined} */
+    pendingCopy: undefined,
+    /** @type {string} */
+    note: '',
+    /** @type {number | undefined} */
+    noteTimer: undefined,
+    /** @type {HTMLElement | undefined} */ area: undefined,
+    /** @type {HTMLElement | undefined} */ tableArea: undefined,
+    /** @type {HTMLElement | undefined} */ toggleButton: undefined,
+    /** @type {HTMLElement | undefined} */ statusEl: undefined,
+    /** @type {HTMLElement | undefined} */ canvas: undefined,
+    /** @type {SVGElement | undefined} */ svg: undefined,
+    /** @type {SVGElement | undefined} */ viewport: undefined,
+    /** Drawn boxes and edges by table name, for highlighting. @type {Map<string, SVGElement>} */
+    nodeEls: new Map(),
+    /** @type {Array<{ el: SVGElement, from: string, to: string }>} */
+    edgeEls: [],
+    cell: ERD_FALLBACK_CELL,
+  };
+
+  /** The toolbar button that shows and hides the diagram. */
+  function renderErdToggle() {
+    const button = el('button', {
+      type: 'button',
+      class: 'toolbar-button erd-toggle',
+      'aria-pressed': String(erd.open),
+      'aria-controls': 'erd-area',
+      title: 'Show the entity-relationship diagram (declared foreign keys)',
+    });
+    button.textContent = 'Diagram';
+    button.addEventListener('click', () => setErdOpen(!erd.open));
+    erd.toggleButton = button;
+    return button;
+  }
+
+  /**
+   * Shows the diagram instead of the grid (and the SQL box), or the grid again. Neither is rebuilt.
+   * @param {boolean} open
+   */
+  function setErdOpen(open) {
+    erd.open = open;
+    if (erd.toggleButton) { erd.toggleButton.setAttribute('aria-pressed', String(open)); }
+    if (erd.area) { erd.area.hidden = !open; }
+    if (erd.tableArea) { erd.tableArea.hidden = open; }
+    if (open) {
+      // One transient popup at a time, and the diagram takes the grid's place, SQL box included.
+      if (openPicker) { openPicker.close(false); }
+      closeCard(false);
+      closeSuggest();
+      if (query.panelOpen) { setPanelOpen(false); }
+      if (erd.schema === undefined) { erd.schema = erd.shownSchema; }
+      if (erd.data && !erd.data.error) {
+        drawErd();
+      } else {
+        // Nothing yet, or the last answer was an error: ask again.
+        drawErdLoading();
+        if (erd.pending === undefined) { requestErd(); }
+      }
+    } else {
+      cancelErdNoteTimer();
+      const active = document.activeElement;
+      if (erd.area && active && erd.area.contains(active) && erd.toggleButton) { erd.toggleButton.focus(); }
+    }
+  }
+
+  /** Drops the answer on hand and any request in flight: the next opening asks again. */
+  function forgetErdData() {
+    erd.data = undefined;
+    erd.pending = undefined;
+  }
+
+  /** Asks the host for the diagram of the chosen schema / focus / hops. */
+  function requestErd() {
+    const seq = ++erd.seqCounter;
+    erd.pending = seq;
+    /** @type {Record<string, unknown>} */
+    const message = { type: 'get-erd', seq, hops: erd.hops };
+    if (erd.schema !== undefined) { message.schema = erd.schema; }
+    if (erd.focus !== undefined) { message.focus = erd.focus; }
+    paintErdStatus();
+    vscode.postMessage(message);
+  }
+
+  /** A choice that changes what is drawn: ask again and fit the new picture to the window. */
+  function changeErdChoice() {
+    erd.fit = true;
+    erd.autoFocusTried = erd.autoFocusTried && erd.focus === undefined;
+    requestErd();
+  }
+
+  /** @param {import('../../src/erdMessage').ErdPayload} payload */
+  function handleErdData(payload) {
+    if (payload.seq !== erd.pending) { return; }
+    erd.pending = undefined;
+    if (payload.tooLarge && erd.focus === undefined && !erd.autoFocusTried && erd.shownTable !== undefined) {
+      // Too many tables for one picture: start from the table the user was looking at.
+      erd.autoFocusTried = true;
+      erd.schema = erd.shownSchema;
+      erd.focus = erd.shownTable;
+      erd.fit = true;
+      erd.data = payload;
+      requestErd();
+      return;
+    }
+    erd.data = payload;
+    if (!payload.error) {
+      // An error echoes defaults, which must not replace the user's choices.
+      erd.schema = payload.schema;
+      erd.focus = payload.focus;
+      erd.hops = payload.hops;
+    }
+    if (erd.open) { drawErd(); }
+  }
+
+  function cancelErdNoteTimer() {
+    if (erd.noteTimer !== undefined) {
+      window.clearTimeout(erd.noteTimer);
+      erd.noteTimer = undefined;
+    }
+  }
+
+  /** @param {string} text */
+  function setErdNote(text) {
+    cancelErdNoteTimer();
+    erd.note = text;
+    paintErdStatus();
+    erd.noteTimer = window.setTimeout(() => {
+      erd.noteTimer = undefined;
+      erd.note = '';
+      paintErdStatus();
+    }, ERD_COPIED_NOTE_MS);
+  }
+
+  function paintErdStatus() {
+    const status = erd.statusEl;
+    if (!status) { return; }
+    const data = erd.data;
+    let text = '';
+    if (erd.pending !== undefined) {
+      text = 'Loading diagram…';
+    } else if (erd.note) {
+      text = erd.note;
+    } else if (data && data.layout) {
+      const tables = data.layout.nodes.length;
+      const links = data.layout.edges.length;
+      text = tables + (tables === 1 ? ' table' : ' tables') + ' · ' + links + (links === 1 ? ' relationship' : ' relationships');
+    }
+    if (status.textContent !== text) { status.textContent = text; }
+  }
+
+  /**
+   * One character cell and one text line of the diagram's font, in px: the host's layout is in those
+   * units, so boxes fit their text without the host knowing the font.
+   * @param {HTMLElement} host an attached element
+   */
+  function measureErdCell(host) {
+    const probe = el('span', { class: 'erd-probe', 'aria-hidden': 'true' });
+    probe.textContent = '0'.repeat(20);
+    host.appendChild(probe);
+    const rect = probe.getBoundingClientRect();
+    probe.remove();
+    if (rect.width > 0 && rect.height > 0) { return { w: rect.width / 20, h: Math.ceil(rect.height) }; }
+    return ERD_FALLBACK_CELL;
+  }
+
+  /**
+   * The area of the diagram: toolbar, notes, canvas and the relationship list. Built hidden unless
+   * the diagram is open; drawn (from the data already received) only when it is.
+   * @param {HTMLElement} app
+   */
+  function renderErdArea(app) {
+    const area = el('div', { class: 'erd-area', id: 'erd-area' });
+    area.hidden = !erd.open;
+    app.appendChild(area);
+    erd.area = area;
+    erd.canvas = undefined;
+    erd.svg = undefined;
+    erd.viewport = undefined;
+    erd.statusEl = undefined;
+    if (erd.open) {
+      if (erd.data) { drawErd(); } else { drawErdLoading(); }
+    }
+  }
+
+  /** What the area says until the first answer comes. */
+  function drawErdLoading() {
+    const area = erd.area;
+    if (!area) { return; }
+    area.textContent = '';
+    const message = el('p', { class: 'message', role: 'status' });
+    message.textContent = 'Loading diagram…';
+    area.appendChild(message);
+  }
+
+  /** Rebuilds the area's content from `erd.data`; the zoom and pan are kept unless the picture is new. */
+  function drawErd() {
+    const area = erd.area;
+    const data = erd.data;
+    if (!area || !data) { return; }
+    const hadFocusIn = document.activeElement && area.contains(document.activeElement);
+    area.textContent = '';
+    erd.nodeEls = new Map();
+    erd.edgeEls = [];
+    area.appendChild(renderErdToolbar(data));
+
+    if (data.error) {
+      const message = el('p', { class: 'message error' });
+      message.textContent = data.error;
+      area.appendChild(message);
+      erd.canvas = undefined;
+      return;
+    }
+    for (const text of erdNotes(data)) {
+      const note = el('p', { class: 'erd-note' });
+      note.textContent = text;
+      area.appendChild(note);
+    }
+    if (data.tooLarge) {
+      const message = el('p', { class: 'message' });
+      message.textContent = erd.focus === undefined
+        ? 'This schema has ' + data.tooLarge.tables + ' tables, too many to draw at once (the limit is ' + data.tooLarge.max + '). Choose a table above to see it and the tables it is related to.'
+        : 'That table is related, directly or not, to ' + data.tooLarge.tables + ' tables, too many to draw at once (the limit is ' + data.tooLarge.max + '). Show fewer neighbours.';
+      area.appendChild(message);
+      erd.canvas = undefined;
+      return;
+    }
+    if (!data.layout) { return; }
+
+    const canvas = el('div', { class: 'erd-canvas', tabindex: '0', role: 'application', 'aria-label': 'Entity relationship diagram. Arrow keys pan, plus and minus zoom, 0 fits it to the window.' });
+    area.appendChild(canvas);
+    erd.canvas = canvas;
+    erd.cell = measureErdCell(area);
+    drawErdSvg(canvas, data.layout);
+    wireErdCanvas(canvas);
+    if (data.relationships && data.relationships.length > 0) { area.appendChild(renderErdRelationships(data.relationships)); }
+    if (erd.fit) {
+      fitErd();
+      erd.fit = false;
+    } else {
+      applyErdView();
+    }
+    paintErdStatus();
+    if (hadFocusIn && !area.contains(document.activeElement)) { canvas.focus({ preventScroll: true }); }
+  }
+
+  /** Lines under the toolbar about what the picture leaves out or cannot show. @param {import('../../src/erdMessage').ErdPayload} data */
+  function erdNotes(data) {
+    const notes = [];
+    if (data.noForeignKeys && !data.tooLarge) {
+      notes.push('No foreign keys are declared in ' + (data.schemas.length > 1 ? 'this schema' : 'this file') + ', so the tables are drawn without relationships.');
+    }
+    if (data.truncated) {
+      notes.push('The file has more tables or columns than the diagram keeps; some are left out.');
+    }
+    return notes;
+  }
+
+  /** @param {import('../../src/erdMessage').ErdPayload} data */
+  function renderErdToolbar(data) {
+    const bar = el('div', { class: 'erd-toolbar' });
+
+    if (data.schemas.length > 1) {
+      const label = el('label', { class: 'erd-label' });
+      label.appendChild(document.createTextNode('Schema '));
+      const select = /** @type {HTMLSelectElement} */ (el('select', { class: 'erd-select', 'aria-label': 'Schema' }));
+      for (const schema of data.schemas) {
+        const option = /** @type {HTMLOptionElement} */ (el('option', { value: schema }));
+        option.textContent = schema;
+        option.selected = schema === data.schema;
+        select.appendChild(option);
+      }
+      select.addEventListener('change', () => {
+        erd.schema = select.value;
+        erd.focus = undefined;
+        erd.autoFocusTried = false;
+        changeErdChoice();
+      });
+      label.appendChild(select);
+      bar.appendChild(label);
+    }
+
+    if (data.tables.length > 0) {
+      bar.appendChild(renderTableSelector(data.tables, data.focus, {
+        placeholder: 'Focus on a table…',
+        onPick: (name) => setErdFocus(name),
+      }));
+    }
+    if (data.focus !== undefined) {
+      const all = el('button', { type: 'button', class: 'toolbar-button erd-show-all', title: 'Draw every table of the schema again' });
+      all.textContent = 'Show all';
+      all.addEventListener('click', () => setErdFocus(undefined));
+      bar.appendChild(all);
+
+      const group = el('div', { class: 'erd-hops', role: 'group', 'aria-label': 'Relationships to follow from the focus table' });
+      const caption = el('span', { class: 'erd-hops-caption' });
+      caption.textContent = 'Follow';
+      group.appendChild(caption);
+      for (const option of ERD_HOPS) {
+        const button = el('button', {
+          type: 'button',
+          class: 'toolbar-button erd-hop',
+          'aria-pressed': String(data.hops === option.value),
+          title: option.value === 'all' ? 'Every table connected to it' : option.label + (option.value === 1 ? ' step' : ' steps') + ' away',
+        });
+        button.textContent = option.label;
+        button.addEventListener('click', () => {
+          if (erd.hops === option.value) { return; }
+          erd.hops = option.value;
+          changeErdChoice();
+        });
+        group.appendChild(button);
+      }
+      bar.appendChild(group);
+    }
+
+    const spacer = el('span', { class: 'erd-spacer' });
+    bar.appendChild(spacer);
+    if (data.layout && !data.error) {
+      const zoomOut = erdIconButton('−', 'Zoom out', () => zoomErd(1 / 1.25));
+      const zoomIn = erdIconButton('+', 'Zoom in', () => zoomErd(1.25));
+      const fit = erdIconButton('Fit', 'Fit the diagram to the window', () => fitErd());
+      const copy = el('button', { type: 'button', class: 'toolbar-button erd-copy', title: 'Copy the diagram as Mermaid text (for a README or a pull request)' });
+      copy.textContent = 'Copy as Mermaid';
+      copy.addEventListener('click', copyErdMermaid);
+      bar.append(zoomOut, zoomIn, fit, copy);
+    }
+    const status = el('span', { class: 'erd-status', role: 'status' });
+    bar.appendChild(status);
+    erd.statusEl = status;
+    paintErdStatus();
+    return bar;
+  }
+
+  /** @param {string} text @param {string} label @param {() => void} onClick */
+  function erdIconButton(text, label, onClick) {
+    const button = el('button', { type: 'button', class: 'toolbar-button erd-zoom', 'aria-label': label, title: label });
+    button.textContent = text;
+    button.addEventListener('click', onClick);
+    return button;
+  }
+
+  /** @param {string | undefined} name a table, or undefined for the whole schema */
+  function setErdFocus(name) {
+    erd.focus = name;
+    changeErdChoice();
+  }
+
+  /** @param {import('../../src/erdMessage').ErdRelationship[]} relationships */
+  function renderErdRelationships(relationships) {
+    const details = el('details', { class: 'erd-relations' });
+    const summary = el('summary');
+    summary.textContent = 'Relationships (' + relationships.length + ')';
+    details.appendChild(summary);
+    const list = el('ul', { class: 'erd-relation-list' });
+    for (const relation of relationships) {
+      const item = el('li');
+      const button = el('button', { type: 'button', class: 'erd-relation', title: 'Show this table in the diagram' });
+      button.textContent = relation.text;
+      button.addEventListener('click', () => revealErdNode(relation.from));
+      item.appendChild(button);
+      list.appendChild(item);
+    }
+    details.appendChild(list);
+    return details;
+  }
+
+  // ── Drawing ────────────────────────────────────────────────────────────
+
+  /**
+   * One edge from a child's key row to the parent's: where it leaves each box, as a curve, with a
+   * crow's foot at the child ("zero or many") and bars at the parent ("exactly one", or "zero or one"
+   * when the key may be NULL), the same cardinalities the Mermaid text says.
+   * @param {import('../../src/erd').ErdLayoutEdge} edge
+   * @param {import('../../src/erd').ErdLayoutNode} a the child
+   * @param {import('../../src/erd').ErdLayoutNode} b the parent
+   * @param {{ w: number, h: number }} cell
+   * @param {number} headerLines
+   */
+  function erdEdgeShape(edge, a, b, cell, headerLines) {
+    const ax = a.x * cell.w;
+    const aw = a.w * cell.w;
+    const bx = b.x * cell.w;
+    const bw = b.w * cell.w;
+    const y1 = (a.y + headerLines + edge.fromRow + 0.5) * cell.h;
+    let y2 = (b.y + headerLines + edge.toRow + 0.5) * cell.h;
+    let x1;
+    let d1;
+    let x2;
+    let d2;
+    if (edge.selfLoop) {
+      x1 = ax + aw; d1 = 1; x2 = x1; d2 = 1;
+      if (y2 === y1) { y2 = y1 + cell.h * 0.6; }
+    } else if (bx + bw <= ax) {
+      x1 = ax; d1 = -1; x2 = bx + bw; d2 = 1;
+    } else if (ax + aw <= bx) {
+      x1 = ax + aw; d1 = 1; x2 = bx; d2 = -1;
+    } else {
+      // The boxes overlap sideways: leave both on their right side and loop out around.
+      x1 = ax + aw; d1 = 1; x2 = bx + bw; d2 = 1;
+    }
+    const reach = edge.selfLoop ? 36 : Math.max(36, Math.abs(x2 - x1) / 2);
+    const line = 'M' + x1 + ' ' + y1 + 'C' + (x1 + d1 * reach) + ' ' + y1 + ',' + (x2 + d2 * reach) + ' ' + y2 + ',' + x2 + ' ' + y2;
+    // The child's end: crow's foot, with the "or zero" circle beyond it.
+    const tip = x1 + d1 * 10;
+    const foot = 'M' + tip + ' ' + y1 + 'L' + x1 + ' ' + (y1 - 5) + 'M' + tip + ' ' + y1 + 'L' + x1 + ' ' + y1 + 'M' + tip + ' ' + y1 + 'L' + x1 + ' ' + (y1 + 5);
+    // The parent's end: a bar, and a second bar (a key that must match) or a circle (it may be NULL).
+    const bar = 'M' + (x2 + d2 * 6) + ' ' + (y2 - 4) + 'L' + (x2 + d2 * 6) + ' ' + (y2 + 4);
+    const second = edge.required ? 'M' + (x2 + d2 * 10) + ' ' + (y2 - 4) + 'L' + (x2 + d2 * 10) + ' ' + (y2 + 4) : '';
+    return {
+      line,
+      glyph: foot + bar + second,
+      dots: [{ cx: x1 + d1 * 14, cy: y1 }].concat(edge.required ? [] : [{ cx: x2 + d2 * 12, cy: y2 }]),
+    };
+  }
+
+  /** @param {HTMLElement} canvas @param {import('../../src/erd').ErdLayout} layout */
+  function drawErdSvg(canvas, layout) {
+    const cell = erd.cell;
+    const svg = svgEl('svg', { class: 'erd-svg', width: '100%', height: '100%', role: 'group', 'aria-label': 'Tables and relationships' });
+    const viewport = svgEl('g', { class: 'erd-viewport' });
+    const edges = svgEl('g', { class: 'erd-edges', 'aria-hidden': 'true' });
+    const nodes = svgEl('g', { class: 'erd-nodes' });
+    viewport.append(edges, nodes);
+    svg.appendChild(viewport);
+    canvas.appendChild(svg);
+    erd.svg = svg;
+    erd.viewport = viewport;
+
+    const byName = new Map(layout.nodes.map((node) => [node.name, node]));
+    for (const edge of layout.edges) {
+      const a = byName.get(edge.from);
+      const b = byName.get(edge.to);
+      if (!a || !b) { continue; }
+      const shape = erdEdgeShape(edge, a, b, cell, layout.headerLines);
+      const group = svgEl('g', { class: 'erd-edge' });
+      const title = svgEl('title');
+      title.textContent = edge.label;
+      group.appendChild(title);
+      group.appendChild(svgEl('path', { class: 'erd-line', d: shape.line }));
+      group.appendChild(svgEl('path', { class: 'erd-glyph', d: shape.glyph }));
+      for (const dot of shape.dots) {
+        group.appendChild(svgEl('circle', { class: 'erd-dot', cx: String(dot.cx), cy: String(dot.cy), r: '3' }));
+      }
+      edges.appendChild(group);
+      erd.edgeEls.push({ el: group, from: edge.from, to: edge.to });
+    }
+    for (const node of layout.nodes) {
+      const group = drawErdNode(node, cell, layout.headerLines);
+      nodes.appendChild(group);
+      erd.nodeEls.set(node.name, group);
+    }
+  }
+
+  /**
+   * One table's box: a header with its name, one row per column (key mark, name, type).
+   * @param {import('../../src/erd').ErdLayoutNode} node @param {{ w: number, h: number }} cell @param {number} headerLines
+   */
+  function drawErdNode(node, cell, headerLines) {
+    const x = node.x * cell.w;
+    const y = node.y * cell.h;
+    const w = node.w * cell.w;
+    const h = node.h * cell.h;
+    const headH = headerLines * cell.h;
+    const kind = node.type === 'view' ? ' is-view' : node.type === 'missing' ? ' is-missing' : '';
+    const columns = node.rows.filter((row) => !row.more).length;
+    const description = node.title + (node.type === 'view' ? ' (view)' : '') +
+      (node.type === 'missing' ? ', not in this file but named by a foreign key' : ', ' + columns + (columns === 1 ? ' column' : ' columns'));
+    const group = svgEl('g', {
+      class: 'erd-node' + kind,
+      tabindex: '0',
+      role: 'button',
+      'aria-label': description + (node.type === 'missing' ? '' : '. Enter opens it, F shows only it and its neighbours.'),
+      'data-name': node.name,
+    });
+    const tooltip = svgEl('title');
+    tooltip.textContent = description;
+    group.appendChild(tooltip);
+    group.appendChild(svgEl('rect', { class: 'erd-box', x: String(x), y: String(y), width: String(w), height: String(h), rx: '4' }));
+    group.appendChild(svgEl('rect', { class: 'erd-head', x: String(x), y: String(y), width: String(w), height: String(headH), rx: '4' }));
+    group.appendChild(svgEl('path', { class: 'erd-rule', d: 'M' + x + ' ' + (y + headH) + 'H' + (x + w) }));
+    const title = svgEl('text', { class: 'erd-title', x: String(x + cell.w), y: String(y + headH / 2), 'dominant-baseline': 'central' });
+    title.textContent = node.label;
+    group.appendChild(title);
+
+    node.rows.forEach((row, index) => {
+      const cy = y + headH + (index + 0.5) * cell.h;
+      if (row.more) {
+        const more = svgEl('text', { class: 'erd-more', x: String(x + node.markWidth * cell.w), y: String(cy), 'dominant-baseline': 'central' });
+        more.textContent = row.label;
+        group.appendChild(more);
+        return;
+      }
+      const rowGroup = svgEl('g', { class: 'erd-row' + (row.pk ? ' is-pk' : '') + (row.fk ? ' is-fk' : '') });
+      if (row.title) {
+        const full = svgEl('title');
+        full.textContent = row.title;
+        rowGroup.appendChild(full);
+      }
+      const mark = row.pk ? 'PK' : row.fk ? 'FK' : '';
+      if (mark) {
+        const text = svgEl('text', { class: 'erd-mark', x: String(x + cell.w * 0.6), y: String(cy), 'dominant-baseline': 'central' });
+        text.textContent = mark;
+        rowGroup.appendChild(text);
+      }
+      const name = svgEl('text', { class: 'erd-col', x: String(x + node.markWidth * cell.w), y: String(cy), 'dominant-baseline': 'central' });
+      name.textContent = row.label;
+      rowGroup.appendChild(name);
+      if (row.typeLabel) {
+        const type = svgEl('text', { class: 'erd-type', x: String(x + w - cell.w), y: String(cy), 'text-anchor': 'end', 'dominant-baseline': 'central' });
+        type.textContent = row.typeLabel;
+        rowGroup.appendChild(type);
+      }
+      group.appendChild(rowGroup);
+    });
+
+    // "Show only this table and what it is related to", at the right end of the header.
+    const focusButton = svgEl('g', { class: 'erd-focus-button', role: 'button', 'aria-label': 'Focus on ' + node.title });
+    const focusTitle = svgEl('title');
+    focusTitle.textContent = 'Show only this table and the tables it is related to';
+    focusButton.appendChild(focusTitle);
+    const fx = x + w - cell.w * 1.5;
+    const fy = y + headH / 2;
+    focusButton.appendChild(svgEl('circle', { class: 'erd-focus-hit', cx: String(fx), cy: String(fy), r: '8' }));
+    focusButton.appendChild(svgEl('circle', { class: 'erd-focus-ring', cx: String(fx), cy: String(fy), r: '4.5' }));
+    focusButton.appendChild(svgEl('circle', { class: 'erd-focus-dot', cx: String(fx), cy: String(fy), r: '1.5' }));
+    focusButton.addEventListener('click', (event) => {
+      event.stopPropagation();
+      setErdFocus(node.name);
+    });
+    // The second click of a double-click on the target must not also open the table.
+    focusButton.addEventListener('dblclick', (event) => event.stopPropagation());
+    group.appendChild(focusButton);
+
+    group.addEventListener('mouseenter', () => highlightErdNode(node.name));
+    group.addEventListener('mouseleave', () => {
+      const active = document.activeElement;
+      highlightErdNode(active && active.classList && active.classList.contains('erd-node') ? active.getAttribute('data-name') || undefined : undefined);
+    });
+    group.addEventListener('focus', () => highlightErdNode(node.name));
+    group.addEventListener('blur', () => highlightErdNode(undefined));
+    group.addEventListener('dblclick', () => openErdTable(node));
+    group.addEventListener('keydown', (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) { return; }
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        event.stopPropagation();
+        openErdTable(node);
+      } else if (event.key === 'f' || event.key === 'F') {
+        event.preventDefault();
+        event.stopPropagation();
+        setErdFocus(node.name);
+      }
+    });
+    return group;
+  }
+
+  /**
+   * Dims everything but a table and what it is directly related to.
+   * @param {string | undefined} name
+   */
+  function highlightErdNode(name) {
+    if (!erd.svg) { return; }
+    /** @type {Set<string>} */
+    const related = new Set();
+    if (name !== undefined) {
+      related.add(name);
+      for (const edge of erd.edgeEls) {
+        if (edge.from === name || edge.to === name) {
+          related.add(edge.from);
+          related.add(edge.to);
+        }
+      }
+    }
+    erd.svg.classList.toggle('has-highlight', name !== undefined);
+    for (const [tableName, group] of erd.nodeEls) {
+      group.classList.toggle('is-related', related.has(tableName));
+      group.classList.toggle('is-active', tableName === name);
+    }
+    for (const edge of erd.edgeEls) {
+      edge.el.classList.toggle('is-related', name !== undefined && (edge.from === name || edge.to === name));
+    }
+  }
+
+  /**
+   * Goes to the table in the grid (a table the file does not have cannot be opened).
+   * @param {import('../../src/erd').ErdLayoutNode} node
+   */
+  function openErdTable(node) {
+    if (node.type === 'missing') { return; }
+    if (node.name !== erd.shownTable) {
+      requestedTable = node.name;
+      vscode.postMessage({ type: 'select-table', table: node.name });
+    }
+    setErdOpen(false);
+  }
+
+  // ── Pan and zoom ───────────────────────────────────────────────────────
+
+  function applyErdView() {
+    if (erd.viewport) {
+      erd.viewport.setAttribute('transform', 'translate(' + erd.view.x + ' ' + erd.view.y + ') scale(' + erd.view.k + ')');
+    }
+  }
+
+  /** @param {number} value */
+  function clampErdZoom(value) {
+    return Math.min(ERD_MAX_ZOOM, Math.max(ERD_MIN_ZOOM, value));
+  }
+
+  /** Shows the whole diagram, as large as the window allows (never larger than 100%), centred. */
+  function fitErd() {
+    const canvas = erd.canvas;
+    const layout = erd.data && erd.data.layout;
+    if (!canvas || !layout) { return; }
+    const width = layout.width * erd.cell.w;
+    const height = layout.height * erd.cell.h;
+    const available = { w: canvas.clientWidth, h: canvas.clientHeight };
+    if (available.w <= 0 || available.h <= 0 || width <= 0 || height <= 0) {
+      erd.view = { x: 16, y: 16, k: 1 };
+    } else {
+      const k = clampErdZoom(Math.min((available.w - 32) / width, (available.h - 32) / height, 1));
+      erd.view = { x: (available.w - width * k) / 2, y: (available.h - height * k) / 2, k };
+    }
+    applyErdView();
+  }
+
+  /**
+   * Zooms by `factor` keeping the point (px, py) of the canvas where it is; no point = the centre.
+   * @param {number} factor @param {number=} px @param {number=} py
+   */
+  function zoomErd(factor, px, py) {
+    const canvas = erd.canvas;
+    if (!canvas) { return; }
+    const cx = px !== undefined ? px : canvas.clientWidth / 2;
+    const cy = py !== undefined ? py : canvas.clientHeight / 2;
+    const view = erd.view;
+    const k = clampErdZoom(view.k * factor);
+    const ratio = k / view.k;
+    erd.view = { x: cx - (cx - view.x) * ratio, y: cy - (cy - view.y) * ratio, k };
+    applyErdView();
+  }
+
+  /** @param {number} dx @param {number} dy */
+  function panErd(dx, dy) {
+    erd.view = { x: erd.view.x + dx, y: erd.view.y + dy, k: erd.view.k };
+    applyErdView();
+  }
+
+  /** Centres a table in the window and gives it the keyboard focus. @param {string} name */
+  function revealErdNode(name) {
+    const canvas = erd.canvas;
+    const layout = erd.data && erd.data.layout;
+    const group = erd.nodeEls.get(name);
+    const node = layout && layout.nodes.find((n) => n.name === name);
+    if (!canvas || !node || !group) { return; }
+    const k = erd.view.k;
+    erd.view = {
+      x: canvas.clientWidth / 2 - (node.x + node.w / 2) * erd.cell.w * k,
+      y: canvas.clientHeight / 2 - (node.y + node.h / 2) * erd.cell.h * k,
+      k,
+    };
+    applyErdView();
+    /** @type {SVGElement & { focus?: (options?: { preventScroll: boolean }) => void }} */ (group).focus?.({ preventScroll: true });
+  }
+
+  /** @param {HTMLElement} canvas */
+  function wireErdCanvas(canvas) {
+    /** @type {{ id: number, x: number, y: number, moved: boolean } | undefined} */
+    let drag;
+    canvas.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) { return; }
+      const target = /** @type {Element} */ (event.target);
+      if (target.closest && target.closest('.erd-focus-button')) { return; }
+      drag = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+    });
+    canvas.addEventListener('pointermove', (event) => {
+      if (!drag || drag.id !== event.pointerId) { return; }
+      const dx = event.clientX - drag.x;
+      const dy = event.clientY - drag.y;
+      if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) { return; }
+      if (!drag.moved) {
+        drag.moved = true;
+        canvas.classList.add('is-panning');
+        if (canvas.setPointerCapture) { try { canvas.setPointerCapture(event.pointerId); } catch { /* the pointer is already gone */ } }
+      }
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+      panErd(dx, dy);
+    });
+    const end = (/** @type {PointerEvent} */ event) => {
+      if (!drag || drag.id !== event.pointerId) { return; }
+      drag = undefined;
+      canvas.classList.remove('is-panning');
+    };
+    canvas.addEventListener('pointerup', end);
+    canvas.addEventListener('pointercancel', end);
+    canvas.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      if (event.ctrlKey || event.metaKey) {
+        // A trackpad pinch arrives as ctrl+wheel; so does a mouse wheel with the key held.
+        const rect = canvas.getBoundingClientRect();
+        zoomErd(Math.exp(-event.deltaY * 0.01), event.clientX - rect.left, event.clientY - rect.top);
+      } else {
+        panErd(-event.deltaX, -event.deltaY);
+      }
+    }, { passive: false });
+    canvas.addEventListener('keydown', (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) { return; }
+      const onCanvas = event.target === canvas;
+      let handled = true;
+      switch (event.key) {
+        case '+': case '=': zoomErd(1.25); break;
+        case '-': case '_': zoomErd(1 / 1.25); break;
+        case '0': fitErd(); break;
+        case 'ArrowLeft': if (onCanvas) { panErd(ERD_PAN_STEP, 0); } else { handled = false; } break;
+        case 'ArrowRight': if (onCanvas) { panErd(-ERD_PAN_STEP, 0); } else { handled = false; } break;
+        case 'ArrowUp': if (onCanvas) { panErd(0, ERD_PAN_STEP); } else { handled = false; } break;
+        case 'ArrowDown': if (onCanvas) { panErd(0, -ERD_PAN_STEP); } else { handled = false; } break;
+        default: handled = false;
+      }
+      if (handled) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    });
+  }
+
+  // ── Copy as Mermaid ────────────────────────────────────────────────────
+
+  /**
+   * Puts the diagram's Mermaid text on the clipboard through the page's `copy` event, like the grid's
+   * copy: the same path works whether or not the webview may use the async clipboard API.
+   */
+  function copyErdMermaid() {
+    const text = erd.data && erd.data.mermaid;
+    if (!text) { return; }
+    erd.pendingCopy = text;
+    try {
+      if (typeof document.execCommand === 'function') { document.execCommand('copy'); }
+    } catch {
+      // Falls through to the clipboard API below.
+    }
+    // The copy event takes the text (and clears it); still there = nothing handled the event.
+    if (erd.pendingCopy === undefined) {
+      setErdNote('Copied as Mermaid');
+      return;
+    }
+    erd.pendingCopy = undefined;
+    const clipboard = window.navigator.clipboard;
+    if (clipboard && clipboard.writeText) {
+      clipboard.writeText(text).then(() => setErdNote('Copied as Mermaid'), () => setErdNote('Could not copy'));
+    } else {
+      setErdNote('Could not copy');
     }
   }
 
@@ -4658,6 +5529,8 @@
    * @param {boolean} open
    */
   function setPanelOpen(open) {
+    // The diagram and the SQL box take the grid's place by turns.
+    if (open && erd.open) { setErdOpen(false); }
     query.panelOpen = open;
     if (query.toggleButton) { query.toggleButton.setAttribute('aria-expanded', String(open)); }
     if (query.panel) { query.panel.hidden = !open; }
@@ -5183,6 +6056,8 @@
       handleQueryData(message.payload);
     } else if (message.type === 'catalog-data') {
       handleCatalogData(message.payload);
+    } else if (message.type === 'erd-data') {
+      handleErdData(message.payload);
     } else if (message.type === 'sql-theme') {
       applySqlTheme(message.colors);
     } else if (message.type === 'show-table') {
@@ -5190,6 +6065,7 @@
       // nothing to re-read, but a query result has to give way to it.
       // (A first run still in flight has no result yet, but its answer must not cover the table either.)
       if (query.result || query.running) { closeResult(); }
+      if (erd.open) { setErdOpen(false); }
     }
   });
 

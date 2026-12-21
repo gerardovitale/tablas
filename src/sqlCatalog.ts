@@ -112,7 +112,7 @@ async function buildCatalog(handle: DuckdbHandle): Promise<SqlCatalog> {
   });
 }
 
-function tableKey(schema: string, table: string): string {
+export function tableKey(schema: string, table: string): string {
   return `${schema}\u0000${table}`;
 }
 

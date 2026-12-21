@@ -226,6 +226,8 @@ export interface SourceCapabilities {
   refresh?: boolean;
   /** The host answers `{type:'run-query'}` (read-only SQL, see queryMessage.ts). */
   query?: boolean;
+  /** The host answers `{type:'get-erd'}` with an entity-relationship diagram (see erdMessage.ts). */
+  erd?: boolean;
 }
 
 /**

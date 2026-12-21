@@ -683,7 +683,7 @@ describe('DuckdbEditorProvider Integration', () => {
       try {
         assert.ok(first.outcome.success);
         if (first.outcome.success) {
-          assert.deepStrictEqual(first.outcome.data.capabilities, { refresh: true, query: true });
+          assert.deepStrictEqual(first.outcome.data.capabilities, { refresh: true, query: true, erd: true });
           assert.strictEqual(first.outcome.data.querySuggestion, 'select * from customer_totals limit 5');
           assert.ok(!('lastQuery' in first.outcome.data), 'no remembered query is sent');
         }
@@ -759,7 +759,7 @@ describe('DuckdbEditorProvider Integration', () => {
         const outcome = await provider.loadInitial(document);
         assert.ok(outcome.success);
         if (outcome.success) {
-          assert.deepStrictEqual(outcome.data.capabilities, { refresh: true, query: false });
+          assert.deepStrictEqual(outcome.data.capabilities, { refresh: true, query: false, erd: false });
           assert.strictEqual(outcome.data.querySuggestion, undefined);
         }
         document.dispose();
@@ -805,6 +805,53 @@ describe('DuckdbEditorProvider Integration', () => {
         ['raw_events', 'main_marts.orders', 'main_staging.orders', 'main_staging.stg_events', 'my schema.odd "name"']
       );
     }
+  });
+
+  /** The ER diagram: `handleGetErd` is what the webview's `get-erd` message ends up calling. */
+  describe('handleGetErd (the diagram, no webview involved)', () => {
+    async function open(name: string) {
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const document = provider.openCustomDocument(fixtureUri(name));
+      await provider.loadInitial(document);
+      return { provider, document };
+    }
+
+    it('lays out the first schema with its foreign keys, echoing seq', async () => {
+      const { provider, document } = await open('erd.duckdb');
+      try {
+        const payload = await provider.handleGetErd(document, { type: 'get-erd', seq: 8 });
+        assert.strictEqual(payload.seq, 8);
+        assert.strictEqual(payload.error, undefined);
+        assert.deepStrictEqual(payload.schemas, ['main', 'hr']);
+        assert.strictEqual(payload.layout!.nodes.length, 7);
+        assert.deepStrictEqual(payload.relationships!.map((r) => r.text).sort(), [
+          'customers(referred_by) → customers(id)',
+          'order_lines(order_id) → orders(id)',
+          'order_lines(sku, region) → products(sku, region)',
+          'orders(customer_id) → customers(id)',
+        ]);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('draws another schema, or one table and its neighbours', async () => {
+      const { provider, document } = await open('erd.duckdb');
+      try {
+        const hr = await provider.handleGetErd(document, { type: 'get-erd', seq: 1, schema: 'hr' });
+        assert.deepStrictEqual(hr.layout!.nodes.map((n) => n.name).sort(), ['hr.departments', 'hr.staff']);
+        const around = await provider.handleGetErd(document, { type: 'get-erd', seq: 2, focus: 'orders', hops: 1 });
+        assert.deepStrictEqual(around.layout!.nodes.map((n) => n.name).sort(), ['customers', 'order_lines', 'orders']);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('answers the error text when the file is not open', async () => {
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const unopened = provider.openCustomDocument(fixtureUri('erd.duckdb'));
+      assert.match((await provider.handleGetErd(unopened, { type: 'get-erd', seq: 1 })).error ?? '', /not open/);
+    });
   });
 
   /** The SQL box's completion: `handleGetCatalog` is what the webview's `get-catalog` message ends up calling. */
@@ -918,7 +965,7 @@ describe('DuckdbEditorProvider Integration', () => {
           assert.strictEqual(outcome.data.data.rowCount, 3);
           assert.strictEqual(outcome.data.reload?.previousRowCount, 3);
           assert.ok(!Number.isNaN(Date.parse(outcome.data.reload?.at ?? '')), 'reload.at is an ISO timestamp');
-          assert.deepStrictEqual(outcome.data.capabilities, { refresh: true, query: true });
+          assert.deepStrictEqual(outcome.data.capabilities, { refresh: true, query: true, erd: true });
         }
         assert.notStrictEqual(document.handle, old, 'a fresh handle replaces the old one');
         await waitUntil(() => !fs.existsSync(old.tempFilePath!), 'the old handle should be closed');
@@ -1102,7 +1149,7 @@ describe('DuckdbEditorProvider Integration', () => {
       const emptyDoc = provider.openCustomDocument(vscode.Uri.file(target));
       const empty = await provider.loadInitial(emptyDoc);
       assert.strictEqual(empty.success, true);
-      assert.deepStrictEqual(empty.success && empty.data.capabilities, { refresh: true, query: false });
+      assert.deepStrictEqual(empty.success && empty.data.capabilities, { refresh: true, query: false, erd: false });
     });
 
     it('does the first load when it had failed, e.g. a warehouse opened while dbt was still creating it', async () => {
@@ -1122,7 +1169,7 @@ describe('DuckdbEditorProvider Integration', () => {
         if (outcome?.success) {
           assert.strictEqual(outcome.data.tables.length, 3);
           assert.strictEqual(outcome.data.reload?.previousRowCount, undefined);
-          assert.deepStrictEqual(outcome.data.capabilities, { refresh: true, query: true });
+          assert.deepStrictEqual(outcome.data.capabilities, { refresh: true, query: true, erd: true });
         }
       } finally {
         document.dispose();
