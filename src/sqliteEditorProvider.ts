@@ -8,7 +8,11 @@ import {
   sqliteTableStats,
   type SqliteHandle,
 } from './sqliteParser';
-import { resolveSqliteWal, sqliteWalLimits } from './sqliteWal';
+import { readSqliteSnapshot, resolveSqliteWal, sqliteWalLimits } from './sqliteWal';
+import { databaseStamp, fileStamp, readLogFile } from './fileStamp';
+import { LiveRefresh, RefreshablePanels } from './liveRefresh';
+import { retryWhileChanging } from './reloadScheduler';
+import { readFileHeadAt, sniffFormat } from './formatSniff';
 import { SqliteQueryEngine } from './sqliteQueryEngine';
 import { suggestSqliteQuery } from './sqliteQuery';
 import { sqliteErdPayload } from './sqliteErd';
@@ -34,7 +38,7 @@ import {
 } from './filter';
 import { filterDataMessage, isFilterMessage, type FilterMessage, type FilterPayload } from './filterMessage';
 import { isGetStatsMessage, statsDataMessage, type StatsPayload } from './statsMessage';
-import { emptyMultiTableData, errorMessage, type MultiTableData, type MultiTableParseOutcome } from './tableData';
+import { emptyMultiTableData, errorMessage, trackShown, type MultiTableData, type MultiTableParseOutcome, type ParseError } from './tableData';
 import { initWebview } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
 
@@ -45,40 +49,105 @@ import { getMaxRowsSetting } from './config';
  * See `applySqliteWal`.
  */
 async function readSqliteWal(uri: vscode.Uri): Promise<{ wal?: Uint8Array; skipped?: string }> {
-  const walUri = uri.with({ path: `${uri.path}-wal` });
-  let size: number;
-  try {
-    size = (await vscode.workspace.fs.stat(walUri)).size;
-  } catch {
-    return {};
-  }
-  if (size > sqliteWalLimits.maxBytes) {
+  const { wal, skipped } = await readLogFile(uri, '-wal', sqliteWalLimits.maxBytes);
+  if (skipped === 'too-large') {
     return { skipped: `it is larger than ${Math.round(sqliteWalLimits.maxBytes / (1024 * 1024))} MB` };
   }
+  return { wal, ...(skipped && { skipped: 'it could not be read' }) };
+}
+
+/** How often a read that caught a writer mid-checkpoint is tried again at once. */
+const READ_ATTEMPTS = 3;
+
+interface SqliteBytes {
+  bytes: Uint8Array;
+  /** What the log did, as a line for the user. */
+  note?: string;
+  /** False when the file and the log may be of two different moments. */
+  consistent: boolean;
+  /** `databaseStamp` from before a consistent read. */
+  stamp?: string;
+}
+
+/**
+ * The file's bytes with its `-wal` applied (`resolveSqliteWal`), read as one moment of the two
+ * (`readSqliteSnapshot`). `prefetched` predates the log: it is used only when there is none.
+ */
+async function readSqliteBytes(uri: vscode.Uri, prefetched?: Uint8Array): Promise<SqliteBytes> {
+  const stamp = await databaseStamp(uri, '-wal');
+  // A rollback journal means the file may hold rows that are not committed.
+  const writing = async (): Promise<boolean> => uri.scheme === 'file' && (await hasHotJournal(uri.fsPath));
+  const writingBefore = await writing();
+  let unused = prefetched;
+  const { db, log, consistent } = await readSqliteSnapshot(
+    {
+      fileStamp: () => fileStamp(uri),
+      readLog: async () => ({ ...(await readSqliteWal(uri)), name: `${path.posix.basename(uri.path)}-wal` }),
+      readFile: async ({ wal }) => {
+        // Once only: a second attempt reads what is on disk now.
+        const bytes = wal === undefined ? unused : undefined;
+        unused = undefined;
+        return bytes ?? vscode.workspace.fs.readFile(uri);
+      },
+      logStamp: () => fileStamp(uri.with({ path: `${uri.path}-wal` })),
+    },
+    READ_ATTEMPTS
+  );
+  const whole = consistent && !writingBefore && !(await writing());
+  return {
+    ...resolveSqliteWal(db, log),
+    consistent: whole,
+    // A log that exists but was not read is tried again by the next refresh.
+    ...(whole && db !== prefetched && log.skipped === undefined && stamp !== undefined && { stamp }),
+  };
+}
+
+/** A rollback journal with a valid header: a write is under way (or one crashed). */
+const JOURNAL_MAGIC = 'd9d505f920a163d7';
+
+async function hasHotJournal(fsPath: string): Promise<boolean> {
   try {
-    return { wal: await vscode.workspace.fs.readFile(walUri) };
+    return Buffer.from(await readFileHeadAt(`${fsPath}-journal`, 8)).toString('hex') === JOURNAL_MAGIC;
   } catch {
-    return { skipped: 'it could not be read' };
+    return false;
   }
 }
 
 /**
- * The file's bytes with its `-wal` applied (`resolveSqliteWal`), and what that did, as a line for the
- * user. The log is read **before** the file, so a checkpoint in between is harmless (BACKLOG R-6
- * has the case that is not). `prefetched` predates the log: it is used only when there is none.
+ * When a changed SQLite file is re-read (mutable for tests). `autoMaxBytes` caps the file plus its
+ * log: every re-read holds the extension host while sql.js opens it, so above this only the ↻ button does.
  */
-async function readSqliteBytes(
-  uri: vscode.Uri,
-  prefetched?: Uint8Array
-): Promise<{ bytes: Uint8Array; note?: string }> {
-  const { wal, skipped } = await readSqliteWal(uri);
-  const read = prefetched !== undefined && wal === undefined ? prefetched : await vscode.workspace.fs.readFile(uri);
-  return resolveSqliteWal(read, { wal, skipped, name: `${path.posix.basename(uri.path)}-wal` });
+export const sqliteReloadLimits = {
+  debounceMs: 750,
+  maxWaitMs: 5_000,
+  minIntervalMs: 5_000,
+  /** macOS reports nothing for a file a writer keeps open, so the stamp is looked at too. */
+  pollMs: 2_000,
+  autoMaxBytes: 256 * 1024 * 1024,
+};
+
+/** Whether the file and its log are too large to re-read without being asked. */
+async function overAutoLimit(uri: vscode.Uri): Promise<boolean> {
+  let total = 0;
+  for (const suffix of ['', '-wal']) {
+    try {
+      total += (await vscode.workspace.fs.stat(uri.with({ path: `${uri.path}${suffix}` }))).size;
+    } catch {
+      // no log, or a file that is gone: the re-read reports that
+    }
+  }
+  return total > sqliteReloadLimits.autoMaxBytes;
 }
+
+/** Failure code of a re-read that found another engine's file: reading it again will not help. */
+const NOW_DUCKDB_CODE = 'NowDuckdb';
+
+/** A read that may mix two moments of the file (see `readSqliteBytes`). */
+const BEING_WRITTEN = 'The file was being written while it was read (or a write was interrupted, leaving a -journal).';
 
 /** What the SQL box says about the copy it runs on (shown under the box). */
 export const SQLITE_QUERY_NOTE =
-  'Queries run on a copy of the file read when the first one runs, so later changes to the file are not seen until you reopen it.';
+  'Queries run on a copy of the file, read when the first one runs after it was opened or refreshed.';
 
 export class SqliteDocument implements vscode.CustomDocument {
   /** `prefetched`: see `DuckdbDocument`; the first load uses it instead of reading the file again. */
@@ -105,9 +174,22 @@ export class SqliteDocument implements vscode.CustomDocument {
   query?: SqliteQueryEngine;
   /** `seq` of the newest `run-query` received; an older one still queued never runs. */
   querySeq = 0;
+  /** True once the first load has been attempted; a re-read may then do the load that did not work. */
+  initialLoadDone = false;
+  /** The table last posted to the webview; a re-read keeps showing it. */
+  selectedTable?: string;
+  /** Its (total) row count, to report how a re-read moved it. */
+  shownRowCount?: number;
+  /** `databaseStamp` of what `handle` was opened from; unset = read again. */
+  loadedStamp?: string;
+  private disposed = false;
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
   /** The run in flight (or waiting its turn) and how to stop it (see `handleCancelQuery`). */
   queryRun?: { seq: number; controller: AbortController };
   dispose(): void {
+    this.disposed = true;
     this.queryRun?.controller.abort();
     this.query?.dispose();
     this.handle?.close();
@@ -128,7 +210,10 @@ export class SqliteEditorProvider
   public readonly onDidPostSqliteData: vscode.Event<MultiTableParseOutcome> =
     this._onDidPostSqliteData.event;
 
-  constructor(private readonly context: vscode.ExtensionContext) {}
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly refreshables = new RefreshablePanels()
+  ) {}
 
   dispose(): void {
     this._onDidPostSqliteData.dispose();
@@ -162,10 +247,45 @@ export class SqliteEditorProvider
         // webview went away between the check and the call
       }
     };
+    // Every table payload goes through here, so `onDidPostSqliteData` sees exactly what was posted.
+    const postData = (outcome: MultiTableParseOutcome): void => {
+      post({ type: 'sqlite-data', payload: outcome });
+      this._onDidPostSqliteData.fire(outcome);
+    };
+    let initialLoading: Promise<unknown> | undefined;
+    const live = new LiveRefresh({
+      uri: document.uri,
+      logSuffix: '-wal',
+      alsoWatch: ['-journal'],
+      timings: sqliteReloadLimits,
+      // A `-wal` stays for as long as any connection is open, so only a rollback journal says "writing".
+      isWriteInProgress: () => hasHotJournal(document.uri.fsPath),
+      waitingState: 'writing',
+      poll: {
+        intervalMs: sqliteReloadLimits.pollMs,
+        panel: webviewPanel,
+        isLoaded: () => document.initialLoadDone,
+        loadedStamp: () => document.loadedStamp,
+      },
+      autoRefreshBlocked: async () =>
+        (await databaseStamp(document.uri, '-wal')) !== document.loadedStamp && (await overAutoLimit(document.uri)),
+      ready: async () => {
+        if (initialLoading) {
+          await initialLoading.then(undefined, () => undefined);
+        }
+        return !panelDisposed && (document.handle !== undefined || document.initialLoadDone);
+      },
+      reload: (signal) => this.reloadWithRetry(document, signal),
+      publish: postData,
+      post,
+    });
+    const registration = this.refreshables.register(webviewPanel, document.uri, () => live.run());
     // The SQL box's colours come from the active theme: sent after the ready handshake, and again when it changes.
     const theme = watchSqlTheme(post);
     webviewPanel.onDidDispose(() => {
       panelDisposed = true;
+      registration.dispose();
+      live.dispose();
       theme.dispose();
     });
     webview.onDidReceiveMessage(async (message) => {
@@ -182,17 +302,19 @@ export class SqliteEditorProvider
         }
         hasLoadedInitial = true;
         void theme.send();
-        const outcome = await this.loadInitial(document);
-        await webview.postMessage({ type: 'sqlite-data', payload: outcome });
-        this._onDidPostSqliteData.fire(outcome);
+        const first = this.loadInitial(document);
+        // Without the outcome: `ready` would keep its rows alive as long as the panel.
+        initialLoading = first.then(() => undefined);
+        postData(await first);
       } else if (message?.type === 'select-table' && typeof message.table === 'string') {
         const outcome = this.handleSelectTable(document, message.table);
         // undefined means the database isn't open yet (shouldn't happen
         // given the ready-gate above, but cheap to guard) -- no-op.
         if (outcome) {
-          await webview.postMessage({ type: 'sqlite-data', payload: outcome });
-          this._onDidPostSqliteData.fire(outcome);
+          postData(outcome);
         }
+      } else if (message?.type === 'refresh') {
+        await live.run();
       } else if (isGetStatsMessage(message)) {
         const payload = await this.handleGetStats(document, message.table, message.result);
         if (payload) {
@@ -220,16 +342,22 @@ export class SqliteEditorProvider
     });
   }
 
-  /** The SQL box offered next to the table: the capability, the starting query and what the box runs on. */
-  private withQuery(data: MultiTableData): MultiTableData {
-    if (data.tables.length === 0) {
-      return data;
-    }
+  /**
+   * Final touches on a payload before it goes to the webview: remembers what is on screen (so a
+   * re-read can keep the table and report the row delta) and advertises what the host can do.
+   * `reloadAt` marks the payload as a re-read.
+   */
+  private publish(document: SqliteDocument, data: MultiTableData, reloadAt?: string): MultiTableData {
+    const reload = trackShown(document, data, reloadAt);
+    const hasTables = data.tables.length > 0;
     return {
       ...data,
-      capabilities: { query: true, erd: true },
-      querySuggestion: suggestSqliteQuery(data.selectedTable),
-      queryNote: SQLITE_QUERY_NOTE,
+      capabilities: { refresh: true, ...(hasTables && { query: true, erd: true }) },
+      ...(hasTables && {
+        querySuggestion: suggestSqliteQuery(data.selectedTable),
+        queryNote: SQLITE_QUERY_NOTE,
+      }),
+      ...reload,
     };
   }
 
@@ -237,39 +365,130 @@ export class SqliteEditorProvider
   private engineFor(document: SqliteDocument): SqliteQueryEngine {
     document.query ??= new SqliteQueryEngine({
       workerPath: path.join(this.context.extensionPath, 'dist', 'sqliteQueryWorker.js'),
-      loadBytes: async () => (await readSqliteBytes(document.uri)).bytes,
+      loadBytes: async () => {
+        const { bytes, consistent } = await readSqliteBytes(document.uri);
+        if (!consistent) {
+          throw new Error(`${BEING_WRITTEN} Run the query again in a moment.`);
+        }
+        return bytes;
+      },
     });
     return document.query;
   }
 
-  /** First load: reads the file, opens the database, stashes the handle, reads the first table. */
-  private async loadInitial(document: SqliteDocument): Promise<MultiTableParseOutcome> {
+  /**
+   * First load: reads the file, opens the database, stashes the handle, reads the first table.
+   * Public so an integration test can call it without a real webview.
+   */
+  public async loadInitial(document: SqliteDocument): Promise<MultiTableParseOutcome> {
+    const failed = (errors: ParseError[]): MultiTableParseOutcome => ({
+      success: false,
+      errors,
+      // A file caught half-written can be read again without reopening the tab.
+      capabilities: { refresh: true },
+    });
     try {
-      const { bytes, note } = await readSqliteBytes(document.uri, document.takePrefetched());
+      const { bytes, note, stamp } = await readSqliteBytes(document.uri, document.takePrefetched());
       if (bytes.byteLength === 0 && note === undefined) {
-        return {
-          success: true,
-          data: emptyMultiTableData(),
-          errors: [],
-        };
+        return { success: true, data: this.publish(document, emptyMultiTableData()), errors: [] };
       }
 
       const opened = await openSqliteDatabase(bytes, note);
       if ('error' in opened) {
-        return { success: false, errors: [opened.error] };
+        return failed([opened.error]);
+      }
+      if (document.isDisposed) {
+        // The tab was closed while the file was being read: nobody else would close this one.
+        opened.close();
+        return failed([{ type: 'IOError', code: 'Disposed', message: 'The editor was closed while the file was loading.' }]);
+      }
+      let read: MultiTableData;
+      try {
+        read = readSelectedTable(opened, listSqliteTables(opened), undefined, getMaxRowsSetting());
+      } catch (err) {
+        opened.close();
+        throw err;
       }
       document.handle = opened;
-
-      const tables = listSqliteTables(opened);
-      const data = this.withQuery(readSelectedTable(opened, tables, undefined, getMaxRowsSetting()));
+      document.loadedStamp = stamp;
+      const data = this.publish(document, read);
       return { success: true, data, errors: [] };
     } catch (err) {
-      const message = errorMessage(err);
-      return {
-        success: false,
-        errors: [{ type: 'IOError', code: 'ReadFailed', message }],
-      };
+      return failed([{ type: 'IOError', code: 'ReadFailed', message: errorMessage(err) }]);
+    } finally {
+      document.initialLoadDone = true;
     }
+  }
+
+  /**
+   * Re-reads the file into a fresh database and, if that works, swaps it in and returns the same
+   * table's new contents (`reload` set). A file that has not changed is not read (`unchanged`).
+   * On any failure the old database and what the webview shows stay, and a `success: false` outcome
+   * says why. `undefined` = nothing to do. Public so an integration test can call it.
+   */
+  public async handleReload(document: SqliteDocument): Promise<MultiTableParseOutcome | undefined> {
+    if (!document.handle && !document.initialLoadDone) {
+      return undefined;
+    }
+    const failed = (message: string, code = 'ReloadFailed'): MultiTableParseOutcome => ({
+      success: false,
+      errors: [{ type: 'SqliteError', code, message }],
+    });
+    const current = await databaseStamp(document.uri, '-wal');
+    if (document.handle && current !== undefined && current === document.loadedStamp) {
+      return { success: true, unchanged: true, data: emptyMultiTableData(), errors: [] };
+    }
+    try {
+      const { bytes, note, consistent, stamp } = await readSqliteBytes(document.uri);
+      if (!consistent) {
+        return failed(BEING_WRITTEN);
+      }
+      if (bytes.byteLength === 0 && note === undefined) {
+        return failed('The file is empty right now (it may still be being written).');
+      }
+      if (sniffFormat(bytes) === 'duckdb') {
+        return failed('The file is now a DuckDB database. Reopen it.', NOW_DUCKDB_CODE);
+      }
+      const opened = await openSqliteDatabase(bytes, note);
+      if ('error' in opened) {
+        return { success: false, errors: [opened.error] };
+      }
+      if (document.isDisposed) {
+        opened.close();
+        return undefined;
+      }
+      // Synchronous from the read of `selectedTable` to the swap, so no table pick lands in between.
+      let data: MultiTableData;
+      try {
+        const tables = listSqliteTables(opened);
+        data = readSelectedTable(opened, tables, document.selectedTable, getMaxRowsSetting());
+      } catch (err) {
+        opened.close();
+        throw err;
+      }
+      const old = document.handle;
+      document.handle = opened;
+      document.loadedStamp = stamp;
+      // Queued behind what runs now, so a re-read does not cancel a query.
+      void document.query?.invalidate();
+      old?.close();
+      return { success: true, data: this.publish(document, data, new Date().toISOString()), errors: [] };
+    } catch (err) {
+      return failed(errorMessage(err));
+    }
+  }
+
+  /**
+   * `handleReload`, tried again a moment later when it failed while the file was changing under it
+   * (see `DuckdbEditorProvider.reloadWithRetry`). Public so an integration test can call it.
+   */
+  public reloadWithRetry(document: SqliteDocument, signal?: AbortSignal): Promise<MultiTableParseOutcome | undefined> {
+    return retryWhileChanging(() => this.handleReload(document), {
+      failed: (outcome) => !outcome.success,
+      final: (outcome) => !outcome.success && outcome.errors.some((e) => e.code === NOW_DUCKDB_CODE),
+      stamp: () => databaseStamp(document.uri, '-wal'),
+      signal,
+    });
   }
 
   /**
@@ -297,7 +516,7 @@ export class SqliteEditorProvider
     void document.query?.dropResult().catch(() => undefined);
     try {
       const tables = listSqliteTables(document.handle);
-      const data = this.withQuery(readSelectedTable(document.handle, tables, table, getMaxRowsSetting()));
+      const data = this.publish(document, readSelectedTable(document.handle, tables, table, getMaxRowsSetting()));
       return { success: true, data, errors: [] };
     } catch (err) {
       const message = errorMessage(err);

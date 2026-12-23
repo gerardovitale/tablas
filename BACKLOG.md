@@ -5,7 +5,7 @@ Open follow-ups for Tablas that are not done yet. When an item ships, delete it 
 - **Priority:** P1 = blocks the first Marketplace release, or an advertised behavior is broken or can freeze the extension host; P2 = soon after release (scale, robustness, top features); P3 = cleanup and polish.
 - **Size:** S = under an hour, M = a few hours, L = a day or more.
 
-Current milestone: **0.4.0 is published** (2026-12-12; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3). `[Unreleased]` holds the SQL box for SQLite, the SQLite `-wal` fix and the multi-statement query fix.
+Current milestone: **0.4.0 is published** (2026-12-12; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3). `[Unreleased]` holds the ER diagram and the SQLite live refresh.
 
 ## Release order
 
@@ -80,10 +80,6 @@ Fine at the 150-table cap (dagre is fast there); dragging a box to tidy a layout
 
 ## Live refresh (DuckDB)
 
-### R-6 · A SQLite file does not refresh when its `-wal` changes, and a checkpoint between the two reads is not detected · P3 · S
-
-Since a SQLite file is opened with its `-wal` applied (`applySqliteWal`), the view is as of the open: there is no watcher or refresh button for SQLite (DuckDB has both), so a writer that keeps going is not followed, and a checkpoint that lands between the log's read and the file's read pairs a new file with an old log (applying a log again is harmless, so the log is read first; but a writer that checkpoints and then restarts the log with new salts between the two reads leaves an old log to be applied over a newer file, a mix of states). Acceptance: reuse `ReloadScheduler`/`ReloadRunner` for SQLite with a watcher on `<file>` and `<file>-wal`, and compare the file's stamp before and after the read like `handleReload` does.
-
 ### R-4 · `loadInitial` overwrites `document.handle` without closing the old one · P3 · S · pre-existing
 
 If VS Code re-resolves the same document with a new panel (not verified that it does, e.g. when a tab moves to another window), the earlier handle and its temp copy leak. Acceptance: close any existing handle before assigning in `loadInitial`.
@@ -141,9 +137,13 @@ Acceptance: decide whether a host request may bind a fragment to learn its colum
 
 Parquet, CSV and SQLite shipped (see CHANGELOG). Still open: XLSX (DuckDB's Excel reader needs a network `INSTALL`, which the box refuses on purpose). Decide whether the box is worth a second engine for workbooks (for example the sheet's rows loaded into a temp table of the in-memory DuckDB, with every cell as text and no type detection).
 
-### Q-21 · The SQLite SQL box sees the file as of its first query, and a cancel loses the results · P3 · M
+### Q-21 · A cancel loses the SQLite SQL box's results, and the file is held several times in memory · P3 · M
 
-The SQLite engine runs on its own copy of the database in a worker thread (CLAUDE.md, "SQL box for SQLite"): the bytes are read when the first request needs them and kept for respawns, so a file that changed since (or a `-wal` that grew) is not seen until the tab is reopened, and a Cancel or the 30 s limit ends the thread, which loses the open result (its stats and filters answer "no longer available"; the rows on screen stay). It also holds the file several times in memory while the box is in use (the viewer's handle, the engine's kept bytes for respawns, the copy sent to the worker and sql.js's own), which is a problem for a very large file. Acceptance: decide whether either matters. Options: re-read the file when its size/mtime changed before a run (`fileStamp`-style, as for DuckDB's reload; the SQLite viewer has no refresh yet, R-6), or keep the result's rows on the host so a respawn can restore them.
+The SQLite engine runs on its own copy of the database in a worker thread (CLAUDE.md, "SQL box for SQLite"). A Cancel or the 30 s limit ends the thread, which loses the open result (its stats and filters answer "no longer available"; the rows on screen stay). The file is also held several times in memory while the box is in use (the viewer's handle, the engine's kept bytes for respawns, the copy sent to the worker and sql.js's own), and for a moment twice over that during a refresh. Acceptance: decide whether either matters, for example by keeping the result's rows on the host so a respawn can restore them.
+
+### R-7 · DuckDB may not be refreshed while its writer keeps the file open, on macOS · P3 · S · not checked
+
+The VS Code watcher reports nothing on macOS for a SQLite file a writer holds open, so SQLite also polls the file's stamp (`poll` in `LiveRefresh`). DuckDB relies on the watcher alone. Acceptance: check with a long-running writer (DuckDB's UI, a notebook) whether commits are picked up before it closes; if not, give DuckDB the same poll.
 
 ### W-1 · The table picker hard-codes DuckDB's `main` schema in the webview · P3 · S
 

@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { applySqliteWal, isSqliteWalHeader, resolveSqliteWal } from '../../src/sqliteWal';
+import { applySqliteWal, isSqliteWalHeader, resolveSqliteWal, readSqliteSnapshot } from '../../src/sqliteWal';
 import { openSqliteDatabase, parseSqlite, type SqliteHandle } from '../../src/sqliteParser';
 
 // process.cwd(), not __dirname: works under ts-node and from out/ alike.
@@ -278,5 +278,44 @@ describe('isSqliteWalHeader', () => {
     assert.strictEqual(isSqliteWalHeader(fixture('wal.db')), false);
     assert.strictEqual(isSqliteWalHeader(new Uint8Array(0)), false);
     assert.strictEqual(isSqliteWalHeader(new Uint8Array([0x37, 0x7f])), false);
+  });
+});
+
+describe('readSqliteSnapshot', () => {
+  /** A source whose file and log stamps follow the lists given (two of each per attempt). */
+  function source(files: string[], logs: string[]) {
+    let reads = 0;
+    return {
+      reads: () => reads,
+      fileStamp: async () => files.shift(),
+      logStamp: async () => logs.shift(),
+      readLog: async () => ({ wal: new Uint8Array(40) }),
+      readFile: async () => new Uint8Array([++reads]),
+    };
+  }
+
+  it('takes a read during which the file did not change, whatever was appended to the log', async () => {
+    const files = source(['a', 'a'], ['1']);
+    assert.strictEqual((await readSqliteSnapshot(files, 3)).consistent, true);
+    assert.strictEqual(files.reads(), 1);
+  });
+
+  it('reads again when the file and the log both changed', async () => {
+    const files = source(['a', 'b', 'b', 'b'], ['1', '2', '2']);
+    const snapshot = await readSqliteSnapshot(files, 3);
+    assert.strictEqual(snapshot.consistent, true);
+    assert.deepStrictEqual([...snapshot.db], [2]);
+  });
+
+  it('accepts a changed file whose log was not touched (a checkpoint of it)', async () => {
+    const files = source(['a', 'b'], ['1', '1']);
+    assert.strictEqual((await readSqliteSnapshot(files, 3)).consistent, true);
+    assert.strictEqual(files.reads(), 1);
+  });
+
+  it('gives up after the last attempt and says the read is not consistent', async () => {
+    const files = source(['a', 'b', 'c', 'd'], ['1', '2', '3', '4']);
+    assert.strictEqual((await readSqliteSnapshot(files, 2)).consistent, false);
+    assert.strictEqual(files.reads(), 2);
   });
 });

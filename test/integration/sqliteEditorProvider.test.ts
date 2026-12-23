@@ -1,6 +1,8 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import * as path from 'path';
+import * as fs from 'fs';
+import * as os from 'os';
 import type { TablasApi } from '../../src/extension';
 import type { MultiTableParseOutcome } from '../../src/tableData';
 import { SqliteEditorProvider } from '../../src/sqliteEditorProvider';
@@ -390,7 +392,7 @@ describe('SqliteEditorProvider Integration', () => {
       const outcome = await openSqliteAndAwaitOutcome('multi-table.db');
       assert.ok(outcome.success);
       if (outcome.success) {
-        assert.deepStrictEqual(outcome.data.capabilities, { query: true, erd: true });
+        assert.deepStrictEqual(outcome.data.capabilities, { refresh: true, query: true, erd: true });
         assert.strictEqual(outcome.data.querySuggestion, `select * from ${outcome.data.selectedTable} limit 5`);
         assert.match(outcome.data.queryNote ?? '', /copy of the file/);
       }
@@ -400,7 +402,7 @@ describe('SqliteEditorProvider Integration', () => {
       const outcome = await openSqliteAndAwaitOutcome('no-tables.db');
       assert.ok(outcome.success);
       if (outcome.success) {
-        assert.strictEqual(outcome.data.capabilities, undefined);
+        assert.deepStrictEqual(outcome.data.capabilities, { refresh: true });
       }
     });
 
@@ -526,5 +528,136 @@ describe('SqliteEditorProvider Integration', () => {
       assert.match((await provider.handleRunQuery(document, run(1, 'select 1')))?.error ?? '', /not open/);
       assert.match((await provider.handleGetCatalog(document, { type: 'get-catalog', seq: 1 })).error ?? '', /not open/);
     });
+  });
+});
+
+describe('SqliteEditorProvider re-read (no webview involved)', () => {
+  let dir: string;
+  let file: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-sqlite-reload-'));
+    file = path.join(dir, 'app.db');
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const copy = (name: string, to = file) => fs.copyFileSync(path.join(fixturesDir, name), to);
+  const touch = () => fs.utimesSync(file, new Date(), new Date(Date.now() + 60_000));
+
+  async function open() {
+    const provider = new SqliteEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+    const document = provider.openCustomDocument(vscode.Uri.file(file));
+    const first = await provider.loadInitial(document);
+    return { provider, document, first };
+  }
+
+  const rowsOf = (outcome: MultiTableParseOutcome | undefined): number => {
+    assert.ok(outcome?.success && !outcome.unchanged, JSON.stringify(outcome));
+    return outcome.data.data.totalRowCount ?? outcome.data.data.rowCount;
+  };
+
+  it('does not read an unchanged file again', async () => {
+    copy('multi-table.db');
+    const { provider, document } = await open();
+    try {
+      const old = document.handle;
+      const outcome = await provider.handleReload(document);
+      assert.ok(outcome?.success && outcome.unchanged);
+      assert.strictEqual(document.handle, old);
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('follows changes that are only in the -wal, and their checkpoint', async () => {
+    copy('wal.db');
+    const { provider, document, first } = await open();
+    try {
+      copy('wal.db-wal', `${file}-wal`);
+      const logged = await provider.handleReload(document);
+      assert.ok(rowsOf(logged) > rowsOf(first), 'the log holds more rows');
+      if (logged?.success && first.success) {
+        assert.strictEqual(logged.data.reload?.previousRowCount, rowsOf(first));
+      }
+
+      const applied = resolveSqliteWal(fs.readFileSync(file), { wal: fs.readFileSync(`${file}-wal`) }).bytes;
+      fs.writeFileSync(file, applied);
+      fs.rmSync(`${file}-wal`);
+      assert.strictEqual(rowsOf(await provider.handleReload(document)), rowsOf(logged));
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('keeps the selected table', async () => {
+    copy('multi-table.db');
+    const { provider, document, first } = await open();
+    try {
+      assert.ok(first.success);
+      const other = first.success ? first.data.tables[1].name : '';
+      provider.handleSelectTable(document, other);
+      touch();
+      const outcome = await provider.handleReload(document);
+      assert.ok(outcome?.success && outcome.data.selectedTable === other);
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('keeps what is on screen when the new file cannot be opened', async () => {
+    copy('multi-table.db');
+    const { provider, document } = await open();
+    try {
+      const old = document.handle;
+      for (const content of ['', 'not a database, but long enough to be looked at']) {
+        fs.writeFileSync(file, content);
+        assert.strictEqual((await provider.handleReload(document))?.success, false);
+        assert.strictEqual(document.handle, old);
+      }
+      copy('duckdb-content.db');
+      const other = await provider.reloadWithRetry(document);
+      assert.ok(other && !other.success);
+      assert.match(other.errors[0].message, /Reopen/);
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('does not take rows from a file with a rollback journal in progress', async () => {
+    copy('multi-table.db');
+    const { provider, document } = await open();
+    try {
+      const old = document.handle;
+      fs.writeFileSync(`${file}-journal`, Buffer.from('d9d505f920a163d7', 'hex'));
+      touch();
+      assert.strictEqual((await provider.handleReload(document))?.success, false);
+      assert.strictEqual(document.handle, old);
+      fs.rmSync(`${file}-journal`);
+      assert.strictEqual((await provider.handleReload(document))?.success, true);
+    } finally {
+      document.dispose();
+    }
+  });
+
+  it('lets the SQL box see the new rows, and a query already running finish', async () => {
+    copy('wal.db');
+    const { provider, document, first } = await open();
+    try {
+      const table = first.success ? first.data.selectedTable : '';
+      const count = (seq: number) =>
+        provider.handleRunQuery(document, { type: 'run-query', seq, sql: `select count(*) from ${table}` });
+      const before = Number((await count(1))?.data?.rows[0][0]);
+
+      const running = count(2);
+      copy('wal.db-wal', `${file}-wal`);
+      assert.ok((await provider.handleReload(document))?.success);
+      assert.strictEqual(Number((await running)?.data?.rows[0][0]), before);
+      assert.ok(Number((await count(3))?.data?.rows[0][0]) > before);
+    } finally {
+      document.dispose();
+    }
   });
 });

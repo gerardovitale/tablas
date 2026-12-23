@@ -18,8 +18,8 @@ VS Code has no first-class way to *look at* structured data files. JetBrains edi
 | | |
 |---|---|
 | `tablas.maxRows` | Rows loaded per file, and the most a filter, sort, SQL query or table switch shows (default 5000). |
-| `tablas.autoRefresh` | Re-read a DuckDB file automatically when it changes on disk (default on). |
-| `Tablas: Refresh` | Re-read the open DuckDB file now (also the `↻` toolbar button). |
+| `tablas.autoRefresh` | Re-read a DuckDB or SQLite file automatically when it changes on disk (default on). A SQLite file over 256 MB only says it changed; use `↻`. |
+| `Tablas: Refresh` | Re-read the open DuckDB or SQLite file now (also the `↻` toolbar button). |
 | `Tablas: Preview dbt Model` | On a dbt model's `.sql` file: open the DuckDB file on the table it built. |
 
 ## Current status

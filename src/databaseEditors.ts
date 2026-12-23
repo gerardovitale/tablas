@@ -90,7 +90,7 @@ export function registerDatabaseEditors(context: vscode.ExtensionContext): {
   duckdb: DuckdbEditorProvider;
 } {
   const refreshables = new RefreshablePanels();
-  const sqlite = new SqliteEditorProvider(context);
+  const sqlite = new SqliteEditorProvider(context, refreshables);
   const duckdb = new DuckdbEditorProvider(context, refreshables);
   const options = CUSTOM_EDITOR_OPTIONS;
   const disposable = vscode.Disposable.from(

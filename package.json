@@ -167,7 +167,7 @@
         "tablas.autoRefresh": {
           "type": "boolean",
           "default": true,
-          "description": "Re-read a DuckDB file automatically when it changes on disk (for example after `dbt build`), keeping the selected table, filters, sort and scroll position."
+          "description": "Re-read a DuckDB or SQLite file automatically when it changes on disk (for example after `dbt build`), keeping the selected table, filters, sort and scroll position."
         },
         "tablas.maxRows": {
           "type": "number",

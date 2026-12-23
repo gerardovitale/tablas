@@ -142,6 +142,24 @@ describe('Database files open in the engine their header names', () => {
     assert.ok(outcome.success && outcome.data.reload);
   });
 
+  it('refreshes a SQLite tab with tablas.refresh', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-refresh-'));
+    try {
+      const file = path.join(dir, 'app.db');
+      fs.copyFileSync(path.join(process.cwd(), 'test', 'fixtures', 'simple.db'), file);
+      await awaitFirstPost(() =>
+        vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(file), 'tablas.sqliteViewer')
+      );
+      fs.utimesSync(file, new Date(), new Date(Date.now() + 60_000));
+      const { engine, outcome } = await awaitFirstPost(() => vscode.commands.executeCommand('tablas.refresh'));
+      assert.strictEqual(engine, 'sqlite');
+      assert.ok(outcome.success && outcome.data.reload, JSON.stringify(outcome));
+    } finally {
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refreshes a DuckDB .db tab with tablas.refresh', async () => {
     await openWith('duckdb-content.db', 'tablas.sqliteViewer');
     const { engine, outcome } = await awaitFirstPost(() => vscode.commands.executeCommand('tablas.refresh'));

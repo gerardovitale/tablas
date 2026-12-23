@@ -228,3 +228,43 @@ export function resolveSqliteWal(db: Uint8Array, log: SqliteLog = {}): { bytes: 
       : `Includes ${n} ${n === 1 ? 'page' : 'pages'} from ${name} that ${n === 1 ? 'is' : 'are'} not in the database file yet (not checkpointed)`;
   return { bytes: outcome.bytes, note };
 }
+
+/** How `readSqliteSnapshot` looks at a database and its log. */
+export interface SqliteFileSource {
+  /** Changes when the database file (not the log) does. */
+  fileStamp: () => Promise<string | undefined>;
+  readLog: () => Promise<SqliteLog>;
+  /** `log`: what `readLog` just returned. */
+  readFile: (log: SqliteLog) => Promise<Uint8Array>;
+  /** Changes when the log does; `undefined` = no log. */
+  logStamp: () => Promise<string | undefined>;
+}
+
+export interface SqliteSnapshot {
+  db: Uint8Array;
+  log: SqliteLog;
+  /** False when the file and the log may be of two different moments. */
+  consistent: boolean;
+}
+
+/**
+ * Reads the log and then the file, so a checkpoint in between is harmless, unless the writer also
+ * added to the log or restarted it: the older log would go over a newer file. So the read is tried
+ * again (up to `attempts` times) when the file changed meanwhile and the log did too.
+ */
+export async function readSqliteSnapshot(source: SqliteFileSource, attempts: number): Promise<SqliteSnapshot> {
+  for (let attempt = 1; ; attempt++) {
+    const before = await source.fileStamp();
+    const logBefore = await source.logStamp();
+    const log = await source.readLog();
+    const db = await source.readFile(log);
+    let consistent = (await source.fileStamp()) === before;
+    // A file that moved under an untouched log is that log being checkpointed into it: harmless.
+    if (!consistent && log.wal !== undefined && logBefore !== undefined) {
+      consistent = (await source.logStamp()) === logBefore;
+    }
+    if (consistent || attempt >= attempts) {
+      return { db, log, consistent };
+    }
+  }
+}

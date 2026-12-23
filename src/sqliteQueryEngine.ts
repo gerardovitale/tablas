@@ -79,6 +79,10 @@ export class SqliteQueryEngine {
   /** Statistics of the result kept under `seq`; `undefined` when it is gone or they could not be computed. */
   public resultStats(seq: number): Promise<TableStats | undefined> {
     return this.enqueue(async () => {
+      // No worker, no result: do not start one (and read the file) to say so.
+      if (!this.worker) {
+        return undefined;
+      }
       try {
         return (await this.call({ op: 'stats', result: seq })) as TableStats | undefined;
       } catch (err) {
@@ -98,6 +102,9 @@ export class SqliteQueryEngine {
     sort?: SortRequest
   ): Promise<FilterOutcome> {
     return this.enqueue(async () => {
+      if (!this.worker) {
+        return { failedReason: RESULT_GONE_REASON };
+      }
       try {
         return (await this.call({ op: 'filter', result: seq, specs: [...specs], maxRows, sort })) as FilterOutcome;
       } catch (err) {
@@ -140,6 +147,17 @@ export class SqliteQueryEngine {
   /** Resolves once every request queued so far has been answered (where a stale request is overtaken). */
   public settled(): Promise<void> {
     return this.enqueue(async () => undefined);
+  }
+
+  /**
+   * The file changed: once what is queued has been answered, ends the worker and forgets the bytes,
+   * so the next request reads them again. Results go with the worker.
+   */
+  public invalidate(): Promise<void> {
+    return this.enqueue(async () => {
+      this.endWorker(new EngineStopped('cancelled'));
+      this.bytes = undefined;
+    });
   }
 
   /** Ends the worker; later requests fail (or answer "gone"). */
