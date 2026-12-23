@@ -8,6 +8,7 @@ import {
   duckdbResultStats,
   duckdbTableFilter,
   duckdbTableStats,
+  forgetDuckdbStats,
   isRetryableReloadFailure,
   listDuckdbTables,
   openDuckdbDatabase,
@@ -37,38 +38,27 @@ import {
   routeQueryMessage,
   type RunQueryMessage,
 } from './queryMessage';
-import { catalogPayload } from './sqlCatalog';
-import { duckdbErdPayload } from './duckdbErd';
+import { catalogPayload, forgetDuckdbCatalog } from './sqlCatalog';
+import { duckdbErdPayload, forgetDuckdbErd } from './duckdbErd';
 import { erdDataMessage, isGetErdMessage, type ErdPayload, type GetErdMessage } from './erdMessage';
-import { emptyMultiTableData, errorMessage, type MultiTableData, type MultiTableParseOutcome } from './tableData';
-import { ReloadRunner, ReloadScheduler, retryReload } from './reloadScheduler';
+import { emptyMultiTableData, trackShown, errorMessage, type MultiTableData, type MultiTableParseOutcome } from './tableData';
+import { retryWhileChanging } from './reloadScheduler';
+import { databaseStamp, fileStamp, readLogFile } from './fileStamp';
+import { LiveRefresh, RefreshablePanels } from './liveRefresh';
 import { columnDescriptionsFor, findTableRef, type TableTarget } from './dbt';
 import { watchSqlTheme } from './sqlThemeHost';
 import { getDbtProjectRoots } from './dbtCommands';
 import { initWebview } from './webviewHtml';
-import { getAutoRefreshSetting, getMaxRowsSetting } from './config';
+import { getMaxRowsSetting } from './config';
 
 /** Quiet period after the last file event before a changed file is re-read. */
 const RELOAD_DEBOUNCE_MS = 750;
 /** How long a burst of events may wait for the writer's `.wal` to go away. */
 const RELOAD_MAX_WAIT_MS = 30_000;
 
-/** Context key: the files (as `Uri.toString()`) open in a DuckDB panel, whichever viewType opened them. */
-export const DUCKDB_RESOURCES_CONTEXT = 'tablas.duckdbResources';
-
 /** `workspaceState` key of the table last shown for a file. */
 function lastTableKey(uri: vscode.Uri): string {
   return `tablas.lastTable:${uri.toString()}`;
-}
-
-/** The file's size and modification time, to tell whether it changed between two looks; `undefined` if it cannot be looked at. */
-async function fileStamp(uri: vscode.Uri): Promise<string | undefined> {
-  try {
-    const stat = await vscode.workspace.fs.stat(uri);
-    return `${stat.size}:${stat.mtime}`;
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -84,16 +74,9 @@ export const walLimits = { maxBytes: 256 * 1024 * 1024 };
  * none (the usual case: DuckDB folds it into the file at every checkpoint and on
  * close), it is over `walLimits.maxBytes`, or it cannot be read.
  */
-async function readWal(uri: vscode.Uri): Promise<Uint8Array | undefined> {
-  const walUri = uri.with({ path: `${uri.path}.wal` });
-  try {
-    if ((await vscode.workspace.fs.stat(walUri)).size > walLimits.maxBytes) {
-      return undefined;
-    }
-    return await vscode.workspace.fs.readFile(walUri);
-  } catch {
-    return undefined;
-  }
+async function readWal(uri: vscode.Uri): Promise<{ wal?: Uint8Array; skipped?: true }> {
+  const { wal, skipped } = await readLogFile(uri, '.wal', walLimits.maxBytes);
+  return { wal, ...(skipped && { skipped: true as const }) };
 }
 
 /**
@@ -108,17 +91,22 @@ async function readWal(uri: vscode.Uri): Promise<Uint8Array | undefined> {
 async function readDatabase(
   uri: vscode.Uri,
   prefetched?: Uint8Array
-): Promise<{ bytes: Uint8Array; options: OpenDuckdbOptions }> {
-  const wal = await readWal(uri);
+): Promise<{ bytes: Uint8Array; options: OpenDuckdbOptions; walSkipped?: true }> {
+  const { wal, skipped } = await readWal(uri);
   const bytes = prefetched !== undefined && wal === undefined ? prefetched : await vscode.workspace.fs.readFile(uri);
   return {
     bytes,
+    walSkipped: skipped,
     options: {
       searchDir: uri.scheme === 'file' ? path.dirname(uri.fsPath) : undefined,
       fileName: path.posix.basename(uri.path),
       wal,
     },
   };
+}
+
+function reloadFailed(message: string): MultiTableParseOutcome {
+  return { success: false, errors: [{ type: 'DuckdbError', code: 'ReloadFailed', message }] };
 }
 
 /** How `revealTable` went: shown, or why not (see its doc). */
@@ -166,6 +154,11 @@ export class DuckdbDocument implements vscode.CustomDocument {
    * did not work, e.g. a warehouse opened while `dbt` was still creating it.
    */
   initialLoadDone = false;
+  /**
+   * `databaseStamp` of what `handle` was opened from, only when the file did not change while it was
+   * read. A re-read of a file that still has it is skipped; unset = read again.
+   */
+  loadedStamp?: string;
   /** The table last posted to the webview; a reload keeps showing it. */
   selectedTable?: string;
   /** Its (total) row count, to report how a reload moved it. */
@@ -186,9 +179,6 @@ export class DuckdbEditorProvider
   implements vscode.CustomReadonlyEditorProvider<DuckdbDocument>
 {
   public static readonly viewType = 'tablas.duckdbViewer';
-
-  /** Re-read triggers of the open panels, keyed by document URI (see `refreshActive`). */
-  private readonly refreshers = new Map<string, () => Promise<void>>();
 
   /** What the dbt "Preview Model" command can ask an open panel to do, keyed by document URI. */
   private readonly selectors = new Map<
@@ -244,43 +234,6 @@ export class DuckdbEditorProvider
     });
   }
 
-  /**
-   * `tablas.refresh`: re-reads a DuckDB file. From the editor title bar VS Code passes
-   * the file of that editor group; from the command palette there is none and the
-   * active tab's file is used. Either way only a file this provider shows refreshes,
-   * whatever viewType opened it (a DuckDB `.db` file opens through
-   * `tablas.sqliteViewer`, see `databaseEditors.ts`).
-   */
-  public async refreshActive(resource?: unknown): Promise<void> {
-    let uri = resource instanceof vscode.Uri ? resource : undefined;
-    if (!uri) {
-      const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-      uri = input instanceof vscode.TabInputCustom ? input.uri : undefined;
-    }
-    if (uri) {
-      await this.refreshers.get(uri.toString())?.();
-    }
-  }
-
-  /** The panels this provider shows and their files, for `DUCKDB_RESOURCES_CONTEXT`. */
-  private readonly panels = new Map<vscode.WebviewPanel, string>();
-
-  /**
-   * Sets `DUCKDB_RESOURCES_CONTEXT` to the files (`Uri.toString()`, what VS Code's
-   * `resource` context key holds) this provider shows. The refresh button's `when`
-   * uses `resource in tablas.duckdbResources` for a DuckDB file opened under another
-   * viewType: `activeCustomEditorId` names the viewType, not the engine. Both keys
-   * are per editor group in the title bar, so the button shows exactly on the groups
-   * showing such a file.
-   */
-  private updateResourcesContext(): void {
-    const resources = [...new Set(this.panels.values())];
-    void Promise.resolve(vscode.commands.executeCommand('setContext', DUCKDB_RESOURCES_CONTEXT, resources)).then(
-      undefined,
-      () => undefined
-    );
-  }
-
   private readonly _onDidPostDuckdbData = new vscode.EventEmitter<MultiTableParseOutcome>();
   /**
    * Fires whenever `duckdb-data` has been posted to a webview, with the
@@ -290,7 +243,10 @@ export class DuckdbEditorProvider
   public readonly onDidPostDuckdbData: vscode.Event<MultiTableParseOutcome> =
     this._onDidPostDuckdbData.event;
 
-  constructor(private readonly context: vscode.ExtensionContext) {}
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly refreshables = new RefreshablePanels()
+  ) {}
 
   dispose(): void {
     this._onDidPostDuckdbData.dispose();
@@ -331,10 +287,19 @@ export class DuckdbEditorProvider
       post({ type: 'duckdb-data', payload: outcome });
       this._onDidPostDuckdbData.fire(outcome);
     };
-    let initialLoading: Promise<MultiTableParseOutcome> | undefined;
-    // Re-reads the file and posts the result, one at a time (see `ReloadRunner`): a request
-    // that lands mid-reload runs once more afterwards and cuts the running one's retries short.
-    const reloader = new ReloadRunner<MultiTableParseOutcome>({
+    let initialLoading: Promise<unknown> | undefined;
+    const filePath = document.uri.fsPath;
+    const walPath = filePath + '.wal';
+    const live = new LiveRefresh({
+      uri: document.uri,
+      logSuffix: '.wal',
+      timings: { debounceMs: RELOAD_DEBOUNCE_MS, maxWaitMs: RELOAD_MAX_WAIT_MS },
+      isWriteInProgress: () =>
+        fs.promises.stat(walPath).then(
+          () => true,
+          () => false
+        ),
+      waitingState: 'building',
       ready: async () => {
         // A change that lands during the first load is not lost: it re-reads once that load has
         // been posted. Before the first load was attempted there is nothing to re-read.
@@ -343,21 +308,12 @@ export class DuckdbEditorProvider
         }
         return !panelDisposed && (document.handle !== undefined || document.initialLoadDone);
       },
-      reload: (signal) => this.reloadWithRetry(document, signal),
-      onStart: () => post({ type: 'reload-status', state: 'refreshing' }),
-      publish: (outcome) => {
-        if (outcome.success) {
-          postData(outcome);
-        } else {
-          // Keep what is on screen; just say why it is not up to date.
-          const reason = outcome.errors.map((e) => e.message).join('\n');
-          post({ type: 'reload-status', state: 'failed', message: reason });
-        }
-      },
+      reload: (signal, manual) => this.reloadWithRetry(document, signal, manual),
+      publish: postData,
+      post,
     });
-    const runReload = (): Promise<void> => reloader.run();
     const key = document.uri.toString();
-    this.refreshers.set(key, runReload);
+    const registration = this.refreshables.register(webviewPanel, document.uri, () => live.run());
 
     // The dbt "Preview Model" command: switch this panel to a table of the host's choosing.
     const selectTable = async (target: TableTarget): Promise<RevealOutcome> => {
@@ -410,56 +366,15 @@ export class DuckdbEditorProvider
     const selectorEntry = { reveal: () => webviewPanel.reveal(), select: selectTable };
     this.selectors.set(key, selectorEntry);
 
-    this.panels.set(webviewPanel, key);
-    this.updateResourcesContext();
-
-    let scheduler: ReloadScheduler | undefined;
-    let watcher: vscode.FileSystemWatcher | undefined;
-    if (document.uri.scheme === 'file') {
-      const filePath = document.uri.fsPath;
-      const walPath = filePath + '.wal';
-      scheduler = new ReloadScheduler({
-        debounceMs: RELOAD_DEBOUNCE_MS,
-        maxWaitMs: RELOAD_MAX_WAIT_MS,
-        isWriteInProgress: () =>
-          fs.promises.stat(walPath).then(
-            () => true,
-            () => false
-          ),
-        onWaiting: () => post({ type: 'reload-status', state: 'building' }),
-        reload: runReload,
-      });
-      // Non-recursive: the file and its `.wal` live in one folder, which may sit
-      // outside the workspace. Watches every file there and filters by exact path
-      // below: a pattern built from the file name would misfire for names holding
-      // glob characters (`sales[2024].duckdb`, `{prod}.duckdb`).
-      watcher = vscode.workspace.createFileSystemWatcher(
-        new vscode.RelativePattern(vscode.Uri.file(path.dirname(filePath)), '*')
-      );
-      const onFileEvent = (uri: vscode.Uri): void => {
-        if ((uri.fsPath === filePath || uri.fsPath === walPath) && getAutoRefreshSetting()) {
-          scheduler?.notify();
-        }
-      };
-      watcher.onDidChange(onFileEvent);
-      watcher.onDidCreate(onFileEvent);
-      watcher.onDidDelete(onFileEvent);
-    }
     // The SQL box colours its text with the active theme's syntax colours, which a webview
     // is not given: send them now, and again when the theme or its customizations change.
     const theme = watchSqlTheme(post);
     webviewPanel.onDidDispose(() => {
       panelDisposed = true;
-      this.panels.delete(webviewPanel);
-      this.updateResourcesContext();
-      reloader.dispose();
-      scheduler?.dispose();
-      watcher?.dispose();
+      registration.dispose();
+      live.dispose();
       theme.dispose();
-      if (this.refreshers.get(key) === runReload) {
-        this.refreshers.delete(key);
-      }
-      // Like `refreshers`: a newer panel for the same file may have registered before this one's dispose fires.
+      // Like the registration: a newer panel for the same file may have registered before this one's dispose fires.
       if (this.selectors.get(key) === selectorEntry) {
         this.selectors.delete(key);
       }
@@ -477,8 +392,10 @@ export class DuckdbEditorProvider
         }
         hasLoadedInitial = true;
         void theme.send();
-        initialLoading = this.loadInitial(document);
-        const outcome = await initialLoading;
+        const first = this.loadInitial(document);
+        // Without the outcome: `ready` would keep its rows alive as long as the panel.
+        initialLoading = first.then(() => undefined);
+        const outcome = await first;
         // `post`, not `webview.postMessage`: the panel may be gone by now, and an
         // unawaited async listener has nobody to catch the rejection.
         postData(outcome);
@@ -490,7 +407,7 @@ export class DuckdbEditorProvider
           postData(outcome);
         }
       } else if (message?.type === 'refresh') {
-        await runReload();
+        await live.run();
       } else if (isGetStatsMessage(message)) {
         const payload = await this.handleGetStats(document, message.table, message.result);
         if (payload) {
@@ -547,7 +464,10 @@ export class DuckdbEditorProvider
    */
   public async loadInitial(document: DuckdbDocument): Promise<MultiTableParseOutcome> {
     try {
-      const { bytes, options } = await readDatabase(document.uri, document.takePrefetched());
+      // Bytes the router read earlier are not the file as stamped now.
+      const prefetched = document.takePrefetched();
+      const stamp = prefetched === undefined ? await databaseStamp(document.uri, '.wal') : undefined;
+      const { bytes, options, walSkipped } = await readDatabase(document.uri, prefetched);
       if (bytes.byteLength === 0) {
         // Still advertises refresh: the file may be about to be written.
         const empty = emptyMultiTableData();
@@ -588,8 +508,11 @@ export class DuckdbEditorProvider
           errors: [{ type: 'IOError', code: 'Disposed', message: 'The editor was closed while the file was loading.' }],
         };
       }
+      // Without its WAL the view may lack changes, so a refresh must read again.
+      const loadedStamp = walSkipped || opened.walDropped ? undefined : await this.unchangedStamp(document, stamp);
       // Only now: a reload must not swap in while this first read is running.
       document.handle = opened;
+      document.loadedStamp = loadedStamp;
       if (revealedTable !== undefined && data.tableError === undefined && data.selectedTable === revealedTable) {
         // Like a pick in the picker: reopening the file later lands on the previewed model.
         this.rememberTable(document, revealedTable);
@@ -612,6 +535,55 @@ export class DuckdbEditorProvider
       document.initialLoadDone = true;
       // Whoever asked for a table and is still waiting: the file could not be opened.
       this.pendingReveals.get(document.uri.toString())?.settle('unavailable');
+    }
+  }
+
+  /** `stamp` (taken before a read) if the file still has it now that the read is done. */
+  private async unchangedStamp(document: DuckdbDocument, stamp: string | undefined): Promise<string | undefined> {
+    return stamp !== undefined && (await databaseStamp(document.uri, '.wal')) === stamp ? stamp : undefined;
+  }
+
+  /**
+   * The selected table read through `handle`, with its dbt descriptions. A table pick can land
+   * while this runs, so it is read again (up to 3 times) if `document.selectedTable` changed.
+   */
+  private async readShownTable(
+    document: DuckdbDocument,
+    handle: DuckdbHandle
+  ): Promise<{ data: MultiTableData; target: string | undefined }> {
+    const tables = await listDuckdbTables(handle);
+    // What is on screen, else (a first load that failed, so nothing is) what the
+    // user last looked at, like `loadInitial` would have opened.
+    const wanted = (): string | undefined => document.selectedTable ?? this.rememberedTable(document);
+    let attempts = 0;
+    let target: string | undefined;
+    let data: MultiTableData;
+    do {
+      target = wanted();
+      data = await readSelectedTable(handle, tables, target, getMaxRowsSetting());
+      // Inside the loop: this await takes real time (project and manifest files), and a pick
+      // that lands during it must send the loop round again, not be overwritten by `publish`.
+      data = await this.withColumnDescriptions(document, data);
+    } while (wanted() !== target && ++attempts < 3);
+    return { data, target };
+  }
+
+  /**
+   * A refresh the user asked for of a file that did not change: the open database is queried again
+   * (a view over outside files can have new rows), without reading or copying the file.
+   */
+  private async requery(document: DuckdbDocument, handle: DuckdbHandle): Promise<MultiTableParseOutcome> {
+    try {
+      await forgetDuckdbStats(handle);
+      forgetDuckdbCatalog(handle);
+      forgetDuckdbErd(handle);
+      const { data } = await this.readShownTable(document, handle);
+      if (data.tableError !== undefined) {
+        return reloadFailed(`Could not read "${data.selectedTable}": ${data.tableError}`);
+      }
+      return { success: true, data: this.publish(document, data, new Date().toISOString()), errors: [] };
+    } catch (err) {
+      return reloadFailed(errorMessage(err));
     }
   }
 
@@ -642,27 +614,22 @@ export class DuckdbEditorProvider
    * advertises what the host can do. `reloadAt` marks the payload as a re-read.
    */
   private publish(document: DuckdbDocument, data: MultiTableData, reloadAt?: string): MultiTableData {
-    const previousRowCount =
-      reloadAt !== undefined && document.selectedTable === data.selectedTable ? document.shownRowCount : undefined;
-    document.selectedTable = data.selectedTable === '' ? undefined : data.selectedTable;
-    document.shownRowCount =
-      data.tableError === undefined && data.selectedTable !== ''
-        ? (data.data.totalRowCount ?? data.data.rowCount)
-        : undefined;
+    const reload = trackShown(document, data, reloadAt);
     // Without a handle (an empty file so far) there is nothing to query yet.
     const handle = document.handle;
     return {
       ...data,
       capabilities: { refresh: true, query: handle !== undefined, erd: handle !== undefined },
       ...(handle !== undefined && data.selectedTable !== '' && { querySuggestion: suggestQuery(handle, data.selectedTable) }),
-      ...(reloadAt !== undefined && {
-        reload: { at: reloadAt, ...(previousRowCount !== undefined && { previousRowCount }) },
-      }),
+      ...reload,
     };
   }
 
   /**
-   * Re-reads the file into a fresh database handle and, if that works, swaps it
+   * A file that has not changed since it was loaded is not read again: with `manual` (the user
+   * asked) the open database is queried again, otherwise the answer is `unchanged`.
+   *
+   * Else re-reads the file into a fresh database handle and, if that works, swaps it
    * in and returns the same table's new contents (`reload` set). On any failure
    * -- the file is unreadable, empty or corrupt, or the shown table cannot be
    * read from it (e.g. a view whose source files are missing mid-build) -- the
@@ -680,25 +647,34 @@ export class DuckdbEditorProvider
    * and the reload never holds a lock on the source file (it works on a copy), so
    * a running `dbt build` is never blocked.
    */
-  public async handleReload(document: DuckdbDocument): Promise<MultiTableParseOutcome | undefined> {
+  public async handleReload(
+    document: DuckdbDocument,
+    { manual = true }: { manual?: boolean } = {}
+  ): Promise<MultiTableParseOutcome | undefined> {
     if (!document.handle && !document.initialLoadDone) {
       return undefined;
     }
     const old = document.handle;
-    const failed = (code: string, message: string): MultiTableParseOutcome => ({
-      success: false,
-      errors: [{ type: 'DuckdbError', code, message }],
-    });
     let opened: DuckdbHandle;
     let data: MultiTableData;
     // Set when the WAL could not be replayed although the file did not change while it was read.
     let walDropped = false;
     let target: string | undefined;
+    let walSkipped: true | undefined;
+    const stamp = await databaseStamp(document.uri, '.wal');
+    if (old && stamp !== undefined && stamp === document.loadedStamp) {
+      if (!manual) {
+        return { success: true, unchanged: true, data: emptyMultiTableData(), errors: [] };
+      }
+      return this.requery(document, old);
+    }
     try {
       const stampBefore = await fileStamp(document.uri);
-      const { bytes, options } = await readDatabase(document.uri);
+      const read = await readDatabase(document.uri);
+      const { bytes, options } = read;
+      walSkipped = read.walSkipped;
       if (bytes.byteLength === 0) {
-        return failed('ReloadFailed', 'The file is empty right now (it may still be being written).');
+        return reloadFailed('The file is empty right now (it may still be being written).');
       }
       const result = await openDuckdbDatabase(bytes, options);
       if ('error' in result) {
@@ -711,7 +687,7 @@ export class DuckdbEditorProvider
           // what is on screen (a table only in the WAL, so the view would fall back to another);
           // the file changed meanwhile, so `reloadWithRetry` reads it again.
           result.close();
-          return failed('ReloadFailed', 'The file changed while it was being read.');
+          return reloadFailed('The file changed while it was being read.');
         }
         // The file did not change: the WAL itself cannot be replayed (it would fail every time),
         // so accept the last checkpoint, as the first load does, unless that loses the table on
@@ -720,39 +696,32 @@ export class DuckdbEditorProvider
       }
       opened = result;
       try {
-        const tables = await listDuckdbTables(opened);
-        // What is on screen, else (a first load that failed, so nothing is) what the
-        // user last looked at, like `loadInitial` would have opened.
-        const wanted = (): string | undefined => document.selectedTable ?? this.rememberedTable(document);
-        let attempts = 0;
-        do {
-          target = wanted();
-          data = await readSelectedTable(opened, tables, target, getMaxRowsSetting());
-          // Inside the loop: this await takes real time (project and manifest files), and a pick
-          // that lands during it must send the loop round again, not be overwritten by `publish`.
-          data = await this.withColumnDescriptions(document, data);
-        } while (wanted() !== target && ++attempts < 3);
+        ({ data, target } = await this.readShownTable(document, opened));
       } catch (err) {
         opened.close();
         throw err;
       }
     } catch (err) {
-      return failed('ReloadFailed', errorMessage(err));
+      return reloadFailed(errorMessage(err));
     }
 
+    // Before the checks and the swap: from the swap to `publish` nothing may be awaited, or a
+    // table pick could land in between and be overwritten.
+    const loadedStamp = walSkipped || walDropped ? undefined : await this.unchangedStamp(document, stamp);
     if (document.isDisposed) {
       opened.close();
       return undefined;
     }
     if (data.tableError !== undefined) {
       opened.close();
-      return failed('ReloadFailed', `Could not read "${data.selectedTable}": ${data.tableError}`);
+      return reloadFailed(`Could not read "${data.selectedTable}": ${data.tableError}`);
     }
     if (walDropped && target !== undefined && data.selectedTable !== target) {
       opened.close();
-      return failed('ReloadFailed', `"${target}" is only in the file's .wal, which could not be read.`);
+      return reloadFailed(`"${target}" is only in the file's .wal, which could not be read.`);
     }
     document.handle = opened;
+    document.loadedStamp = loadedStamp;
     // Let queries already queued on the old handle finish before closing it.
     if (old) {
       void runExclusive(old, async () => undefined).then(() => old.close());
@@ -768,26 +737,17 @@ export class DuckdbEditorProvider
    * from a newer DuckDB. An aborted `signal` (a newer refresh is waiting, or the panel closed)
    * gives up quietly and ends a wait at once. Public so an integration test can call it.
    */
-  public reloadWithRetry(document: DuckdbDocument, signal?: AbortSignal): Promise<MultiTableParseOutcome | undefined> {
-    let before: string | undefined;
-    return retryReload(
-      async () => {
-        before = await fileStamp(document.uri);
-        return this.handleReload(document);
-      },
-      {
-        failed: (outcome) => !outcome.success,
-        retryable: async (outcome) => {
-          if (!isRetryableReloadFailure(outcome)) {
-            return false;
-          }
-          const after = await fileStamp(document.uri);
-          // Not known (the file is missing, or cannot be looked at): a retry fails cheaply if it still is.
-          return before === undefined || after === undefined || after !== before;
-        },
-        signal,
-      }
-    );
+  public reloadWithRetry(
+    document: DuckdbDocument,
+    signal?: AbortSignal,
+    manual = true
+  ): Promise<MultiTableParseOutcome | undefined> {
+    return retryWhileChanging(() => this.handleReload(document, { manual }), {
+      failed: (outcome) => !outcome.success,
+      final: (outcome) => !isRetryableReloadFailure(outcome),
+      stamp: () => fileStamp(document.uri),
+      signal,
+    });
   }
 
   /**

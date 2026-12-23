@@ -119,6 +119,11 @@ async function buildModel(handle: DuckdbHandle): Promise<ErdModel> {
   });
 }
 
+/** Drops the kept model of `handle`: a view's columns follow the outside files it reads. */
+export function forgetDuckdbErd(handle: DuckdbHandle): void {
+  models.delete(handle);
+}
+
 /** The answer to a `get-erd` request: the diagram, or the error text (never a stack). */
 export async function duckdbErdPayload(message: GetErdMessage, handle: DuckdbHandle | undefined): Promise<ErdPayload> {
   if (!handle) {

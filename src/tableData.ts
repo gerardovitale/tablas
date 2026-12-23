@@ -235,7 +235,8 @@ export interface SourceCapabilities {
  * could not be opened yet (a build still writing it) can be refreshed from the error page.
  */
 export type MultiTableParseOutcome =
-  | { success: true; data: MultiTableData; errors: ParseError[] }
+  /** `unchanged`: a re-read found nothing new, so `data` is empty and must not be shown. */
+  | { success: true; data: MultiTableData; errors: ParseError[]; unchanged?: true }
   | { success: false; errors: ParseError[]; capabilities?: SourceCapabilities };
 
 /**
@@ -263,4 +264,25 @@ export function clampMaxRows(maxRows: number | undefined): number | undefined {
  */
 export function bigIntToSafeNumber(value: bigint): number {
   return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : Number.MAX_SAFE_INTEGER;
+}
+
+/** What a document remembers of the table its webview shows. */
+export interface ShownTable {
+  selectedTable?: string;
+  /** Its (total) row count, to report how a re-read moved it. */
+  shownRowCount?: number;
+}
+
+/** Records `data` as shown; for a re-read (`reloadAt`) returns its `reload` field, with the old row count of the same table. */
+export function trackShown(shown: ShownTable, data: MultiTableData, reloadAt?: string): Pick<MultiTableData, 'reload'> {
+  const previousRowCount =
+    reloadAt !== undefined && shown.selectedTable === data.selectedTable ? shown.shownRowCount : undefined;
+  shown.selectedTable = data.selectedTable === '' ? undefined : data.selectedTable;
+  shown.shownRowCount =
+    data.tableError === undefined && data.selectedTable !== ''
+      ? (data.data.totalRowCount ?? data.data.rowCount)
+      : undefined;
+  return reloadAt === undefined
+    ? {}
+    : { reload: { at: reloadAt, ...(previousRowCount !== undefined && { previousRowCount }) } };
 }

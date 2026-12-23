@@ -80,10 +80,6 @@ Fine at the 150-table cap (dagre is fast there); dragging a box to tidy a layout
 
 ## Live refresh (DuckDB)
 
-### R-2 · Every refresh re-reads the whole file, even when it did not change · P3 · S
-
-A `.wal`-only event, the 30 s cap, or the manual button re-reads and re-copies the full database (multi-GB warehouses cost a multi-GB read, a synchronous temp write and two temp copies at once), and the re-render closes an open stats card or picker. A failed refresh is retried (1 s, 3 s; `reloadWithRetry`) only when the file changed while it was read, so an unchanged broken file is read once. Acceptance: skip the swap and the re-render when size and mtime of the main file match the last load; consider a size guard for auto-refresh.
-
 ### R-6 · A SQLite file does not refresh when its `-wal` changes, and a checkpoint between the two reads is not detected · P3 · S
 
 Since a SQLite file is opened with its `-wal` applied (`applySqliteWal`), the view is as of the open: there is no watcher or refresh button for SQLite (DuckDB has both), so a writer that keeps going is not followed, and a checkpoint that lands between the log's read and the file's read pairs a new file with an old log (applying a log again is harmless, so the log is read first; but a writer that checkpoints and then restarts the log with new salts between the two reads leaves an old log to be applied over a newer file, a mix of states). Acceptance: reuse `ReloadScheduler`/`ReloadRunner` for SQLite with a watcher on `<file>` and `<file>-wal`, and compare the file's stamp before and after the read like `handleReload` does.
@@ -96,7 +92,7 @@ If VS Code re-resolves the same document with a new panel (not verified that it 
 
 ### Q-9 · A reload while a result is on screen still reads and posts the hidden table · P3 · M
 
-The host does `COUNT(*)`, a `maxRows` read and the dbt descriptions for the selected table on every reload even while the webview shows a query result in its place (the table is kept in `query.drawTable` only so `✕` can redraw it). Skipping it needs the host to know a result is showing (`currentResultSeq(old handle)`), to post the payload with `data` empty and a `deferred` flag, and the webview to `select-table` for the table when `✕` is clicked (restoring `savedTableState` on that reply). Measure first: it is small next to re-copying the file (R-2).
+The host does `COUNT(*)`, a `maxRows` read and the dbt descriptions for the selected table on every reload even while the webview shows a query result in its place (the table is kept in `query.drawTable` only so `✕` can redraw it). Skipping it needs the host to know a result is showing (`currentResultSeq(old handle)`), to post the payload with `data` empty and a `deferred` flag, and the webview to `select-table` for the table when `✕` is clicked (restoring `savedTableState` on that reply). Measure first: it is small next to re-copying a changed file.
 
 ### Q-2 · No way to export or reuse a query result · P3 · M
 
@@ -166,10 +162,6 @@ Python models (`.py`) and seeds (`.csv`) have manifest nodes too. Extend the men
 ### D-3 · The DuckDB file is found by name, not from `profiles.yml` · P3 · M
 
 dbt-duckdb's `path:` lives in `profiles.yml` (often outside the project) and can be relative to where dbt ran. Today the manifest's `database` (the catalog name, equal to the file name for the default setup) and a quick pick decide. Acceptance: read `profiles.yml` (`~/.dbt` or `DBT_PROFILES_DIR`) for the active profile and target to find the file directly; keep the current search as the fallback.
-
-### D-10 · A dbt-duckdb warehouse named `.db` is not found · P3 · S
-
-Preview dbt Model looks for `**/<database>.{duckdb,ddb}`. A profile with `path: dev.db` opens as DuckDB now (the editors sniff the header) but the command does not find it. Acceptance: also look for `<database>.db` and keep only files whose header is DuckDB (`sniffFormat`), so a SQLite `dev.db` is never offered.
 
 ### D-4 · Preview from the table back to the model · P3 · S
 

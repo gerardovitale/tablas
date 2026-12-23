@@ -15,8 +15,10 @@
 export interface ReloadSchedulerOptions {
   /** Quiet period after the last event before the file is looked at. */
   debounceMs: number;
-  /** Longest a burst may keep waiting for the write to finish. */
+  /** Longest a burst may keep waiting for the write to finish (or for a quiet period). */
   maxWaitMs: number;
+  /** Shortest gap between the end of one reload and the start of the next; 0 (none) by default. */
+  minIntervalMs?: number;
   /** True while the writer has not finished (e.g. the `.wal` file exists). */
   isWriteInProgress: () => Promise<boolean>;
   /** Re-reads the file. Never called after `dispose()`. */
@@ -33,6 +35,8 @@ export class ReloadScheduler {
   private timer: unknown;
   private firstEventAt: number | undefined;
   private disposed = false;
+  private reloadedAt: number | undefined;
+  private reloading = false;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private readonly now: () => number;
@@ -51,7 +55,10 @@ export class ReloadScheduler {
     if (this.firstEventAt === undefined) {
       this.firstEventAt = this.now();
     }
-    this.arm();
+    // While a reload runs, the burst is picked up when it ends (see `tick`).
+    if (!this.reloading) {
+      this.arm();
+    }
   }
 
   dispose(): void {
@@ -62,11 +69,22 @@ export class ReloadScheduler {
     }
   }
 
+  /**
+   * The quiet period, cut short so that a writer that never pauses cannot postpone the reload past
+   * `maxWaitMs`, and stretched so that reloads stay `minIntervalMs` apart.
+   */
   private arm(): void {
     if (this.timer !== undefined) {
       this.clearTimer(this.timer);
     }
-    this.timer = this.setTimer(() => void this.tick(), this.options.debounceMs);
+    const now = this.now();
+    let delay = this.options.debounceMs;
+    const left = (this.firstEventAt ?? now) + this.options.maxWaitMs - now;
+    delay = Math.min(delay, Math.max(left, 0));
+    if (this.reloadedAt !== undefined) {
+      delay = Math.max(delay, this.reloadedAt + (this.options.minIntervalMs ?? 0) - now);
+    }
+    this.timer = this.setTimer(() => void this.tick(), delay);
   }
 
   private async tick(): Promise<void> {
@@ -87,7 +105,17 @@ export class ReloadScheduler {
       return;
     }
     this.firstEventAt = undefined;
-    await this.options.reload();
+    this.reloading = true;
+    try {
+      await this.options.reload();
+    } finally {
+      this.reloading = false;
+      this.reloadedAt = this.now();
+      // Events that arrived while it ran.
+      if (this.firstEventAt !== undefined && !this.disposed) {
+        this.arm();
+      }
+    }
   }
 }
 
@@ -160,15 +188,55 @@ export async function retryReload<T>(
   return outcome;
 }
 
+export interface RetryWhileChangingOptions<T> {
+  failed: (outcome: T) => boolean;
+  /** True for a failure that reading again cannot fix. */
+  final: (outcome: T) => boolean;
+  /** Changes when the file does; `undefined` = cannot tell. */
+  stamp: () => Promise<string | undefined>;
+  signal?: AbortSignal;
+}
+
+/**
+ * `retryReload` for re-reading a file: a failure is tried again only if the file changed while it
+ * was read (or that cannot be told: a retry then fails cheaply if it still is so).
+ */
+export function retryWhileChanging<T>(
+  attempt: () => Promise<T | undefined>,
+  { failed, final, stamp, signal }: RetryWhileChangingOptions<T>
+): Promise<T | undefined> {
+  let before: string | undefined;
+  return retryReload(
+    async () => {
+      before = await stamp();
+      return attempt();
+    },
+    {
+      failed,
+      retryable: async (outcome) => {
+        if (final(outcome)) {
+          return false;
+        }
+        const after = await stamp();
+        return before === undefined || after === undefined || after !== before;
+      },
+      signal,
+    }
+  );
+}
+
 export interface ReloadRunnerOptions<T> {
   /** Awaited before a request is taken: false = there is nothing to re-read (yet). */
   ready: () => Promise<boolean>;
-  /** One re-read, retries included. `signal` is aborted when a newer request queues or the runner is disposed. */
-  reload: (signal: AbortSignal) => Promise<T | undefined>;
+  /**
+   * One re-read, retries included. `signal` is aborted when a newer request queues or the runner is
+   * disposed. `manual`: the user asked for it (and has not been answered yet).
+   */
+  reload: (signal: AbortSignal, manual: boolean) => Promise<T | undefined>;
   /** A re-read starts (e.g. say "Refreshing…"). */
   onStart: () => void;
   /** Shows what a re-read produced; not called for `undefined` (nothing to show). */
-  publish: (outcome: T) => void;
+  publish: (outcome: T, manual: boolean) => void;
 }
 
 /**
@@ -182,11 +250,16 @@ export class ReloadRunner<T> {
   private queued = false;
   private disposed = false;
   private current: AbortController | undefined;
+  /** A user's request that nothing published has answered yet: an automatic one must not downgrade it. */
+  private manual = false;
 
   constructor(private readonly options: ReloadRunnerOptions<T>) {}
 
   /** A re-read is wanted: runs it now, or once more after the one running. */
-  async run(): Promise<void> {
+  async run(request: { manual?: boolean } = {}): Promise<void> {
+    if (request.manual) {
+      this.manual = true;
+    }
     if (this.disposed || !(await this.options.ready()) || this.disposed) {
       return;
     }
@@ -202,12 +275,17 @@ export class ReloadRunner<T> {
         const controller = new AbortController();
         this.current = controller;
         this.options.onStart();
-        const outcome = await this.options.reload(controller.signal);
+        const manual = this.manual;
+        const outcome = await this.options.reload(controller.signal, manual);
         if (this.disposed) {
           break;
         }
         if (outcome !== undefined) {
-          this.options.publish(outcome);
+          // A request that arrived meanwhile keeps its flag for the run it queued.
+          if (manual && !this.queued) {
+            this.manual = false;
+          }
+          this.options.publish(outcome, manual);
         }
       } while (this.queued && !this.disposed);
     } finally {

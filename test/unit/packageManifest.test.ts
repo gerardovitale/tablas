@@ -34,7 +34,7 @@ describe('package.json', () => {
     assert.ok((restricted as string[]).includes('tablas.maxRows'), 'a workspace must not be able to set tablas.maxRows');
   });
 
-  it('offers refresh only on files a DuckDB panel shows (a SQLite file named .duckdb has nothing to refresh)', () => {
+  it('offers refresh only on files an open panel can re-read', () => {
     const entries = Object.values(manifest.contributes.menus)
       .flat()
       .filter((entry) => entry.command === 'tablas.refresh');
@@ -42,7 +42,7 @@ describe('package.json', () => {
     for (const { when } of entries) {
       assert.ok(when, 'tablas.refresh needs a when clause');
       for (const branch of when.split('||')) {
-        assert.match(branch, /resource in tablas\.duckdbResources/, `branch without the resource check: ${branch}`);
+        assert.match(branch, /resource in tablas\.refreshableResources/, `branch without the resource check: ${branch}`);
       }
     }
   });

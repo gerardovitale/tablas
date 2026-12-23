@@ -660,6 +660,24 @@ describe('webview main.js rendering', () => {
       assert.match(status(dom)?.textContent ?? '', /3 rows, count unchanged$/);
     });
 
+    it('reports a writer being waited for, an unchanged file and a change left unread, without redrawing', () => {
+      const { dom } = loadWebview();
+      sendDuckdbData(dom, payload(threeRows));
+      const row = dom.window.document.querySelector('#csv-table tbody tr');
+      sendStatus(dom, { state: 'writing' });
+      assert.match(status(dom)?.textContent ?? '', /^The file is being written/);
+      sendStatus(dom, { state: 'unchanged' });
+      assert.match(status(dom)?.textContent ?? '', /^No changes · checked /);
+      sendStatus(dom, { state: 'stale' });
+      assert.match(status(dom)?.textContent ?? '', /press ↻ to refresh/);
+      assert.ok(!status(dom)?.classList.contains('error'));
+      assert.strictEqual(dom.window.document.querySelector('#csv-table tbody tr'), row, 'the grid is left alone');
+      const before = status(dom)?.textContent;
+      sendStatus(dom, { state: 'refreshing' });
+      sendStatus(dom, { state: 'idle' });
+      assert.strictEqual(status(dom)?.textContent, before);
+    });
+
     it('reports refresh progress and failure from reload-status', () => {
       const { dom } = loadWebview();
       sendDuckdbData(dom, payload(threeRows));

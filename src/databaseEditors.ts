@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { DuckdbDocument, DuckdbEditorProvider } from './duckdbEditorProvider';
 import { SqliteDocument, SqliteEditorProvider } from './sqliteEditorProvider';
+import { RefreshablePanels } from './liveRefresh';
 import { isSqliteWalHeader, sqliteWalLimits } from './sqliteWal';
 import { databaseEngineFor, readFileHeadAt, sniffFormat, SNIFF_BYTES, type DatabaseEngine } from './formatSniff';
 import { CUSTOM_EDITOR_OPTIONS } from './webviewHtml';
@@ -88,8 +89,9 @@ export function registerDatabaseEditors(context: vscode.ExtensionContext): {
   sqlite: SqliteEditorProvider;
   duckdb: DuckdbEditorProvider;
 } {
+  const refreshables = new RefreshablePanels();
   const sqlite = new SqliteEditorProvider(context);
-  const duckdb = new DuckdbEditorProvider(context);
+  const duckdb = new DuckdbEditorProvider(context, refreshables);
   const options = CUSTOM_EDITOR_OPTIONS;
   const disposable = vscode.Disposable.from(
     vscode.window.registerCustomEditorProvider(
@@ -102,7 +104,7 @@ export function registerDatabaseEditors(context: vscode.ExtensionContext): {
       new DatabaseEditorRouter('duckdb', sqlite, duckdb),
       options
     ),
-    vscode.commands.registerCommand('tablas.refresh', (resource?: unknown) => duckdb.refreshActive(resource)),
+    vscode.commands.registerCommand('tablas.refresh', (resource?: unknown) => refreshables.refreshActive(resource)),
     sqlite,
     duckdb
   );

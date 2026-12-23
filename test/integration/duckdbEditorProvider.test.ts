@@ -593,8 +593,11 @@ describe('DuckdbEditorProvider Integration', () => {
       const { provider, document } = await open('multi-table.duckdb');
       try {
         await provider.handleRunQuery(document, { type: 'run-query', seq: 5, sql: 'SELECT id FROM customers' });
+        const old = document.handle;
+        document.loadedStamp = undefined; // as for a file that changed
         const reloaded = await provider.handleReload(document);
         assert.strictEqual(reloaded?.success, true);
+        assert.notStrictEqual(document.handle, old);
         const gone = await provider.handleFilter(document, {
           type: 'filter',
           seq: 1,
@@ -951,6 +954,56 @@ describe('DuckdbEditorProvider Integration', () => {
       }
       assert.ok(condition(), what);
     }
+
+    it('does not read an unchanged file again when asked automatically', async () => {
+      copyFixture('multi-table.duckdb');
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const document = provider.openCustomDocument(vscode.Uri.file(target));
+      try {
+        await provider.loadInitial(document);
+        const old = document.handle;
+        const outcome = await provider.handleReload(document, { manual: false });
+        assert.ok(outcome?.success && outcome.unchanged);
+        assert.strictEqual(document.handle, old);
+
+        fs.utimesSync(target, new Date(), new Date(Date.now() + 60_000));
+        const changed = await provider.handleReload(document, { manual: false });
+        assert.ok(changed?.success && !changed.unchanged && changed.data.reload);
+        assert.notStrictEqual(document.handle, old);
+      } finally {
+        document.dispose();
+      }
+    });
+
+    it('queries an unchanged file again when the user asks, so a view over outside files is current', async () => {
+      const csv = path.join(workDir, 'outside.csv');
+      fs.writeFileSync(csv, 'n\n1\n2\n');
+      const instance = await DuckDBInstance.create(target);
+      const connection = await instance.connect();
+      await connection.run(`CREATE VIEW v AS SELECT * FROM read_csv('${csv.replace(/'/g, "''")}')`);
+      connection.closeSync();
+      instance.closeSync();
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const document = provider.openCustomDocument(vscode.Uri.file(target));
+      try {
+        await provider.loadInitial(document);
+        const old = document.handle;
+        const before = await provider.handleGetStats(document, 'v');
+        assert.strictEqual(before?.stats?.columns[0].max, '2');
+
+        fs.writeFileSync(csv, 'n\n1\n2\n9\n');
+        const outcome = await provider.handleReload(document);
+        assert.ok(outcome?.success && outcome.data.reload, JSON.stringify(outcome));
+        if (outcome?.success) {
+          assert.strictEqual(outcome.data.data.rowCount, 3);
+          assert.strictEqual(outcome.data.reload?.previousRowCount, 2);
+        }
+        assert.strictEqual(document.handle, old, 'the file was not opened again');
+        assert.strictEqual((await provider.handleGetStats(document, 'v'))?.stats?.columns[0].max, '9');
+      } finally {
+        document.dispose();
+      }
+    });
 
     it('keeps the selected table, swaps the handle and closes the old one', async () => {
       copyFixture('multi-table.duckdb');

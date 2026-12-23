@@ -2,14 +2,15 @@ import * as assert from 'assert';
 import { ReloadRunner, ReloadScheduler, reloadRetry, retryReload } from '../../src/reloadScheduler';
 
 /** A manual clock: timers fire only when the test advances time. */
-function makeHarness(options: { busy?: () => boolean } = {}) {
+function makeHarness(options: { busy?: () => boolean; maxWaitMs?: number; minIntervalMs?: number } = {}) {
   let now = 0;
   let nextId = 1;
   const timers = new Map<number, { at: number; fn: () => void }>();
   const log: string[] = [];
   const scheduler = new ReloadScheduler({
     debounceMs: 750,
-    maxWaitMs: 30_000,
+    maxWaitMs: options.maxWaitMs ?? 30_000,
+    minIntervalMs: options.minIntervalMs,
     isWriteInProgress: async () => options.busy?.() ?? false,
     reload: async () => {
       log.push('reload');
@@ -101,6 +102,37 @@ describe('ReloadScheduler', () => {
     scheduler.notify();
     await advance(750);
     assert.deepStrictEqual(log, ['reload', 'waiting']);
+  });
+
+  it('reloads by maxWaitMs under a writer that never pauses', async () => {
+    const { scheduler, log, advance } = makeHarness({ maxWaitMs: 5_000 });
+    for (let elapsed = 0; elapsed < 5_000; elapsed += 500) {
+      scheduler.notify();
+      await advance(500);
+    }
+    assert.deepStrictEqual(log, ['reload']);
+  });
+
+  it('still reloads when events go on past the deadline inside the minimum interval', async () => {
+    const { scheduler, log, advance } = makeHarness({ maxWaitMs: 2_000, minIntervalMs: 5_000 });
+    scheduler.notify();
+    await advance(750);
+    for (let elapsed = 0; elapsed < 10_000; elapsed += 500) {
+      scheduler.notify();
+      await advance(500);
+    }
+    assert.ok(log.length >= 2, String(log));
+  });
+
+  it('keeps reloads minIntervalMs apart', async () => {
+    const { scheduler, log, advance } = makeHarness({ minIntervalMs: 5_000 });
+    scheduler.notify();
+    await advance(750);
+    scheduler.notify();
+    await advance(4_999);
+    assert.deepStrictEqual(log, ['reload']);
+    await advance(1);
+    assert.deepStrictEqual(log, ['reload', 'reload']);
   });
 
   it('does nothing after dispose', async () => {
@@ -336,5 +368,34 @@ describe('ReloadRunner', () => {
     await first;
     await runner.run();
     assert.deepStrictEqual(log, ['start', 'reload']);
+  });
+});
+
+describe('ReloadRunner manual requests', () => {
+  it('keeps the manual flag when an automatic request aborts or joins it', async () => {
+    const seen: boolean[] = [];
+    const finish: Array<(value: string | undefined) => void> = [];
+    const runner = new ReloadRunner<string>({
+      ready: async () => true,
+      reload: (_signal, manual) => {
+        seen.push(manual);
+        return new Promise((resolve) => finish.push(resolve));
+      },
+      onStart: () => undefined,
+      publish: () => undefined,
+    });
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const first = runner.run({ manual: true });
+    await settle();
+    await runner.run(); // arrives while it runs
+    finish[0](undefined); // aborted: nothing published
+    await settle();
+    finish[1]('new');
+    await first;
+    const next = runner.run();
+    await settle();
+    finish[2]('newer');
+    await next;
+    assert.deepStrictEqual(seen, [true, true, false]);
   });
 });

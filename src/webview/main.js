@@ -2860,6 +2860,7 @@
    * @type {HTMLElement | undefined}
    */
   let reloadStatusEl;
+  let statusBeforeRefresh = { text: '', isError: false, title: '' };
 
   // ── SQL box (sources whose host advertises `capabilities.query`) ──────
   // Module state, not DOM: every payload (reload, table switch) rebuilds the page, and the text,
@@ -5945,12 +5946,28 @@
     return text;
   }
 
-  /** `reload-status` from the host: a refresh started, is waiting for a build, or failed. */
+  /** `reload-status` from the host: a refresh started, is waiting for a writer, found nothing new, or failed. */
   function handleReloadStatus(message) {
     if (message.state === 'refreshing') {
+      if (reloadStatusEl && reloadStatusEl.textContent !== 'Refreshing…') {
+        statusBeforeRefresh = {
+          text: reloadStatusEl.textContent || '',
+          isError: reloadStatusEl.classList.contains('error'),
+          title: reloadStatusEl.title,
+        };
+      }
       setReloadStatus('Refreshing…', false);
+    } else if (message.state === 'idle') {
+      // An automatic refresh found nothing new: the line goes back to what it said.
+      setReloadStatus(statusBeforeRefresh.text, statusBeforeRefresh.isError, statusBeforeRefresh.title);
     } else if (message.state === 'building') {
       setReloadStatus('Build in progress — refreshing when it finishes…', false);
+    } else if (message.state === 'writing') {
+      setReloadStatus('The file is being written — refreshing when it finishes…', false);
+    } else if (message.state === 'unchanged') {
+      setReloadStatus('No changes · checked ' + new Date().toLocaleTimeString(), false);
+    } else if (message.state === 'stale') {
+      setReloadStatus('The file changed — press ↻ to refresh (too large to refresh automatically)', false);
     } else if (message.state === 'failed') {
       const reason = typeof message.message === 'string' ? message.message : 'unknown error';
       setReloadStatus('Refresh failed: ' + reason.split('\n')[0], true, reason);

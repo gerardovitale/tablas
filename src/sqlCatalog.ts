@@ -116,6 +116,11 @@ export function tableKey(schema: string, table: string): string {
   return `${schema}\u0000${table}`;
 }
 
+/** Drops the kept catalog of `handle`: a view's columns follow the outside files it reads. */
+export function forgetDuckdbCatalog(handle: DuckdbHandle): void {
+  catalogs.delete(handle);
+}
+
 /** Answers a `get-catalog` request: the catalog, or the error text (never a stack). */
 export async function catalogPayload(message: GetCatalogMessage, handle: DuckdbHandle | undefined, unavailable: string): Promise<CatalogPayload> {
   if (!handle) {

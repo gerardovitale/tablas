@@ -572,6 +572,14 @@ const DUCKDB_STATS_VALUES_PER_COLUMN = 7;
 // reuses the answer instead of re-scanning.
 const statsCache = new StatsCache<DuckdbHandle>();
 
+/**
+ * Drops the kept statistics of `handle`, for a re-read through the same handle: a view over outside
+ * files can show new data. Queued, so a scan already running cannot store its old numbers afterwards.
+ */
+export function forgetDuckdbStats(handle: DuckdbHandle): Promise<void> {
+  return runExclusive(handle, async () => statsCache.forget(handle));
+}
+
 function statsSelectList(quotedColumn: string, typeId: DuckDBTypeId): string[] {
   const kind = duckdbKind(typeId);
   const isNumeric = kind === 'integer' || kind === 'float';

@@ -191,6 +191,7 @@ describe('DuckDB files are read with their .wal', () => {
         assert.strictEqual(first.data.data.totalRowCount ?? first.data.data.rowCount, 1010);
       }
       walLimits.maxBytes = 1;
+      document.loadedStamp = undefined; // an unchanged file would not be read again
       const reloaded = await provider.handleReload(document);
       assert.ok(reloaded?.success, JSON.stringify(reloaded));
       if (reloaded?.success) {

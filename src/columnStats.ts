@@ -98,6 +98,11 @@ export class StatsCache<K extends object> {
     return { hit: true, stats: cached ?? undefined };
   }
 
+  /** Drops every answer kept for `owner`, whose data may have changed. */
+  forget(owner: K): void {
+    this.entries.delete(owner);
+  }
+
   store(owner: K, table: string, stats: TableStats | undefined): void {
     let perOwner = this.entries.get(owner);
     if (!perOwner) {

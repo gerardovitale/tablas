@@ -450,6 +450,16 @@ describe('unsafe integers', () => {
 });
 
 describe('StatsCache', () => {
+  it('forgets every answer of one owner', () => {
+    const cache = new StatsCache<object>();
+    const [a, b] = [{}, {}];
+    cache.store(a, 't', undefined);
+    cache.store(b, 't', undefined);
+    cache.forget(a);
+    assert.deepStrictEqual(cache.lookup(a, 't'), { hit: false });
+    assert.strictEqual(cache.lookup(b, 't').hit, true);
+  });
+
   it('misses until something is stored, then hits per owner and table', () => {
     const cache = new StatsCache<object>();
     const owner = {};
