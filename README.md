@@ -34,6 +34,7 @@ npm run lint         # eslint (includes a project rule banning innerHTML assignm
 npm run check-types  # tsc --noEmit
 npm run test:unit    # fast unit tests + c8 coverage report, no Electron
 npm test             # full suite: compile + typecheck + vscode-test (unit + integration)
+                     # VS Code windows stay hidden; TABLAS_SHOW_TESTS=1 npm test shows them
 ```
 
 `npm run install:local` builds, tests, packages, and installs the extension into your local VS Code. Releases are built per platform and published from GitHub Actions; see `PUBLISHING.md` (or `scripts/install-local.sh --publish-help`) for the steps.

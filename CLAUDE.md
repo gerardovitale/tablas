@@ -194,6 +194,8 @@ Two separate compiled outputs feed tests, both driven by `.vscode-test.mjs`:
 - `unit` project: `out/test/unit/**/*.test.js`, no workspace/Electron needed conceptually but still run via `vscode-test`.
 - `integration` project: `out/test/integration/**/*.test.js`, runs with `workspaceFolder: './test/fixtures'` and `extensionDevelopmentPath: '.'` — these tests open real fixture files through `vscode.commands.executeCommand('vscode.openWith', uri, 'tablas.csvViewer')` in an actual Extension Development Host.
 
+Both projects pass VS Code's `--hidden-window` (`launchArgs`), so the test windows never cover the desktop; `TABLAS_SHOW_TESTS=1 npm test` shows them to watch a run.
+
 `npm run test:unit` bypasses `vscode-test`/Electron entirely (ts-node + mocha directly against `.ts`), so use it for fast iteration on `csvParser.ts` logic. `npm test` is the only path that compiles to `out/` (via `tsc`, per `tsconfig.json`) and runs the integration suite — needed before verifying anything that touches `csvEditorProvider.ts` or the webview handshake.
 
 Test style: `describe`/`it` (BDD), not `suite`/`test` — mocha is configured with `ui: 'bdd'` in both test projects.
