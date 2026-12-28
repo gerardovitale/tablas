@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A refresh no longer reads a file that has not changed. For a DuckDB file, `↻` still queries the open database again, so views over outside files (`read_parquet`, `read_csv`) show their current rows.
 
 ### Fixed
+- **Preview dbt model** no longer gives up on a large DuckDB file that takes more than 15 s to load, and closing the file, or previewing another model, before it has loaded cancels the earlier request instead of moving a later open to its table.
 - A DuckDB file outside its dbt project, restored as VS Code started, could open without dbt column descriptions: Tablas now waits (at most 2 s) for its search of the workspace's dbt projects.
 - A DuckDB or SQLite file loaded a second time into the same editor no longer leaves the first database open (and, for DuckDB, its temporary copy on disk).
 - In a DuckDB file, a table of `main` with a dot in its name (`a.b`) and table `b` of schema `a` were one and the same to Tablas: picking one could show the other's rows, statistics and filters. Such a name is now quoted where it has to be told apart (`"a.b"`); ordinary names are unchanged. A remembered table with a dot in its name is forgotten once.

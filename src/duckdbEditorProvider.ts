@@ -110,7 +110,21 @@ function reloadFailed(message: string): MultiTableParseOutcome {
 }
 
 /** How `revealTable` went: shown, or why not (see its doc). */
-export type RevealOutcome = 'shown' | 'missing' | 'unavailable';
+export type RevealOutcome = 'shown' | 'missing' | 'unavailable' | 'cancelled';
+
+/**
+ * How long a reveal waits for the file's first load to start (a file that never reaches this
+ * provider). Once it has started the load itself answers, however long it takes. Mutable for tests.
+ */
+export const revealLimits = { handshakeMs: 15_000 };
+
+/** A table to open on, waiting for the file's first load. */
+interface PendingReveal {
+  target: TableTarget;
+  /** The load has started, so it will answer. */
+  started: () => void;
+  settle: (outcome: RevealOutcome) => void;
+}
 
 export class DuckdbDocument implements vscode.CustomDocument {
   /**
@@ -191,13 +205,14 @@ export class DuckdbEditorProvider
    * is not open, or its panel has not finished its handshake). `loadInitial` takes
    * it and settles the promise `revealTable` is waiting on.
    */
-  private readonly pendingReveals = new Map<string, { target: TableTarget; settle: (outcome: RevealOutcome) => void }>();
+  private readonly pendingReveals = new Map<string, PendingReveal>();
 
   /**
    * Shows `target` (a table as dbt names it) in `uri`, opening the file if needed
    * and bringing its panel forward: the dbt "Preview Model" command. `'missing'`
    * = the file is open but has no such table (the model is not built yet, or is in
-   * another file); `'unavailable'` = the file could not be opened or read.
+   * another file); `'unavailable'` = the file could not be opened or read;
+   * `'cancelled'` = a newer request or the closing of the panel replaced it.
    */
   public async revealTable(uri: vscode.Uri, target: TableTarget): Promise<RevealOutcome> {
     const open = this.selectors.get(uri.toString());
@@ -210,12 +225,18 @@ export class DuckdbEditorProvider
     );
   }
 
-  /** Registers `target` for the first load of `key` and resolves with how that went (or `'unavailable'` after 15 s). */
+  /**
+   * Registers `target` for the first load of `key` and resolves with how that went
+   * (`'unavailable'` if no load starts within `revealLimits.handshakeMs`). A request
+   * already waiting for the file is cancelled.
+   */
   private awaitFirstLoad(key: string, target: TableTarget, start?: () => Thenable<unknown>): Promise<RevealOutcome> {
+    this.pendingReveals.get(key)?.settle('cancelled');
     return new Promise<RevealOutcome>((resolve) => {
       let done = false;
-      const entry = {
+      const entry: PendingReveal = {
         target,
+        started: () => clearTimeout(timer),
         settle: (outcome: RevealOutcome) => {
           if (done) {
             return;
@@ -228,7 +249,7 @@ export class DuckdbEditorProvider
           resolve(outcome);
         },
       };
-      const timer = setTimeout(() => entry.settle('unavailable'), 15_000);
+      const timer = setTimeout(() => entry.settle('unavailable'), revealLimits.handshakeMs);
       this.pendingReveals.set(key, entry);
       start?.().then(undefined, () => entry.settle('unavailable'));
     });
@@ -377,6 +398,8 @@ export class DuckdbEditorProvider
       // Like the registration: a newer panel for the same file may have registered before this one's dispose fires.
       if (this.selectors.get(key) === selectorEntry) {
         this.selectors.delete(key);
+        // Left waiting, it would move the next open of the file to the previewed table.
+        this.pendingReveals.get(key)?.settle('cancelled');
       }
     });
 
@@ -463,6 +486,9 @@ export class DuckdbEditorProvider
    * can call it without a real webview.
    */
   public async loadInitial(document: DuckdbDocument): Promise<MultiTableParseOutcome> {
+    // The request this load answers.
+    const pending = this.pendingReveals.get(document.uri.toString());
+    pending?.started();
     try {
       // Bytes the router read earlier are not the file as stamped now.
       const prefetched = document.takePrefetched();
@@ -487,7 +513,6 @@ export class DuckdbEditorProvider
       try {
         const tables = await listDuckdbTables(opened);
         // A table the dbt command asked for beats the remembered one.
-        const pending = this.pendingReveals.get(document.uri.toString());
         const wanted = pending ? findTableRef(tables, pending.target) : undefined;
         if (pending) {
           revealed = wanted ? 'shown' : 'missing';
@@ -520,7 +545,7 @@ export class DuckdbEditorProvider
         // A table that was found but could not be read is not "shown": the panel has an error under the picker.
         const settled: RevealOutcome =
           revealed === 'shown' && data.tableError !== undefined ? 'unavailable' : revealed;
-        this.pendingReveals.get(document.uri.toString())?.settle(settled);
+        pending?.settle(settled);
       }
       return { success: true, data: this.publish(document, data), errors: [] };
     } catch (err) {
@@ -533,7 +558,7 @@ export class DuckdbEditorProvider
     } finally {
       document.initialLoadDone = true;
       // Whoever asked for a table and is still waiting: the file could not be opened.
-      this.pendingReveals.get(document.uri.toString())?.settle('unavailable');
+      pending?.settle('unavailable');
     }
   }
 

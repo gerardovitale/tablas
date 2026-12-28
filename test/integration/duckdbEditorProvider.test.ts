@@ -5,7 +5,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import type { TablasApi } from '../../src/extension';
 import type { MultiTableParseOutcome } from '../../src/tableData';
-import { DuckdbEditorProvider } from '../../src/duckdbEditorProvider';
+import { DuckdbDocument, DuckdbEditorProvider, revealLimits } from '../../src/duckdbEditorProvider';
 import { DuckDBInstance } from '@duckdb/node-api';
 import { openDuckdbDatabase, queryLimits, runExclusive } from '../../src/duckdbParser';
 import { idsOf } from '../unit/filterCases';
@@ -1368,5 +1368,69 @@ describe('DuckdbEditorProvider Integration', () => {
       const created = [...tempCopies()].filter((f) => !before.has(f));
       assert.deepStrictEqual(created, [], 'the reload must close the handle it opened for a disposed document');
     });
+  });
+});
+
+/** A "Preview dbt model" request for a file whose panel has not loaded it yet. */
+describe('DuckdbEditorProvider reveal before the first load', () => {
+  const target = { schema: 'main', table: 'orders' };
+  const uri = fixtureUri('multi-table.duckdb');
+  const handshakeMs = revealLimits.handshakeMs;
+  let disposePanel: () => void;
+  let provider: DuckdbEditorProvider;
+  let document: DuckdbDocument;
+
+  beforeEach(async () => {
+    provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+    document = provider.openCustomDocument(uri);
+    const onDispose: (() => void)[] = [];
+    disposePanel = () => onDispose.splice(0).forEach((listener) => listener());
+    const panel = {
+      webview: {
+        cspSource: 'test',
+        asWebviewUri: (file: vscode.Uri) => file,
+        postMessage: async () => true,
+        onDidReceiveMessage: () => ({ dispose: () => undefined }),
+      },
+      visible: true,
+      reveal: () => undefined,
+      onDidDispose: (listener: () => void) => onDispose.push(listener),
+    } as unknown as vscode.WebviewPanel;
+    await provider.resolveCustomEditor(document, panel);
+  });
+
+  afterEach(() => {
+    revealLimits.handshakeMs = handshakeMs;
+    disposePanel();
+    document.dispose();
+  });
+
+  it('cancels a request that a newer one replaces', async () => {
+    const first = provider.revealTable(uri, { schema: 'main', table: 'customer_totals' });
+    const second = provider.revealTable(uri, target);
+    assert.strictEqual(await first, 'cancelled');
+    await provider.loadInitial(document);
+    assert.strictEqual(await second, 'shown');
+    assert.strictEqual(document.selectedTable, 'orders');
+  });
+
+  it('forgets the request when its panel is closed', async () => {
+    const reveal = provider.revealTable(uri, target);
+    disposePanel();
+    assert.strictEqual(await reveal, 'cancelled');
+    await provider.loadInitial(document);
+    assert.strictEqual(document.selectedTable, 'customer_totals', 'a later open is not moved by it');
+  });
+
+  it('waits for a load that takes longer than the handshake limit', async () => {
+    revealLimits.handshakeMs = 1;
+    const reveal = provider.revealTable(uri, target);
+    await provider.loadInitial(document);
+    assert.strictEqual(await reveal, 'shown');
+  });
+
+  it('gives up on a panel that never starts loading', async () => {
+    revealLimits.handshakeMs = 10;
+    assert.strictEqual(await provider.revealTable(uri, target), 'unavailable');
   });
 });

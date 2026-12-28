@@ -5,7 +5,7 @@ Open follow-ups for Tablas that are not done yet. When an item ships, delete it 
 - **Priority:** P1 = blocks the first Marketplace release, or an advertised behavior is broken or can freeze the extension host; P2 = soon after release (scale, robustness, top features); P3 = cleanup and polish.
 - **Size:** S = under an hour, M = a few hours, L = a day or more.
 
-Current milestone: **0.4.0 is published** (2026-12-12; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3). `[Unreleased]` holds the ER diagram and the SQLite live refresh.
+Current milestone: **0.5.0 is published** (2026-12-19; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3). `[Unreleased]` holds the ER diagram, the SQLite live refresh and some robustness fixes.
 
 ## Release order
 
@@ -159,14 +159,6 @@ dbt-duckdb's `path:` lives in `profiles.yml` (often outside the project) and can
 ### D-4 · Preview from the table back to the model · P3 · S
 
 The reverse direction: from a table in the picker, open the model's `.sql` file (`original_file_path` from the manifest).
-
-### D-7 · `pendingReveals` lifecycle and the 15 s limit · P3 · S
-
-A second reveal for the same file overwrites the first (which then waits out its timer); a panel disposed before its handshake leaves its entry until the timer, so a manual reopen within that window opens on the previewed table; and 15 s is short for a multi-GB file that is read into memory and copied. Acceptance: settle a replaced entry at once, settle and delete the entry in the panel's `onDidDispose`, and tie the wait to the load rather than a fixed time.
-
-### D-8 · Files with dots in the name never get dbt descriptions · P3 · S
-
-The catalog name DuckDB derives from `warehouse.v2.duckdb` is not the manifest's `database` (the file name without the last extension, as dbt-duckdb reports it), so `relationForFile` finds no node. Acceptance: compare against both the DuckDB catalog name and the stem, with a fixture or a unit test on a dotted name.
 
 ### D-9 · The dbt integration tests depend on state left by earlier tests · P3 · S
 

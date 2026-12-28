@@ -152,6 +152,10 @@ export async function previewDbtModel(provider: DuckdbEditorProvider, uri?: vsco
     return 'cancelled';
   }
   const outcome = await provider.revealTable(database, { schema: node.schema, table: node.relation });
+  if (outcome === 'cancelled') {
+    // Replaced by a newer preview, or its panel was closed: nothing to tell.
+    return 'cancelled';
+  }
   if (outcome === 'missing') {
     say(`"${node.schema}.${node.relation}" is not in ${path.basename(database.fsPath)} yet. Run dbt build, then try again.`);
     return 'missing-table';
