@@ -511,8 +511,7 @@ export class DuckdbEditorProvider
       // Without its WAL the view may lack changes, so a refresh must read again.
       const loadedStamp = walSkipped || opened.walDropped ? undefined : await this.unchangedStamp(document, stamp);
       // Only now: a reload must not swap in while this first read is running.
-      document.handle = opened;
-      document.loadedStamp = loadedStamp;
+      this.adopt(document, opened, loadedStamp);
       if (revealedTable !== undefined && data.tableError === undefined && data.selectedTable === revealedTable) {
         // Like a pick in the picker: reopening the file later lands on the previewed model.
         this.rememberTable(document, revealedTable);
@@ -535,6 +534,19 @@ export class DuckdbEditorProvider
       document.initialLoadDone = true;
       // Whoever asked for a table and is still waiting: the file could not be opened.
       this.pendingReveals.get(document.uri.toString())?.settle('unavailable');
+    }
+  }
+
+  /**
+   * Makes `opened` the document's database. The one it replaces (an earlier load or reload) is
+   * closed once the queries already queued on it have finished.
+   */
+  private adopt(document: DuckdbDocument, opened: DuckdbHandle, loadedStamp: string | undefined): void {
+    const old = document.handle;
+    document.handle = opened;
+    document.loadedStamp = loadedStamp;
+    if (old) {
+      void runExclusive(old, async () => undefined).then(() => old.close());
     }
   }
 
@@ -720,12 +732,7 @@ export class DuckdbEditorProvider
       opened.close();
       return reloadFailed(`"${target}" is only in the file's .wal, which could not be read.`);
     }
-    document.handle = opened;
-    document.loadedStamp = loadedStamp;
-    // Let queries already queued on the old handle finish before closing it.
-    if (old) {
-      void runExclusive(old, async () => undefined).then(() => old.close());
-    }
+    this.adopt(document, opened, loadedStamp);
     return { success: true, data: this.publish(document, data, new Date().toISOString()), errors: [] };
   }
 

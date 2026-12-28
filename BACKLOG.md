@@ -81,12 +81,6 @@ SQLite files and DuckDB files without declared keys or a dbt manifest show boxes
 ### E-5 · Some dbt relationships are not read · P3 · S
 A `foreign_key` constraint written only as `expression:` (no `to`/`to_columns`), and relationship tests of packages (`dbt_utils`, `dbt_expectations`), are skipped. A composite relationship can therefore only come from a model-level constraint.
 
-## Live refresh (DuckDB)
-
-### R-4 · `loadInitial` overwrites `document.handle` without closing the old one · P3 · S · pre-existing
-
-If VS Code re-resolves the same document with a new panel (not verified that it does, e.g. when a tab moves to another window), the earlier handle and its temp copy leak. Acceptance: close any existing handle before assigning in `loadInitial`.
-
 ## SQL box (DuckDB)
 
 ### Q-9 · A reload while a result is on screen still reads and posts the hidden table · P3 · M

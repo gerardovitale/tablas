@@ -377,6 +377,19 @@ export class SqliteEditorProvider
   }
 
   /**
+   * Makes `opened` the document's database and closes the one it replaces (an earlier load or
+   * reload). The SQL engine's copy of the file is dropped with it.
+   */
+  private adopt(document: SqliteDocument, opened: SqliteHandle, stamp: string | undefined): void {
+    const old = document.handle;
+    document.handle = opened;
+    document.loadedStamp = stamp;
+    // Queued behind what runs now, so a re-read does not cancel a query.
+    void document.query?.invalidate();
+    old?.close();
+  }
+
+  /**
    * First load: reads the file, opens the database, stashes the handle, reads the first table.
    * Public so an integration test can call it without a real webview.
    */
@@ -409,8 +422,7 @@ export class SqliteEditorProvider
         opened.close();
         throw err;
       }
-      document.handle = opened;
-      document.loadedStamp = stamp;
+      this.adopt(document, opened, stamp);
       const data = this.publish(document, read);
       return { success: true, data, errors: [] };
     } catch (err) {
@@ -466,12 +478,7 @@ export class SqliteEditorProvider
         opened.close();
         throw err;
       }
-      const old = document.handle;
-      document.handle = opened;
-      document.loadedStamp = stamp;
-      // Queued behind what runs now, so a re-read does not cancel a query.
-      void document.query?.invalidate();
-      old?.close();
+      this.adopt(document, opened, stamp);
       return { success: true, data: this.publish(document, data, new Date().toISOString()), errors: [] };
     } catch (err) {
       return failed(errorMessage(err));

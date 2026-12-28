@@ -397,6 +397,24 @@ describe('DuckdbEditorProvider Integration', () => {
       }
     });
 
+    it('closes the handle it replaces when the same document is loaded again', async () => {
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const document = provider.openCustomDocument(fixtureUri('multi-table.duckdb'));
+      try {
+        await provider.loadInitial(document);
+        const first = document.handle!;
+        await provider.loadInitial(document);
+        assert.notStrictEqual(document.handle, first);
+        // Closed behind whatever was queued on it.
+        await runExclusive(first, async () => undefined);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.strictEqual(fs.existsSync(first.tempFilePath!), false, 'its temp copy is gone');
+        assert.strictEqual((await provider.handleSelectTable(document, 'orders'))?.success, true);
+      } finally {
+        document.dispose();
+      }
+    });
+
     it('closes the handle when the panel was disposed while the file was loading', async () => {
       const { context } = stubContext({});
       const provider = new DuckdbEditorProvider(context);

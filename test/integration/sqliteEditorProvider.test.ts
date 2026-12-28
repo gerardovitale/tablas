@@ -554,6 +554,20 @@ describe('SqliteEditorProvider re-read (no webview involved)', () => {
     return { provider, document, first };
   }
 
+  it('closes the handle it replaces when the same document is loaded again', async () => {
+    copy('simple.db');
+    const { provider, document } = await open();
+    try {
+      const first = document.handle!;
+      assert.ok((await provider.loadInitial(document)).success);
+      assert.notStrictEqual(document.handle, first);
+      assert.throws(() => first.db.exec('SELECT 1'), /closed/i);
+      assert.ok(document.handle!.db.exec('SELECT 1'));
+    } finally {
+      document.dispose();
+    }
+  });
+
   const rowsOf = (outcome: MultiTableParseOutcome | undefined): number => {
     assert.ok(outcome?.success && !outcome.unchanged, JSON.stringify(outcome));
     return outcome.data.data.totalRowCount ?? outcome.data.data.rowCount;
