@@ -47,7 +47,7 @@ import { databaseStamp, fileStamp, readLogFile } from './fileStamp';
 import { LiveRefresh, RefreshablePanels } from './liveRefresh';
 import { columnDescriptionsFor, dbtRelationshipsFor, duckdbCatalogName, findTableRef, type DbtRelationship, type TableTarget } from './dbt';
 import { watchSqlTheme } from './sqlThemeHost';
-import { getDbtProjectRoots } from './dbtCommands';
+import { dbtProjectRootsReady } from './dbtCommands';
 import { initWebview } from './webviewHtml';
 import { getMaxRowsSetting } from './config';
 
@@ -613,7 +613,7 @@ export class DuckdbEditorProvider
       return data;
     }
     try {
-      const columnDescriptions = await columnDescriptionsFor(document.uri.fsPath, ref, getDbtProjectRoots());
+      const columnDescriptions = await columnDescriptionsFor(document.uri.fsPath, ref, dbtProjectRootsReady);
       return columnDescriptions ? { ...data, columnDescriptions } : data;
     } catch {
       return data;
@@ -920,7 +920,7 @@ export class DuckdbEditorProvider
     if (document.uri.scheme === 'file') {
       const { fsPath } = document.uri;
       try {
-        const relationships = await dbtRelationshipsFor(fsPath, getDbtProjectRoots());
+        const relationships = await dbtRelationshipsFor(fsPath, dbtProjectRootsReady);
         dbt = { relationships, catalog: duckdbCatalogName(fsPath) };
       } catch {
         // dbt is optional: the declared keys are still drawn.

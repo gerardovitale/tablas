@@ -18,6 +18,7 @@ import {
   parseProjectYaml,
   readProject,
   relationKey,
+  settledWithin,
   type DbtRelationship,
 } from '../../src/dbt';
 import type { TableRef } from '../../src/tableData';
@@ -419,6 +420,28 @@ describe('dbt', () => {
       assert.strictEqual(await columnDescriptionsFor(outside, marts, [projectDir, projectDir + '2']), undefined, 'ambiguous');
     });
 
+    it('asks for the workspace projects only when no project is above the file', async () => {
+      let asked = 0;
+      const roots = async () => {
+        asked++;
+        return [projectDir];
+      };
+      assert.ok(await columnDescriptionsFor(path.join(projectDir, 'schemas.duckdb'), marts, roots));
+      assert.strictEqual(asked, 0);
+      assert.ok(await columnDescriptionsFor(path.join(os.tmpdir(), 'schemas.duckdb'), marts, roots));
+      assert.strictEqual(asked, 1);
+    });
+
+    it('waits for a scan of the workspace that is still running', async () => {
+      const roots = () => new Promise<string[]>((resolve) => setTimeout(() => resolve([projectDir]), 20));
+      const outside = path.join(os.tmpdir(), 'schemas.duckdb');
+      assert.ok(await columnDescriptionsFor(outside, marts, roots));
+      assert.deepStrictEqual(
+        (await dbtRelationshipsFor(outside, roots)).length,
+        (await dbtRelationshipsFor(outside, [projectDir])).length
+      );
+    });
+
     it('finds the description of a source and of a bare main table', async () => {
       const events: TableRef = { name: 'raw_events', type: 'table' };
       assert.deepStrictEqual(await columnDescriptionsFor(path.join(projectDir, 'schemas.duckdb'), events, []), { kind: 'click or view' });
@@ -552,5 +575,22 @@ describe('isDuckdbWarehouseFile', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('settledWithin', () => {
+  it('is the value of a promise that settles in time', async () => {
+    assert.strictEqual(await settledWithin(Promise.resolve('done'), 1000, () => 'late'), 'done');
+  });
+
+  it('gives up at the limit with what the fallback says then', async () => {
+    let current = 'before';
+    const waiting = settledWithin(new Promise<string>(() => undefined), 10, () => current);
+    current = 'at the limit';
+    assert.strictEqual(await waiting, 'at the limit');
+  });
+
+  it('takes the fallback for a promise that fails', async () => {
+    assert.strictEqual(await settledWithin(Promise.reject(new Error('no')), 1000, () => 'fallback'), 'fallback');
   });
 });

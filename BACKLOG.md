@@ -160,10 +160,6 @@ dbt-duckdb's `path:` lives in `profiles.yml` (often outside the project) and can
 
 The reverse direction: from a table in the picker, open the model's `.sql` file (`original_file_path` from the manifest).
 
-### D-6 · Descriptions can be missing at startup · P3 · S
-
-`getDbtProjectRoots()` is empty until the first `findFiles` scan finishes, and `columnDescriptionsFor` uses it as the "workspace's only project" fallback, so a restored `.duckdb` tab outside the project can load without descriptions. Acceptance: `withColumnDescriptions` awaits the first scan (an exported promise from `registerDbtSupport`).
-
 ### D-7 · `pendingReveals` lifecycle and the 15 s limit · P3 · S
 
 A second reveal for the same file overwrites the first (which then waits out its timer); a panel disposed before its handshake leaves its entry until the timer, so a manual reopen within that window opens on the previewed table; and 15 s is short for a multi-GB file that is read into memory and copied. Acceptance: settle a replaced entry at once, settle and delete the entry in the panel's `onDidDispose`, and tie the wait to the load rather than a fixed time.

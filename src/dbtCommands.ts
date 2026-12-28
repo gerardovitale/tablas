@@ -10,6 +10,7 @@ import {
   loadDbtManifest,
   manifestPath,
   readProject,
+  settledWithin,
   type DbtRelation,
 } from './dbt';
 import type { DuckdbEditorProvider } from './duckdbEditorProvider';
@@ -26,9 +27,22 @@ const EXCLUDE = '**/{node_modules,.git,dbt_packages}/**';
 
 let projectRoots: readonly string[] = [];
 
-/** Folders of the dbt projects in the workspace (empty until the first scan finishes). */
-export function getDbtProjectRoots(): readonly string[] {
-  return projectRoots;
+/** Settles when the first scan is done (at once when dbt support was never registered). */
+let firstScan: Promise<void> = Promise.resolve();
+
+/** Longest a table waits for that scan: a huge workspace must not hold it back. */
+const FIRST_SCAN_WAIT_MS = 2_000;
+
+/**
+ * Folders of the dbt projects in the workspace, after the first scan (else what is known after
+ * `FIRST_SCAN_WAIT_MS`): a tab restored at startup can load before the scan is done.
+ */
+export function dbtProjectRootsReady(): Promise<readonly string[]> {
+  return settledWithin(
+    firstScan.then(() => projectRoots),
+    FIRST_SCAN_WAIT_MS,
+    () => projectRoots
+  );
 }
 
 /** How `tablas.previewDbtModel` ended; also what the command returns (tests read it). */
@@ -63,7 +77,8 @@ export function registerDbtSupport(context: vscode.ExtensionContext, provider: D
     projectRoots = roots;
     await vscode.commands.executeCommand('setContext', 'tablas.dbtProject', roots.length > 0);
   };
-  void scan();
+  firstScan = scan();
+  void firstScan.then(undefined, () => undefined);
 
   const watcher = vscode.workspace.createFileSystemWatcher(`**/${DBT_PROJECT_FILE}`);
   context.subscriptions.push(

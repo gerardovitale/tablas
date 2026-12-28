@@ -585,12 +585,34 @@ export function findTableRef(tables: readonly TableRef[], target: TableTarget): 
   );
 }
 
+/**
+ * The workspace's dbt project folders: the list, or a function that waits for it. The function is
+ * only called for a file with no project above it, so no other file waits for a workspace scan.
+ */
+export type WorkspaceRoots = readonly string[] | (() => Promise<readonly string[]>);
+
+/** `promise`'s value, or `fallback()` if it fails or takes longer than `ms`. */
+export function settledWithin<T>(promise: Promise<T>, ms: number, fallback: () => T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    const timer = setTimeout(() => resolve(fallback()), ms);
+    const settle = (value: T) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    promise.then(settle, () => settle(fallback()));
+  });
+}
+
 /** The dbt project and manifest of a DuckDB file: the project above it, else the workspace's only one. */
 async function dbtContextFor(
   dbFilePath: string,
-  workspaceRoots: readonly string[]
+  workspaceRoots: WorkspaceRoots
 ): Promise<{ project: DbtProjectInfo; index: DbtManifestIndex } | undefined> {
-  const root = findProjectRootCached(path.dirname(dbFilePath)) ?? (workspaceRoots.length === 1 ? workspaceRoots[0] : undefined);
+  let root = findProjectRootCached(path.dirname(dbFilePath));
+  if (!root) {
+    const roots = typeof workspaceRoots === 'function' ? await workspaceRoots() : workspaceRoots;
+    root = roots.length === 1 ? roots[0] : undefined;
+  }
   if (!root) {
     return undefined;
   }
@@ -600,7 +622,7 @@ async function dbtContextFor(
 }
 
 /** Every relationship dbt states in the project of `dbFilePath`; empty when there is no project or manifest. */
-export async function dbtRelationshipsFor(dbFilePath: string, workspaceRoots: readonly string[]): Promise<readonly DbtRelationship[]> {
+export async function dbtRelationshipsFor(dbFilePath: string, workspaceRoots: WorkspaceRoots): Promise<readonly DbtRelationship[]> {
   return (await dbtContextFor(dbFilePath, workspaceRoots))?.index.relationships ?? [];
 }
 
@@ -611,7 +633,7 @@ export async function dbtRelationshipsFor(dbFilePath: string, workspaceRoots: re
 export async function columnDescriptionsFor(
   dbFilePath: string,
   ref: TableRef,
-  workspaceRoots: readonly string[]
+  workspaceRoots: WorkspaceRoots
 ): Promise<Record<string, string> | undefined> {
   const context = await dbtContextFor(dbFilePath, workspaceRoots);
   if (!context) {
