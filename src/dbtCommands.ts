@@ -11,7 +11,6 @@ import {
   manifestPath,
   readProject,
   settledWithin,
-  untilLatestSettles,
   type DbtRelation,
 } from './dbt';
 import type { DuckdbEditorProvider } from './duckdbEditorProvider';
@@ -35,12 +34,12 @@ let lastScan: Promise<void> = Promise.resolve();
 const FIRST_SCAN_WAIT_MS = 2_000;
 
 /**
- * Folders of the dbt projects in the workspace, after the first scan (else what is known after
- * `FIRST_SCAN_WAIT_MS`): a tab restored at startup can load before the scan is done.
+ * Folders of the dbt projects in the workspace, after the newest scan (else what is known after
+ * `FIRST_SCAN_WAIT_MS`): a tab restored at startup can load before the first one is done.
  */
 export function dbtProjectRootsReady(): Promise<readonly string[]> {
   return settledWithin(
-    untilLatestSettles(() => lastScan).then(() => projectRoots),
+    lastScan.then(() => projectRoots),
     FIRST_SCAN_WAIT_MS,
     () => projectRoots
   );
@@ -73,14 +72,14 @@ export function registerDbtSupport(context: vscode.ExtensionContext, provider: D
       roots = [];
     }
     if (generation !== scanGeneration) {
-      return;
+      // Superseded: settle with the newer scan, so a waiter never sees roots nobody published.
+      return lastScan;
     }
     projectRoots = roots;
     await vscode.commands.executeCommand('setContext', 'tablas.dbtProject', roots.length > 0);
   };
   const rescan = (): void => {
-    lastScan = scan();
-    void lastScan.then(undefined, () => undefined);
+    lastScan = scan().catch(() => undefined);
   };
   rescan();
 

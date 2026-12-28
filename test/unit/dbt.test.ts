@@ -19,7 +19,6 @@ import {
   readProject,
   relationKey,
   settledWithin,
-  untilLatestSettles,
   type DbtRelationship,
 } from '../../src/dbt';
 import type { TableRef } from '../../src/tableData';
@@ -593,22 +592,5 @@ describe('settledWithin', () => {
 
   it('takes the fallback for a promise that fails', async () => {
     assert.strictEqual(await settledWithin(Promise.reject(new Error('no')), 1000, () => 'fallback'), 'fallback');
-  });
-});
-
-describe('untilLatestSettles', () => {
-  it('waits for the run that replaced the one it started waiting on', async () => {
-    let finishFirst!: () => void;
-    let finishSecond!: () => void;
-    let latest = new Promise<void>((resolve) => (finishFirst = resolve));
-    let done = false;
-    const waiting = untilLatestSettles(() => latest).then(() => (done = true));
-    latest = new Promise<void>((resolve) => (finishSecond = resolve));
-    finishFirst();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.strictEqual(done, false);
-    finishSecond();
-    await waiting;
-    assert.strictEqual(done, true);
   });
 });

@@ -1383,6 +1383,34 @@ describe('DuckdbEditorProvider Integration', () => {
   });
 });
 
+/** As much of a webview panel as `resolveCustomEditor` touches. */
+function fakePanel(onPost: (message: { type: string; payload?: MultiTableParseOutcome }) => void = () => undefined) {
+  const onDispose: (() => void)[] = [];
+  let listener: (message: unknown) => Promise<void> = async () => undefined;
+  const panel = {
+    webview: {
+      cspSource: 'test',
+      asWebviewUri: (file: vscode.Uri) => file,
+      postMessage: async (message: { type: string; payload?: MultiTableParseOutcome }) => {
+        onPost(message);
+        return true;
+      },
+      onDidReceiveMessage: (added: (message: unknown) => Promise<void>) => {
+        listener = added;
+        return { dispose: () => undefined };
+      },
+    },
+    visible: true,
+    reveal: () => undefined,
+    onDidDispose: (added: () => void) => onDispose.push(added),
+  } as unknown as vscode.WebviewPanel;
+  return {
+    panel,
+    dispose: () => onDispose.splice(0).forEach((added) => added()),
+    receive: (message: unknown) => listener(message),
+  };
+}
+
 /** A "Preview dbt model" request for a file whose panel has not loaded it yet. */
 describe('DuckdbEditorProvider reveal before the first load', () => {
   const target = { schema: 'main', table: 'orders' };
@@ -1395,20 +1423,9 @@ describe('DuckdbEditorProvider reveal before the first load', () => {
   beforeEach(async () => {
     provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
     document = provider.openCustomDocument(uri);
-    const onDispose: (() => void)[] = [];
-    disposePanel = () => onDispose.splice(0).forEach((listener) => listener());
-    const panel = {
-      webview: {
-        cspSource: 'test',
-        asWebviewUri: (file: vscode.Uri) => file,
-        postMessage: async () => true,
-        onDidReceiveMessage: () => ({ dispose: () => undefined }),
-      },
-      visible: true,
-      reveal: () => undefined,
-      onDidDispose: (listener: () => void) => onDispose.push(listener),
-    } as unknown as vscode.WebviewPanel;
-    await provider.resolveCustomEditor(document, panel);
+    const fake = fakePanel();
+    disposePanel = fake.dispose;
+    await provider.resolveCustomEditor(document, fake.panel);
   });
 
   afterEach(() => {
@@ -1460,31 +1477,15 @@ describe('DuckdbEditorProvider reveal on a loaded panel', () => {
   beforeEach(async () => {
     provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
     document = provider.openCustomDocument(uri);
-    const onDispose: (() => void)[] = [];
-    disposePanel = () => onDispose.splice(0).forEach((listener) => listener());
-    let receive!: (message: unknown) => Promise<void>;
     shown = [];
-    const panel = {
-      webview: {
-        cspSource: 'test',
-        asWebviewUri: (file: vscode.Uri) => file,
-        postMessage: async (message: { type: string; payload?: MultiTableParseOutcome }) => {
-          if (message.type === 'duckdb-data' && message.payload?.success) {
-            shown.push(message.payload.data.selectedTable);
-          }
-          return true;
-        },
-        onDidReceiveMessage: (listener: (message: unknown) => Promise<void>) => {
-          receive = listener;
-          return { dispose: () => undefined };
-        },
-      },
-      visible: true,
-      reveal: () => undefined,
-      onDidDispose: (listener: () => void) => onDispose.push(listener),
-    } as unknown as vscode.WebviewPanel;
-    await provider.resolveCustomEditor(document, panel);
-    await receive({ type: 'ready' });
+    const fake = fakePanel((message) => {
+      if (message.type === 'duckdb-data' && message.payload?.success) {
+        shown.push(message.payload.data.selectedTable);
+      }
+    });
+    disposePanel = fake.dispose;
+    await provider.resolveCustomEditor(document, fake.panel);
+    await fake.receive({ type: 'ready' });
   });
 
   afterEach(() => {

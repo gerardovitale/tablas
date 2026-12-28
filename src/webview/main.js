@@ -3011,18 +3011,17 @@
     const schemaOf = (/** @type {import('../../src/tableData').TableRef} */ t) => t.schema !== undefined ? t.schema : 'main';
     const bySchema = new Set(tables.map(schemaOf)).size > 1;
     let current = selectedTable;
+    // How a table reads outside the list: by its plain names, unless that would name two tables,
+    // in which case by its id (which quotes a name holding a dot).
+    const plainName = (/** @type {import('../../src/tableData').TableRef} */ t) =>
+      t.table === undefined ? t.name : t.schema === undefined ? t.table : `${t.schema}.${t.table}`;
     // Lower-cased once: the filter runs on every keystroke over every name. With
     // schema groups a `main` table is searched as `main.<name>` too, so typing
     // the header's name ("main", "main.raw") finds what is listed under it.
     const lowerNames = new Map(tables.map((t) => [
       t.name,
-      (t.schema !== undefined || bySchema ? `${schemaOf(t)}.${t.table ?? t.name}` : t.table ?? t.name).toLocaleLowerCase(),
+      (bySchema && t.schema === undefined ? `main.${plainName(t)}` : plainName(t)).toLocaleLowerCase(),
     ]));
-
-    // How a table reads outside the list: by its plain names, unless that would name two tables,
-    // in which case by its id (which quotes a name holding a dot).
-    const plainName = (/** @type {import('../../src/tableData').TableRef} */ t) =>
-      t.table === undefined ? t.name : t.schema === undefined ? t.table : `${t.schema}.${t.table}`;
     const labelFor = (/** @type {string} */ id) => {
       const ref = tables.find((t) => t.name === id);
       if (!ref) { return id; }

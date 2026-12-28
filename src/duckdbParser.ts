@@ -474,12 +474,15 @@ interface ResultTable {
 }
 const resultTables = new WeakMap<DuckdbHandle, ResultTable>();
 
-/** `"schema"."table"` for a table outside `main`, else `"table"`; see `tableRefs`. */
-function quotedTableName(handle: DuckdbHandle, name: string): string {
+/** The listed table `name` as SQL, `schema.table` outside `main`, each part written by `quote`; see `tableRefs`. */
+function qualifiedName(handle: DuckdbHandle, name: string, quote: (part: string) => string): string {
   const ref = tableRefs.get(handle)?.get(name);
-  return ref?.schema !== undefined
-    ? `${quoteIdentifier(ref.schema)}.${quoteIdentifier(ref.table ?? name)}`
-    : quoteIdentifier(ref?.table ?? name);
+  const table = quote(ref?.table ?? name);
+  return ref?.schema !== undefined ? `${quote(ref.schema)}.${table}` : table;
+}
+
+function quotedTableName(handle: DuckdbHandle, name: string): string {
+  return qualifiedName(handle, name, quoteIdentifier);
 }
 
 
@@ -516,7 +519,7 @@ export function listDuckdbTables(handle: DuckdbHandle): Promise<TableRef[]> {
         name,
         type: row[2] === 'VIEW' ? 'view' : 'table',
         ...(schema !== MAIN_SCHEMA && { schema }),
-        ...((schema !== MAIN_SCHEMA || name !== table) && { table }),
+        ...(name !== table && { table }),
         ...(Number.isFinite(size) && size >= 0 && { approxRows: size }),
       };
     });
@@ -1206,12 +1209,7 @@ function refusal(statementType: StatementType): string {
 
 /** `select * from <table> limit 5`, with the table qualified as the file needs it. */
 export function suggestQuery(handle: DuckdbHandle, tableName: string): string {
-  const ref = tableRefs.get(handle)?.get(tableName);
-  const name =
-    ref?.schema !== undefined
-      ? `${quoteIdentifierIfNeeded(ref.schema)}.${quoteIdentifierIfNeeded(ref.table ?? tableName)}`
-      : quoteIdentifierIfNeeded(ref?.table ?? tableName);
-  return `select * from ${name} limit 5`;
+  return `select * from ${qualifiedName(handle, tableName, quoteIdentifierIfNeeded)} limit 5`;
 }
 
 /**

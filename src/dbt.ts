@@ -603,18 +603,6 @@ export function settledWithin<T>(promise: Promise<T>, ms: number, fallback: () =
   });
 }
 
-/**
- * Waits for the run `latest` returns and, if another one was started meanwhile, for that one too:
- * a superseded workspace scan settles without having published anything.
- */
-export async function untilLatestSettles(latest: () => Promise<void>): Promise<void> {
-  let waited: Promise<void>;
-  do {
-    waited = latest();
-    await waited;
-  } while (waited !== latest());
-}
-
 /** The dbt project and manifest of a DuckDB file: the project above it, else the workspace's only one. */
 async function dbtContextFor(
   dbFilePath: string,
