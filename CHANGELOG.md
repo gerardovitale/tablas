@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A refresh no longer reads a file that has not changed. For a DuckDB file, `↻` still queries the open database again, so views over outside files (`read_parquet`, `read_csv`) show their current rows.
 
 ### Fixed
+- **Preview dbt model** no longer says it could not open a file when a newer preview, a table pick or closing the tab overtook the request, and an older preview that was still loading no longer wins over a newer one for the table already on screen.
+- Closing a DuckDB tab just as its first load finished no longer leaves the database and its temporary copy open.
 - **Preview dbt model** no longer gives up on a large DuckDB file that takes more than 15 s to load, and closing the file, or previewing another model, before it has loaded cancels the earlier request instead of moving a later open to its table.
 - A DuckDB file outside its dbt project, restored as VS Code started, could open without dbt column descriptions: Tablas now waits (at most 2 s) for its search of the workspace's dbt projects.
 - A DuckDB or SQLite file loaded a second time into the same editor no longer leaves the first database open (and, for DuckDB, its temporary copy on disk).

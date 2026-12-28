@@ -2230,6 +2230,29 @@ describe('webview main.js rendering', () => {
         assert.deepStrictEqual(postedMessages.at(-1), { type: 'select-table', table: '"a.b"' });
       });
 
+      it('searches a quoted id by its plain names, and labels the trigger with them', () => {
+        const { dom } = loadWebview();
+        const app = sendTables(dom, [
+          { name: '"a.b"', type: 'table', table: 'a.b' },
+          { name: 'marts."c.d"', type: 'table', schema: 'marts', table: 'c.d' },
+        ]);
+        assert.strictEqual(pickerCurrent(app), 'a.b');
+        const popup = openPickerPopup(app);
+        typeInPicker(dom, popup, 'main.a');
+        assert.deepStrictEqual(listedNames(app), ['a.b']);
+        typeInPicker(dom, popup, 'marts.c');
+        assert.deepStrictEqual(listedNames(app), ['c.d']);
+      });
+
+      it('keeps the quoted id on the trigger when the plain name would name two tables', () => {
+        const { dom } = loadWebview();
+        const app = sendTables(dom, [
+          { name: '"a.b"', type: 'table', table: 'a.b' },
+          { name: 'a.b', type: 'table', schema: 'a', table: 'b' },
+        ]);
+        assert.strictEqual(pickerCurrent(app), '"a.b"');
+      });
+
       it('lists a single non-main schema flat, with qualified names', () => {
         const { dom } = loadWebview();
         const app = sendTables(dom, [

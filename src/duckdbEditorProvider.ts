@@ -162,6 +162,8 @@ export class DuckdbDocument implements vscode.CustomDocument {
    * (`selectedTable`) must end up the same as the webview's.
    */
   selectSeq = 0;
+  /** Table switches still running. */
+  switching = 0;
   /**
    * True once the first load has been attempted (it may have failed or found an
    * empty file, leaving `handle` undefined). A reload may then do the load that
@@ -339,7 +341,7 @@ export class DuckdbEditorProvider
     // The dbt "Preview Model" command: switch this panel to a table of the host's choosing.
     const selectTable = async (target: TableTarget): Promise<RevealOutcome> => {
       if (panelDisposed) {
-        return 'unavailable';
+        return 'cancelled';
       }
       if (!initialLoading && !document.handle && !document.initialLoadDone) {
         // The webview has not said 'ready' yet: the first load will open on it.
@@ -350,14 +352,18 @@ export class DuckdbEditorProvider
           await initialLoading.then(undefined, () => undefined);
         }
         const handle = document.handle;
-        if (panelDisposed || !handle) {
+        if (panelDisposed) {
+          return 'cancelled';
+        }
+        if (!handle) {
           return 'unavailable';
         }
         const ref = findTableRef(await listDuckdbTables(handle), target);
         if (!ref) {
           return 'missing';
         }
-        if (document.selectedTable === ref.name && document.shownRowCount !== undefined) {
+        // With a switch still loading, "on screen" is about to change: select it, which overtakes that one.
+        if (document.switching === 0 && document.selectedTable === ref.name && document.shownRowCount !== undefined) {
           // Already on screen: bringing the panel forward is all there is to do. Re-posting
           // it would throw away the user's filters, scroll position and query result. Only
           // a webview sitting in SQL mode has to be told to give way to the table.
@@ -365,7 +371,11 @@ export class DuckdbEditorProvider
           return 'shown';
         }
         const outcome = await this.handleSelectTable(document, ref.name);
-        if (!outcome || panelDisposed || !outcome.success) {
+        // No outcome: a newer preview or pick overtook this one.
+        if (!outcome || panelDisposed) {
+          return 'cancelled';
+        }
+        if (!outcome.success) {
           // A failure is not pushed: an error page would replace what the user is looking at.
           return 'unavailable';
         }
@@ -381,7 +391,7 @@ export class DuckdbEditorProvider
         }
         return outcome.data.selectedTable === ref.name ? 'shown' : 'missing';
       } catch {
-        return 'unavailable';
+        return panelDisposed ? 'cancelled' : 'unavailable';
       }
     };
     const selectorEntry = { reveal: () => webviewPanel.reveal(), select: selectTable };
@@ -524,6 +534,8 @@ export class DuckdbEditorProvider
         opened.close();
         throw err;
       }
+      // Without its WAL the view may lack changes, so a refresh must read again.
+      const loadedStamp = walSkipped || opened.walDropped ? undefined : await this.unchangedStamp(document, stamp);
       if (document.isDisposed) {
         // The tab was closed while the file was being read: `dispose()` already ran
         // without a handle, so nobody else would ever close this one (and its temp copy).
@@ -533,8 +545,6 @@ export class DuckdbEditorProvider
           errors: [{ type: 'IOError', code: 'Disposed', message: 'The editor was closed while the file was loading.' }],
         };
       }
-      // Without its WAL the view may lack changes, so a refresh must read again.
-      const loadedStamp = walSkipped || opened.walDropped ? undefined : await this.unchangedStamp(document, stamp);
       // Only now: a reload must not swap in while this first read is running.
       this.adopt(document, opened, loadedStamp);
       if (revealedTable !== undefined && data.tableError === undefined && data.selectedTable === revealedTable) {
@@ -803,6 +813,7 @@ export class DuckdbEditorProvider
       return undefined;
     }
     const seq = ++document.selectSeq;
+    document.switching++;
     // A table pick ends the query result: a run still going would only make the pick wait behind it.
     document.queryRun?.controller.abort();
     // ...and the result (if one was still held): its table is dead weight.
@@ -839,6 +850,8 @@ export class DuckdbEditorProvider
         errors: [{ type: 'DuckdbError', code: 'ReadFailed', message }],
         capabilities: { refresh: true },
       };
+    } finally {
+      document.switching--;
     }
   }
 

@@ -3016,8 +3016,19 @@
     // the header's name ("main", "main.raw") finds what is listed under it.
     const lowerNames = new Map(tables.map((t) => [
       t.name,
-      (bySchema && t.schema === undefined ? `main.${t.name}` : t.name).toLocaleLowerCase(),
+      (t.schema !== undefined || bySchema ? `${schemaOf(t)}.${t.table ?? t.name}` : t.table ?? t.name).toLocaleLowerCase(),
     ]));
+
+    // How a table reads outside the list: by its plain names, unless that would name two tables,
+    // in which case by its id (which quotes a name holding a dot).
+    const plainName = (/** @type {import('../../src/tableData').TableRef} */ t) =>
+      t.table === undefined ? t.name : t.schema === undefined ? t.table : `${t.schema}.${t.table}`;
+    const labelFor = (/** @type {string} */ id) => {
+      const ref = tables.find((t) => t.name === id);
+      if (!ref) { return id; }
+      const plain = plainName(ref);
+      return tables.some((t) => t !== ref && plainName(t) === plain) ? id : plain;
+    };
 
     const wrapper = el('div', { class: 'table-selector' });
     const trigger = el('button', {
@@ -3041,11 +3052,12 @@
       const ref = tables.find((t) => t.name === current);
       const type = ref && ref.type === 'view' ? 'view' : 'table';
       trigger.textContent = '';
-      trigger.setAttribute('aria-label', 'Table: ' + current + (type === 'view' ? ' (view)' : ''));
-      trigger.title = current;
+      const label = labelFor(current);
+      trigger.setAttribute('aria-label', 'Table: ' + label + (type === 'view' ? ' (view)' : ''));
+      trigger.title = label;
       trigger.appendChild(tableKindIcon(type));
       const name = el('span', { class: 'picker-name' });
-      name.textContent = current;
+      name.textContent = label;
       trigger.appendChild(name);
       if (type === 'view') {
         const tag = el('span', { class: 'picker-tag' });

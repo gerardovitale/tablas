@@ -397,6 +397,18 @@ describe('DuckdbEditorProvider Integration', () => {
       }
     });
 
+    it('closes the database when the tab closes at the very end of the load', async () => {
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const document = provider.openCustomDocument(fixtureUri('multi-table.duckdb'));
+      (provider as unknown as { unchangedStamp: () => Promise<undefined> }).unchangedStamp = async () => {
+        document.dispose();
+        return undefined;
+      };
+      const outcome = await provider.loadInitial(document);
+      assert.strictEqual(outcome.success, false);
+      assert.strictEqual(document.handle, undefined, 'a handle nobody can close must not be kept');
+    });
+
     it('closes the handle it replaces when the same document is loaded again', async () => {
       const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
       const document = provider.openCustomDocument(fixtureUri('multi-table.duckdb'));
@@ -1432,5 +1444,72 @@ describe('DuckdbEditorProvider reveal before the first load', () => {
   it('gives up on a panel that never starts loading', async () => {
     revealLimits.handshakeMs = 10;
     assert.strictEqual(await provider.revealTable(uri, target), 'unavailable');
+  });
+});
+
+/** "Preview dbt model" requests for a panel that has loaded its file. */
+describe('DuckdbEditorProvider reveal on a loaded panel', () => {
+  const uri = fixtureUri('schemas.duckdb');
+  const marts = { schema: 'main_marts', table: 'orders' };
+  const staging = { schema: 'main_staging', table: 'orders' };
+  let disposePanel: () => void;
+  let provider: DuckdbEditorProvider;
+  let document: DuckdbDocument;
+  let shown: string[];
+
+  beforeEach(async () => {
+    provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+    document = provider.openCustomDocument(uri);
+    const onDispose: (() => void)[] = [];
+    disposePanel = () => onDispose.splice(0).forEach((listener) => listener());
+    let receive!: (message: unknown) => Promise<void>;
+    shown = [];
+    const panel = {
+      webview: {
+        cspSource: 'test',
+        asWebviewUri: (file: vscode.Uri) => file,
+        postMessage: async (message: { type: string; payload?: MultiTableParseOutcome }) => {
+          if (message.type === 'duckdb-data' && message.payload?.success) {
+            shown.push(message.payload.data.selectedTable);
+          }
+          return true;
+        },
+        onDidReceiveMessage: (listener: (message: unknown) => Promise<void>) => {
+          receive = listener;
+          return { dispose: () => undefined };
+        },
+      },
+      visible: true,
+      reveal: () => undefined,
+      onDidDispose: (listener: () => void) => onDispose.push(listener),
+    } as unknown as vscode.WebviewPanel;
+    await provider.resolveCustomEditor(document, panel);
+    await receive({ type: 'ready' });
+  });
+
+  afterEach(() => {
+    disposePanel();
+    document.dispose();
+  });
+
+  it('cancels, without an error, a request that a newer one overtook', async () => {
+    const older = provider.revealTable(uri, marts);
+    const newer = provider.revealTable(uri, staging);
+    assert.deepStrictEqual(await Promise.all([older, newer]), ['cancelled', 'shown']);
+    assert.strictEqual(shown.at(-1), 'main_staging.orders');
+  });
+
+  it('ends on the newer request when that one is the table already on screen', async () => {
+    const older = provider.revealTable(uri, marts);
+    const newer = provider.revealTable(uri, { schema: 'main', table: 'raw_events' });
+    assert.deepStrictEqual(await Promise.all([older, newer]), ['cancelled', 'shown']);
+    assert.strictEqual(document.selectedTable, 'raw_events');
+    assert.strictEqual(shown.at(-1), 'raw_events');
+  });
+
+  it('cancels a request whose panel is closed while it loads', async () => {
+    const reveal = provider.revealTable(uri, marts);
+    disposePanel();
+    assert.strictEqual(await reveal, 'cancelled');
   });
 });

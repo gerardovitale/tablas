@@ -11,6 +11,7 @@ import {
   manifestPath,
   readProject,
   settledWithin,
+  untilLatestSettles,
   type DbtRelation,
 } from './dbt';
 import type { DuckdbEditorProvider } from './duckdbEditorProvider';
@@ -27,8 +28,8 @@ const EXCLUDE = '**/{node_modules,.git,dbt_packages}/**';
 
 let projectRoots: readonly string[] = [];
 
-/** Settles when the first scan is done (at once when dbt support was never registered). */
-let firstScan: Promise<void> = Promise.resolve();
+/** The newest scan (settled at once when dbt support was never registered). */
+let lastScan: Promise<void> = Promise.resolve();
 
 /** Longest a table waits for that scan: a huge workspace must not hold it back. */
 const FIRST_SCAN_WAIT_MS = 2_000;
@@ -39,7 +40,7 @@ const FIRST_SCAN_WAIT_MS = 2_000;
  */
 export function dbtProjectRootsReady(): Promise<readonly string[]> {
   return settledWithin(
-    firstScan.then(() => projectRoots),
+    untilLatestSettles(() => lastScan).then(() => projectRoots),
     FIRST_SCAN_WAIT_MS,
     () => projectRoots
   );
@@ -77,15 +78,18 @@ export function registerDbtSupport(context: vscode.ExtensionContext, provider: D
     projectRoots = roots;
     await vscode.commands.executeCommand('setContext', 'tablas.dbtProject', roots.length > 0);
   };
-  firstScan = scan();
-  void firstScan.then(undefined, () => undefined);
+  const rescan = (): void => {
+    lastScan = scan();
+    void lastScan.then(undefined, () => undefined);
+  };
+  rescan();
 
   const watcher = vscode.workspace.createFileSystemWatcher(`**/${DBT_PROJECT_FILE}`);
   context.subscriptions.push(
     watcher,
-    watcher.onDidCreate(() => void scan()),
-    watcher.onDidDelete(() => void scan()),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => void scan()),
+    watcher.onDidCreate(rescan),
+    watcher.onDidDelete(rescan),
+    vscode.workspace.onDidChangeWorkspaceFolders(rescan),
     vscode.commands.registerCommand('tablas.previewDbtModel', (uri?: vscode.Uri) => previewDbtModel(provider, uri))
   );
 }
