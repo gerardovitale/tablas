@@ -2217,6 +2217,19 @@ describe('webview main.js rendering', () => {
         assert.deepStrictEqual(listedNames(app), ['raw_events'], 'the plain name still works');
       });
 
+      it('shows the plain name of a main table whose id is quoted, and picks it by that id', () => {
+        const { dom, postedMessages } = loadWebview();
+        const app = sendTables(dom, [
+          { name: 'other', type: 'table' },
+          { name: '"a.b"', type: 'table', table: 'a.b' },
+          { name: 'a.b', type: 'table', schema: 'a', table: 'b' },
+        ]);
+        openPickerPopup(app);
+        assert.deepStrictEqual(listedNames(app), ['other', 'a.b', 'b']);
+        app.querySelectorAll<HTMLElement>('.table-picker-option')[1].click();
+        assert.deepStrictEqual(postedMessages.at(-1), { type: 'select-table', table: '"a.b"' });
+      });
+
       it('lists a single non-main schema flat, with qualified names', () => {
         const { dom } = loadWebview();
         const app = sendTables(dom, [

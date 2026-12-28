@@ -2,6 +2,7 @@ import * as assert from 'assert';
 import { DuckDBInstance } from '@duckdb/node-api';
 import {
   DUCKDB_NON_UNRESERVED_KEYWORDS,
+  duckdbTableId,
   FALLBACK_VIEW_NAME,
   quoteIdentifier,
   quoteIdentifierIfNeeded,
@@ -99,6 +100,34 @@ describe('the keyword list matches the bundled DuckDB', () => {
     } finally {
       connection.closeSync();
       instance.closeSync();
+    }
+  });
+});
+
+describe('duckdbTableId', () => {
+  it('is the bare name in main and schema.table elsewhere, for ordinary names', () => {
+    assert.strictEqual(duckdbTableId(undefined, 'orders'), 'orders');
+    assert.strictEqual(duckdbTableId('main_marts', 'orders'), 'main_marts.orders');
+    assert.strictEqual(duckdbTableId('my schema', 'odd "name"'), 'my schema.odd "name"');
+  });
+
+  it('quotes a part that holds a dot or starts with a quote', () => {
+    assert.strictEqual(duckdbTableId(undefined, 'a.b'), '"a.b"');
+    assert.strictEqual(duckdbTableId('a', 'b'), 'a.b');
+    assert.strictEqual(duckdbTableId(undefined, '"x"'), '"""x"""');
+    assert.strictEqual(duckdbTableId('s.t', 'u'), '"s.t".u');
+  });
+
+  it('never gives two tables the same id', () => {
+    const parts = ['a', 'b', 'a.b', 'b.c', 'a.b.c', 'c', '"a', '"a.b"', 'a"', '"', '.', '"".""', 'a.', '.b', ''];
+    const seen = new Map<string, string>();
+    for (const schema of [undefined, ...parts]) {
+      for (const table of parts) {
+        const id = duckdbTableId(schema, table);
+        const key = JSON.stringify([schema ?? null, table]);
+        assert.strictEqual(seen.get(id), undefined, `${key} and ${seen.get(id)} share ${id}`);
+        seen.set(id, key);
+      }
     }
   });
 });

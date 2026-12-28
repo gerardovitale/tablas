@@ -50,7 +50,7 @@ import { SORT_ROW_NUMBER } from './sort';
 import { QUERY_CANCELLED_MESSAGE, RESULT_GONE_REASON, type QueryOutcome } from './queryMessage';
 import { describeSniffedFormat, looksLikeSuffix, sniffFormat } from './formatSniff';
 import { leadingWords } from './sqlScan';
-import { quoteIdentifier, quoteIdentifierIfNeeded, quoteSqlString } from './sqlNames';
+import { duckdbTableId, quoteIdentifier, quoteIdentifierIfNeeded, quoteSqlString } from './sqlNames';
 import {
   clampMaxRows,
   emptyMultiTableData,
@@ -479,7 +479,7 @@ function quotedTableName(handle: DuckdbHandle, name: string): string {
   const ref = tableRefs.get(handle)?.get(name);
   return ref?.schema !== undefined
     ? `${quoteIdentifier(ref.schema)}.${quoteIdentifier(ref.table ?? name)}`
-    : quoteIdentifier(name);
+    : quoteIdentifier(ref?.table ?? name);
 }
 
 
@@ -511,10 +511,12 @@ export function listDuckdbTables(handle: DuckdbHandle): Promise<TableRef[]> {
       const schema = String(row[0]);
       const table = String(row[1]);
       const size = row[3] === null || row[3] === undefined ? NaN : Number(row[3]);
+      const name = duckdbTableId(schema === MAIN_SCHEMA ? undefined : schema, table);
       return {
-        name: schema === MAIN_SCHEMA ? table : `${schema}.${table}`,
+        name,
         type: row[2] === 'VIEW' ? 'view' : 'table',
-        ...(schema !== MAIN_SCHEMA && { schema, table }),
+        ...(schema !== MAIN_SCHEMA && { schema }),
+        ...((schema !== MAIN_SCHEMA || name !== table) && { table }),
         ...(Number.isFinite(size) && size >= 0 && { approxRows: size }),
       };
     });
@@ -1208,7 +1210,7 @@ export function suggestQuery(handle: DuckdbHandle, tableName: string): string {
   const name =
     ref?.schema !== undefined
       ? `${quoteIdentifierIfNeeded(ref.schema)}.${quoteIdentifierIfNeeded(ref.table ?? tableName)}`
-      : quoteIdentifierIfNeeded(tableName);
+      : quoteIdentifierIfNeeded(ref?.table ?? tableName);
   return `select * from ${name} limit 5`;
 }
 

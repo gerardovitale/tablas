@@ -40,6 +40,17 @@ export function quoteIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+/**
+ * The id of a DuckDB table (`TableRef.name`): `table` in `main`, else `schema.table`. A part that
+ * holds a dot or starts with a quote is quoted, so two tables never share an id (`main."a.b"` is
+ * `"a.b"`, table `b` of schema `a` is `a.b`). It depends on the table's own names only, so a
+ * refresh that adds another table cannot change what an id means.
+ */
+export function duckdbTableId(schema: string | undefined, table: string): string {
+  const part = (name: string): string => (name.includes('.') || name.startsWith('"') ? quoteIdentifier(name) : name);
+  return schema === undefined ? part(table) : `${part(schema)}.${part(table)}`;
+}
+
 /** `text` as a single-quoted SQL string literal (embedded quotes doubled). */
 export function quoteSqlString(text: string): string {
   return `'${text.replace(/'/g, "''")}'`;

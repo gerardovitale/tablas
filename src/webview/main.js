@@ -3192,7 +3192,8 @@
             option.appendChild(tableKindIcon(table.type === 'view' ? 'view' : 'table'));
             const name = el('span', { class: 'picker-name' });
             // Under a schema header the short name is enough; the full one is the tooltip.
-            appendHighlighted(name, bySchema && table.table !== undefined ? table.table : table.name, query);
+            const short = table.table !== undefined && (bySchema || table.schema === undefined);
+            appendHighlighted(name, short ? /** @type {string} */ (table.table) : table.name, query);
             option.appendChild(name);
             if (table.type === 'view') {
               const tag = el('span', { class: 'picker-tag' });

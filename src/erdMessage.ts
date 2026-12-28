@@ -127,7 +127,9 @@ export function buildErdPayload(model: ErdModel, request: GetErdMessage): ErdPay
       .map((table) => ({
         name: table.name,
         type: table.type === 'view' ? 'view' : 'table',
-        ...(table.schema !== undefined && table.schema !== MAIN_SCHEMA && { schema: table.schema, table: table.table }),
+        ...(table.schema !== undefined && table.schema !== MAIN_SCHEMA && { schema: table.schema }),
+        // What the picker shows when the id is not the plain name (schema-qualified or quoted).
+        ...(table.name !== table.table && { table: table.table }),
       }));
     const inSchemaNames = new Set(inSchema.map((table) => table.name));
     const noForeignKeys = !model.edges.some((edge) => !edge.origin && inSchemaNames.has(edge.from));

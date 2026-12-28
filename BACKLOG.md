@@ -97,10 +97,6 @@ The host does `COUNT(*)`, a `maxRows` read and the dbt descriptions for the sele
 
 `COPY .. TO` is refused on purpose (see CLAUDE.md, "SQL box"). A result export (CSV) would be its own button: host-side write to a path the user picks in a save dialog, never from SQL text.
 
-### Q-5 · Table ids can collide when a `main` table name contains a dot · P3 · S
-
-`TableRef.name` for a table outside `main` is `schema.table`, so a `main` table `"a.b"` and table `b` in schema `a` get the same id, and the picker, reads, stats and filters resolve both to the last one listed (silent wrong data). Same for a schema name with a dot. Acceptance: an unambiguous id for non-`main` refs (or qualify the `main` one on a duplicate), with a fixture holding both.
-
 ### Q-7 · Per-file last-table entries are never pruned · P3 · S
 
 `tablas.lastTable:<uri>` stays in `workspaceState` for every file ever opened. (The SQL box no longer stores query text, so there are no `tablas.lastQuery:*` keys to prune; no build that wrote them was ever published.) Acceptance: cap the number of remembered files (drop the least recently used) or drop entries for files that no longer exist.
@@ -246,7 +242,7 @@ Prove the shape before building on it. Acceptance:
 
 Needs PG-1. Acceptance:
 - Command "Tablas: Connect to Postgres" (host/port/database/user/SSL mode, password to SecretStorage), a saved-connections quick pick, and a virtual-URI custom editor (`postgresParser.ts` + `postgresEditorProvider.ts`, parallel to `duckdbParser.ts`/`duckdbEditorProvider.ts`) producing `MultiTableParseOutcome`.
-- The table picker lists schemas, tables, views and materialized views from `pg_catalog`, with `TableRef.approxRows` from `pg_class.reltuples` (no scan) and the same `schema.table` naming as DuckDB (see Q-5 for the collision caveat).
+- The table picker lists schemas, tables, views and materialized views from `pg_catalog`, with `TableRef.approxRows` from `pg_class.reltuples` (no scan) and the same `schema.table` naming as DuckDB (`duckdbTableId` in `src/sqlNames.ts` quotes a part that holds a dot, so ids cannot collide).
 - Read-only session, `statement_timeout` and a `maxRows` cap on every read; manual refresh only (`↻`, `tablas.refresh`); the last table per connection is remembered like DuckDB's.
 - Stats and filters: either implemented (PG-4) or the webview gains capability gating, so the MVP never shows boxes that do nothing. Decide this before building (see "Open questions").
 - Workspace Trust: connect refused or restricted in an untrusted workspace; `packageManifest.test.ts` updated.

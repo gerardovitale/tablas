@@ -128,13 +128,14 @@ export interface TableRef {
   /**
    * Unique id of the table within the source: what `select-table`, stats and
    * filter requests carry. For a DuckDB table outside the `main` schema it is
-   * `schema.table`; everything else keeps its bare name.
+   * `schema.table`, with a part that holds a dot quoted (`duckdbTableId`);
+   * everything else keeps its bare name.
    */
   name: string;
   type: 'table' | 'view';
   /** Schema, only for a table outside `main` (DuckDB); a ref without one is in `main`. */
   schema?: string;
-  /** The unqualified table name; set together with `schema`. */
+  /** The unqualified table name; set together with `schema`, or when `name` is its quoted form. */
   table?: string;
   /**
    * Approximate row count from the engine's own table statistics, without
