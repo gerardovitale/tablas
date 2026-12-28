@@ -15,7 +15,7 @@ import {
   type ErdModel,
   type ErdTable,
 } from '../../src/erd';
-import { buildErdPayload, isGetErdMessage } from '../../src/erdMessage';
+import { buildErdPayload, ERD_OUTSIDE_NOTE, isGetErdMessage } from '../../src/erdMessage';
 import { sqliteErdModel } from '../../src/sqliteErd';
 import { openSqliteDatabase, type SqliteHandle } from '../../src/sqliteParser';
 
@@ -93,11 +93,12 @@ describe('selectSubgraph', () => {
     assert.deepStrictEqual(sub.edges.map((e) => `${e.from}->${e.to}`), ['b->a']);
   });
 
-  it('ignores a focus that is not in the schema', () => {
+  it('draws the schema of a focus that is in another one, and ignores an unknown focus', () => {
     const other = { ...chain(), schemas: ['main', 'x'], tables: [...chain().tables, table('x.t', ['id'], { schema: 'x', table: 't' })] };
-    const sub = selectSubgraph(other, { schema: 'main', focus: 'x.t' });
-    assert.strictEqual(sub.focus, undefined);
-    assert.strictEqual(sub.tables.length, 5);
+    const elsewhere = selectSubgraph(other, { schema: 'main', focus: 'x.t' });
+    assert.deepStrictEqual([elsewhere.schema, elsewhere.focus, elsewhere.tables.map((t) => t.name)], ['x', 'x.t', ['x.t']]);
+    const unknown = selectSubgraph(other, { schema: 'main', focus: 'nope' });
+    assert.deepStrictEqual([unknown.schema, unknown.focus, unknown.tables.length], ['main', undefined, 5]);
   });
 
   it('keeps a table with no relationship out of a focused view unless it is the focus', () => {
@@ -241,6 +242,77 @@ describe('erdToMermaid', () => {
   });
 });
 
+describe('relationships the database does not declare', () => {
+  /** marts.orders -> staging.customers (dbt), staging.customers -> staging.regions (declared). */
+  const warehouse = (): ErdModel => ({
+    schemas: ['marts', 'staging'],
+    tables: [
+      table('marts.orders', ['id', 'customer_id'], { schema: 'marts', table: 'orders' }),
+      table('staging.customers', ['id', 'region_id'], { schema: 'staging', table: 'customers' }),
+      table('staging.regions', ['id'], { schema: 'staging', table: 'regions' }),
+    ],
+    edges: [
+      { ...edge('staging.customers', 'staging.regions', 'region_id'), origin: undefined },
+      { ...edge('marts.orders', 'staging.customers', 'customer_id'), origin: 'dbt-test' },
+    ],
+  });
+
+  it('brings in the table of another schema, only as far as it is directly related', () => {
+    const marts = selectSubgraph(warehouse(), { schema: 'marts' });
+    assert.deepStrictEqual(marts.tables.map((t) => t.name), ['marts.orders', 'staging.customers']);
+    assert.strictEqual(marts.edges.length, 1);
+    const staging = selectSubgraph(warehouse(), { schema: 'staging' });
+    assert.deepStrictEqual(staging.tables.map((t) => t.name), ['marts.orders', 'staging.customers', 'staging.regions']);
+  });
+
+  it('follows a focus across schemas', () => {
+    const near = selectSubgraph(warehouse(), { schema: 'marts', focus: 'marts.orders', hops: 2 });
+    assert.deepStrictEqual(near.tables.map((t) => t.name), ['marts.orders', 'staging.customers', 'staging.regions']);
+    const switched = selectSubgraph(warehouse(), { schema: 'marts', focus: 'staging.customers' });
+    assert.strictEqual(switched.schema, 'staging');
+  });
+
+  it('names an outside table with its schema and marks the line, without an FK mark', () => {
+    const layout = layoutErd(selectSubgraph(warehouse(), { schema: 'marts' }));
+    assert.deepStrictEqual(layout.nodes.map((n) => [n.label, n.title]), [
+      ['orders', 'marts.orders'],
+      ['staging.customers', 'staging.customers'],
+    ]);
+    assert.strictEqual(layout.edges[0].undeclared, true);
+    assert.strictEqual(layout.edges[0].label, 'orders(customer_id) → staging.customers(id) (dbt relationships test)');
+    assert.ok(layout.nodes[0].rows.every((row) => !row.fk));
+  });
+
+  it('keeps the columns of an undeclared relationship among those shown of a wide table', () => {
+    const columns = Array.from({ length: erdLimits.maxShownColumns + 5 }, (_, i) => `c${i}`);
+    const wide: ErdModel = model([table('w', columns), table('p')], [{ ...edge('w', 'p', columns.at(-1)), origin: 'dbt-test' }]);
+    const rows = layoutErd(selectSubgraph(wide, { schema: 'main' })).nodes[0].rows;
+    assert.ok(rows.some((row) => row.label === columns.at(-1)));
+  });
+
+  it('writes a dotted Mermaid line that says where it comes from', () => {
+    const text = erdToMermaid(selectSubgraph(warehouse(), { schema: 'marts' }));
+    assert.ok(text.includes('staging_customers["staging.customers"] {'), text);
+    assert.ok(text.includes('staging_customers |o..o{ orders : "customer_id (dbt relationships test)"'), text);
+    assert.ok(!text.includes('FK'), text);
+  });
+
+  it('says what the dotted lines are, and still that no key is declared', () => {
+    const marts = buildErdPayload(warehouse(), { type: 'get-erd', seq: 1, schema: 'marts' });
+    assert.match(marts.undeclaredNote!, /Dotted lines come from dbt/);
+    assert.strictEqual(marts.noForeignKeys, true);
+    assert.deepStrictEqual(marts.relationships!.map((r) => r.text), [
+      'orders(customer_id) → staging.customers(id) (dbt relationships test)',
+    ]);
+    assert.deepStrictEqual(marts.tables.map((t) => t.name), ['marts.orders']);
+    const staging = buildErdPayload(warehouse(), { type: 'get-erd', seq: 2, schema: 'staging' });
+    assert.strictEqual(staging.noForeignKeys, undefined);
+    const switched = buildErdPayload(warehouse(), { type: 'get-erd', seq: 3, schema: 'marts', focus: 'staging.regions' });
+    assert.deepStrictEqual([switched.schema, switched.focus], ['staging', 'staging.regions']);
+    assert.strictEqual(switched.undeclaredNote, undefined);
+  });
+});
+
 describe('isGetErdMessage', () => {
   it('accepts a well-formed request and rejects the rest', () => {
     assert.ok(isGetErdMessage({ type: 'get-erd', seq: 1 }));
@@ -279,6 +351,27 @@ describe('buildErdPayload', () => {
     assert.strictEqual(part.tooLarge, undefined);
     assert.deepStrictEqual(part.layout!.nodes.map((n) => n.name).sort(), ['t0', 't1', 't2']);
     assert.strictEqual(part.focus, 't0');
+  });
+
+  it('leaves outside tables out when only they put a schema over the limit', () => {
+    const local = Array.from({ length: 2 }, (_, i) => table(`t${i}`, ['id', 'p']));
+    const outside = Array.from({ length: erdLimits.maxLayoutTables }, (_, i) =>
+      table(`x.c${i}`, ['id', 'p'], { schema: 'x', table: `c${i}` })
+    );
+    const m: ErdModel = {
+      schemas: ['main', 'x'],
+      tables: [...local, ...outside],
+      edges: [edge('t1', 't0', 'p'), ...outside.map((t) => edge(t.name, 't0', 'p'))],
+    };
+    const whole = buildErdPayload(m, { type: 'get-erd', seq: 1 });
+    assert.strictEqual(whole.tooLarge, undefined);
+    assert.deepStrictEqual(whole.layout!.nodes.map((n) => n.name).sort(), ['t0', 't1']);
+    assert.strictEqual(whole.relationships!.length, 1);
+    assert.strictEqual(whole.outsideNote, ERD_OUTSIDE_NOTE);
+    // A schema of exactly the limit loses its one outside parent rather than being refused.
+    const other = buildErdPayload(m, { type: 'get-erd', seq: 2, schema: 'x' });
+    assert.strictEqual(other.layout!.nodes.length, erdLimits.maxLayoutTables);
+    assert.strictEqual(other.outsideNote, ERD_OUTSIDE_NOTE);
   });
 
   it('also refuses a focus whose neighbourhood is too large', () => {

@@ -1,3 +1,5 @@
+import type { DbtRelationship } from './dbt';
+import { withDbtEdges } from './dbtErd';
 import { addMissingTable, erdLimits, makeErdModel, schemaOf, type ErdColumn, type ErdEdge, type ErdModel, type ErdTable } from './erd';
 import { listDuckdbTables, runExclusive, type DuckdbHandle } from './duckdbParser';
 import { buildErdPayload, erdErrorPayload, ERD_UNAVAILABLE_MESSAGE, type ErdPayload, type GetErdMessage } from './erdMessage';
@@ -125,12 +127,17 @@ export function forgetDuckdbErd(handle: DuckdbHandle): void {
 }
 
 /** The answer to a `get-erd` request: the diagram, or the error text (never a stack). */
-export async function duckdbErdPayload(message: GetErdMessage, handle: DuckdbHandle | undefined): Promise<ErdPayload> {
+export async function duckdbErdPayload(
+  message: GetErdMessage,
+  handle: DuckdbHandle | undefined,
+  dbt?: { relationships: readonly DbtRelationship[]; catalog: string }
+): Promise<ErdPayload> {
   if (!handle) {
     return erdErrorPayload(message, ERD_UNAVAILABLE_MESSAGE);
   }
   try {
-    return buildErdPayload(await duckdbErdModel(handle), message);
+    const model = await duckdbErdModel(handle);
+    return buildErdPayload(dbt ? withDbtEdges(model, dbt.relationships, dbt.catalog) : model, message);
   } catch (err) {
     return erdErrorPayload(message, errorMessage(err));
   }

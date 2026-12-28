@@ -850,6 +850,28 @@ describe('DuckdbEditorProvider Integration', () => {
       }
     });
 
+    it('adds what the dbt project states about a file it built, as dotted relationships', async () => {
+      // A project of its own, so the result does not depend on the workspace's dbt projects.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-dbterd-'));
+      const fixtures = path.join(process.cwd(), 'test', 'fixtures');
+      fs.cpSync(path.join(fixtures, 'dbt'), dir, { recursive: true });
+      fs.copyFileSync(path.join(fixtures, 'schemas.duckdb'), path.join(dir, 'schemas.duckdb'));
+      const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
+      const document = provider.openCustomDocument(vscode.Uri.file(path.join(dir, 'schemas.duckdb')));
+      try {
+        await provider.loadInitial(document);
+        const payload = await provider.handleGetErd(document, { type: 'get-erd', seq: 1, schema: 'main_marts' });
+        assert.deepStrictEqual(payload.relationships!.map((r) => r.text), [
+          'orders(id) → main_staging.orders(id) (dbt relationships test)',
+        ]);
+        assert.ok(payload.mermaid!.includes('..o{'), payload.mermaid);
+        assert.ok(payload.undeclaredNote);
+      } finally {
+        document.dispose();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('answers the error text when the file is not open', async () => {
       const provider = new DuckdbEditorProvider({ extensionPath: process.cwd() } as vscode.ExtensionContext);
       const unopened = provider.openCustomDocument(fixtureUri('erd.duckdb'));

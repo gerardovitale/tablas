@@ -1,3 +1,4 @@
+import type { DbtRelationshipOrigin } from './dbt';
 import { MAIN_SCHEMA } from './tableData';
 
 /**
@@ -79,7 +80,15 @@ export interface ErdEdge {
   /** `ErdTable.name` of the table it points to. */
   to: string;
   toColumns: string[];
+  /** Absent for a key the database declares; else where the relationship comes from. */
+  origin?: DbtRelationshipOrigin;
 }
+
+/** How an undeclared relationship is named in the list, the tooltip and the Mermaid text. */
+export const ERD_ORIGIN_LABELS: Record<DbtRelationshipOrigin, string> = {
+  'dbt-constraint': 'dbt foreign_key constraint',
+  'dbt-test': 'dbt relationships test',
+};
 
 export interface ErdModel {
   tables: ErdTable[];
@@ -132,9 +141,11 @@ export type ErdHops = 1 | 2 | 'all';
 
 export interface ErdSelection {
   schema: string;
-  /** `ErdTable.name` to centre on; unknown or outside the schema = the whole schema. */
+  /** `ErdTable.name` to centre on, in any schema (its schema is then drawn); unknown = the whole `schema`. */
   focus?: string;
   hops?: ErdHops;
+  /** `false` leaves other schemas' tables out of a whole-schema selection. */
+  outside?: boolean;
 }
 
 /** True when every key column of the child is NOT NULL: each child has exactly one parent (`||`, not `|o`). */
@@ -143,32 +154,50 @@ export function edgeRequired(child: ErdTable, edge: ErdEdge): boolean {
 }
 
 export interface ErdSubgraph {
+  /** The schema drawn; tables of another one are there because a relationship leads to them. */
+  schema: string;
   tables: ErdTable[];
   edges: ErdEdge[];
   /** The focus actually used (undefined when none was asked for or it was not found). */
   focus?: string;
 }
 
+/** The name of `table` in a diagram of `schema`: qualified when it belongs to another schema. */
+export function shownName(table: ErdTable, schema: string): string {
+  return schemaOf(table) === schema ? table.table : `${schemaOf(table)}.${table.table}`;
+}
+
+/** `child(cols) → parent(cols)`, naming where an undeclared relationship comes from. */
+export function edgeText(edge: ErdEdge, child: ErdTable, parent: ErdTable, schema: string): string {
+  const text = `${shownName(child, schema)}(${edge.fromColumns.join(', ')}) → ${shownName(parent, schema)}(${edge.toColumns.join(', ')})`;
+  return edge.origin ? `${text} (${ERD_ORIGIN_LABELS[edge.origin]})` : text;
+}
+
 /**
- * The tables of one schema, or of the neighbourhood of `focus` in it (edges followed in both
- * directions, `hops` steps; `'all'` = the whole connected component). Order is the model's.
+ * The tables of one schema, plus those of another one that a relationship joins to them; or the
+ * neighbourhood of `focus` (edges followed in both directions, across schemas, `hops` steps; `'all'`
+ * = the whole connected component), which draws the focus table's schema. Order is the model's.
  */
 export function selectSubgraph(model: ErdModel, selection: ErdSelection): ErdSubgraph {
   const hops: ErdHops = selection.hops ?? 1;
-  const inSchema = model.tables.filter((table) => schemaOf(table) === selection.schema);
-  const names = new Set(inSchema.map((table) => table.name));
-  const edges = model.edges.filter((edge) => names.has(edge.from) && names.has(edge.to));
-  const focus = selection.focus !== undefined && names.has(selection.focus) ? selection.focus : undefined;
-  if (focus === undefined) {
-    return { tables: inSchema, edges };
+  const focused = selection.focus === undefined ? undefined : model.tables.find((table) => table.name === selection.focus);
+  if (focused === undefined) {
+    const inSchema = new Set(model.tables.filter((table) => schemaOf(table) === selection.schema).map((table) => table.name));
+    const edges = model.edges.filter((edge) =>
+      selection.outside === false
+        ? inSchema.has(edge.from) && inSchema.has(edge.to)
+        : inSchema.has(edge.from) || inSchema.has(edge.to)
+    );
+    const shown = new Set([...inSchema, ...edges.flatMap((edge) => [edge.from, edge.to])]);
+    return { schema: selection.schema, tables: model.tables.filter((table) => shown.has(table.name)), edges };
   }
   const neighbours = new Map<string, string[]>();
-  for (const edge of edges) {
+  for (const edge of model.edges) {
     (neighbours.get(edge.from) ?? neighbours.set(edge.from, []).get(edge.from)!).push(edge.to);
     (neighbours.get(edge.to) ?? neighbours.set(edge.to, []).get(edge.to)!).push(edge.from);
   }
-  const reached = new Set<string>([focus]);
-  let frontier = [focus];
+  const reached = new Set<string>([focused.name]);
+  let frontier = [focused.name];
   const limit = hops === 'all' ? Infinity : hops;
   for (let step = 0; step < limit && frontier.length > 0; step++) {
     const next: string[] = [];
@@ -183,9 +212,10 @@ export function selectSubgraph(model: ErdModel, selection: ErdSelection): ErdSub
     frontier = next;
   }
   return {
-    tables: inSchema.filter((table) => reached.has(table.name)),
-    edges: edges.filter((edge) => reached.has(edge.from) && reached.has(edge.to)),
-    focus,
+    schema: schemaOf(focused),
+    tables: model.tables.filter((table) => reached.has(table.name)),
+    edges: model.edges.filter((edge) => reached.has(edge.from) && reached.has(edge.to)),
+    focus: focused.name,
   };
 }
 
@@ -299,6 +329,8 @@ export interface ErdLayoutEdge {
   label: string;
   /** Every column of the key is NOT NULL: the child must have a parent. */
   required: boolean;
+  /** The database does not declare it (see `ErdEdge.origin`): drawn dotted. */
+  undeclared?: boolean;
   selfLoop?: boolean;
 }
 
@@ -320,19 +352,23 @@ const NODE_GAP = 3;
 const RANK_GAP = 10;
 const PACK_GAP = 4;
 
-function columnsOfEdges(edges: readonly ErdEdge[]): { fk: Map<string, Set<string>>; ref: Map<string, Set<string>> } {
+/** Per table: `fk`, the child columns of declared keys; `used`, every column an edge of any origin touches. */
+function columnsOfEdges(edges: readonly ErdEdge[]): { fk: Map<string, Set<string>>; used: Map<string, Set<string>> } {
   const fk = new Map<string, Set<string>>();
-  const ref = new Map<string, Set<string>>();
+  const used = new Map<string, Set<string>>();
   const add = (map: Map<string, Set<string>>, table: string, columns: readonly string[]) => {
     const set = map.get(table) ?? new Set<string>();
     map.set(table, set);
     columns.forEach((column) => set.add(column));
   };
   for (const edge of edges) {
-    add(fk, edge.from, edge.fromColumns);
-    add(ref, edge.to, edge.toColumns);
+    if (!edge.origin) {
+      add(fk, edge.from, edge.fromColumns);
+    }
+    add(used, edge.from, edge.fromColumns);
+    add(used, edge.to, edge.toColumns);
   }
-  return { fk, ref };
+  return { fk, used };
 }
 
 /** Which columns of a table are drawn (in the table's order): keys and edge columns first, then the rest. */
@@ -362,8 +398,8 @@ interface SizedNode {
   moreRow: number;
 }
 
-function sizeNode(table: ErdTable, fkColumns: ReadonlySet<string>, refColumns: ReadonlySet<string>): SizedNode {
-  const mustShow = new Set<string>([...fkColumns, ...refColumns]);
+/** `mustShow`: the columns a relationship uses; `fkColumns`: those of a declared foreign key. */
+function sizeNode(table: ErdTable, schema: string, fkColumns: ReadonlySet<string>, mustShow: ReadonlySet<string>): SizedNode {
   const shown = shownColumns(table, mustShow);
   const hidden = table.columns.length - shown.length;
   const rows: ErdLayoutRow[] = shown.map((column) => {
@@ -385,7 +421,8 @@ function sizeNode(table: ErdTable, fkColumns: ReadonlySet<string>, refColumns: R
     moreRow = rows.length;
     rows.push({ label: `… ${hidden} more`, typeLabel: '', more: true });
   }
-  const label = clipLabel(table.table, erdLimits.maxLabel);
+  const name = shownName(table, schema);
+  const label = clipLabel(name, erdLimits.maxLabel);
   const nameWidth = Math.max(0, ...rows.map((row) => displayWidth(row.label)));
   const typeWidth = Math.max(0, ...rows.map((row) => displayWidth(row.typeLabel)));
   const bodyWidth = MARK_CELLS + nameWidth + (typeWidth > 0 ? TYPE_GAP + typeWidth : 0);
@@ -394,7 +431,7 @@ function sizeNode(table: ErdTable, fkColumns: ReadonlySet<string>, refColumns: R
     node: {
       name: table.name,
       label,
-      title: table.schema !== undefined && table.schema !== MAIN_SCHEMA ? `${table.schema}.${table.table}` : table.table,
+      title: table.schema !== undefined && table.schema !== MAIN_SCHEMA ? `${table.schema}.${table.table}` : name,
       type: table.type,
       x: 0,
       y: 0,
@@ -435,8 +472,10 @@ function components(count: number, pairs: ReadonlyArray<readonly [number, number
  * dagre's habit of stacking every lone table in one column does not decide the shape.
  */
 export function layoutErd(subgraph: ErdSubgraph): ErdLayout {
-  const { fk, ref } = columnsOfEdges(subgraph.edges);
-  const sized = subgraph.tables.map((table) => sizeNode(table, fk.get(table.name) ?? new Set(), ref.get(table.name) ?? new Set()));
+  const { fk, used } = columnsOfEdges(subgraph.edges);
+  const sized = subgraph.tables.map((table) =>
+    sizeNode(table, subgraph.schema, fk.get(table.name) ?? new Set(), used.get(table.name) ?? new Set())
+  );
   const indexOf = new Map(subgraph.tables.map((table, index) => [table.name, index] as const));
   const tableByName = new Map(subgraph.tables.map((table) => [table.name, table] as const));
 
@@ -532,8 +571,9 @@ export function layoutErd(subgraph: ErdSubgraph): ErdLayout {
       to: edge.to,
       fromRow: rowIn(sized[a], edge.fromColumns[0]),
       toRow: rowIn(sized[b], edge.toColumns[0]),
-      label: `${child.table}(${edge.fromColumns.join(', ')}) → ${tableByName.get(edge.to)!.table}(${edge.toColumns.join(', ')})`,
+      label: edgeText(edge, child, tableByName.get(edge.to)!, subgraph.schema),
       required,
+      ...(edge.origin && { undeclared: true }),
       ...(a === b && { selfLoop: true }),
     });
   }
@@ -568,7 +608,7 @@ export function erdToMermaid(subgraph: ErdSubgraph): string {
   const ids = new Map<string, string>();
   const taken = new Set<string>();
   for (const table of subgraph.tables) {
-    const base = mermaidWord(table.table, 'table');
+    const base = mermaidWord(shownName(table, subgraph.schema), 'table');
     let id = base;
     for (let n = 2; taken.has(id); n++) {
       id = `${base}_${n}`;
@@ -580,7 +620,8 @@ export function erdToMermaid(subgraph: ErdSubgraph): string {
   const lines = ['erDiagram'];
   for (const table of subgraph.tables) {
     const id = ids.get(table.name)!;
-    const alias = id === table.table ? '' : `["${mermaidString(table.table)}"]`;
+    const name = shownName(table, subgraph.schema);
+    const alias = id === name ? '' : `["${mermaidString(name)}"]`;
     const columns = table.columns.slice(0, erdLimits.maxColumns);
     if (columns.length === 0) {
       lines.push(`  ${id}${alias}`);
@@ -610,7 +651,10 @@ export function erdToMermaid(subgraph: ErdSubgraph): string {
     }
     const required = edgeRequired(child, edge);
     const left = required ? '||' : '|o';
-    lines.push(`  ${ids.get(edge.to)} ${left}--o{ ${ids.get(edge.from)} : "${mermaidString(edge.fromColumns.join(', '))}"`);
+    // A dotted (non-identifying) line for what the database does not declare.
+    const line = edge.origin ? '..' : '--';
+    const label = edge.fromColumns.join(', ') + (edge.origin ? ` (${ERD_ORIGIN_LABELS[edge.origin]})` : '');
+    lines.push(`  ${ids.get(edge.to)} ${left}${line}o{ ${ids.get(edge.from)} : "${mermaidString(label)}"`);
   }
   return `${lines.join('\n')}\n`;
 }

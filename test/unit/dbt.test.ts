@@ -3,9 +3,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {
+  duckdbCatalogName,
   isDuckdbWarehouseFile,
   clearDbtProjectCache,
   columnDescriptionsFor,
+  dbtRelationshipsFor,
   findNodeForFile,
   findProjectRoot,
   findTableRef,
@@ -16,6 +18,7 @@ import {
   parseProjectYaml,
   readProject,
   relationKey,
+  type DbtRelationship,
 } from '../../src/dbt';
 import type { TableRef } from '../../src/tableData';
 
@@ -30,6 +33,12 @@ async function fixtureIndex() {
 }
 
 describe('dbt', () => {
+  it('names a DuckDB catalog as DuckDB does: the file name up to its first dot', () => {
+    assert.strictEqual(duckdbCatalogName('/w/jaffle.duckdb'), 'jaffle');
+    assert.strictEqual(duckdbCatalogName('/w.x/jaffle.dev.duckdb'), 'jaffle');
+    assert.strictEqual(duckdbCatalogName('/w/.hidden.duckdb'), 'hidden');
+  });
+
   describe('parseProjectYaml', () => {
     it('reads name and target-path, with quotes, comments and defaults', () => {
       assert.deepStrictEqual(parseProjectYaml("name: shop\nversion: '1'\n"), { name: 'shop', targetPath: 'target' });
@@ -163,6 +172,136 @@ describe('dbt', () => {
     });
   });
 
+  describe('indexManifest: relationships', () => {
+    const model = (name: string, extra: Record<string, unknown> = {}) => ({
+      resource_type: 'model', name, package_name: 'shop', original_file_path: `models/${name}.sql`,
+      database: 'dev', schema: 'main', ...extra,
+    });
+    const source = {
+      resource_type: 'source', name: 'events', source_name: 'raw', identifier: 'raw_events', package_name: 'shop',
+      original_file_path: 'models/sources.yml', database: 'dev', schema: 'main',
+    };
+    /** A `relationships` test as dbt 1.x and 2.0 write it. */
+    const test = (column: string, to: string, depends: string[], attached?: string, extra: Record<string, unknown> = {}) => ({
+      resource_type: 'test', name: 't', original_file_path: 'models/schema.yml',
+      test_metadata: { name: 'relationships', kwargs: { column_name: column, to, field: 'id' } },
+      column_name: column, attached_node: attached, depends_on: { nodes: depends }, ...extra,
+    });
+    const show = (r: DbtRelationship) =>
+      `${r.from.name}(${r.fromColumns.join(',')}) -> ${r.to.name}(${r.toColumns.join(',')}) ${r.origin}`;
+    const relationshipsOf = (nodes: Record<string, unknown>, sources: Record<string, unknown> = {}) =>
+      indexManifest({ nodes, sources }).relationships.map(show);
+    const tables = { 'model.shop.orders': model('orders'), 'model.shop.customers': model('customers') };
+    const both = ['model.shop.customers', 'model.shop.orders'];
+
+    it('reads a test on a column, whichever order its dependencies are listed in', () => {
+      const expected = ['orders(customer_id) -> customers(id) dbt-test'];
+      for (const depends of [both, [...both].reverse()]) {
+        const nodes = { t: test('customer_id', "ref('customers')", depends, 'model.shop.orders'), ...tables };
+        assert.deepStrictEqual(relationshipsOf(nodes), expected);
+      }
+    });
+
+    it('takes the other dependency as the child when no node is attached', () => {
+      const nodes = { ...tables, t: test('customer_id', 'ref("customers")', both) };
+      assert.deepStrictEqual(relationshipsOf(nodes), ['orders(customer_id) -> customers(id) dbt-test']);
+    });
+
+    it('reads a self-reference, which depends on one node, and unquotes a quoted column', () => {
+      const nodes = { ...tables, t: test('"Parent Id"', "ref('orders')", ['model.shop.orders'], 'model.shop.orders') };
+      assert.deepStrictEqual(relationshipsOf(nodes), ['orders(Parent Id) -> orders(id) dbt-test']);
+    });
+
+    it('reads a source parent, and a package or version argument of ref', () => {
+      const versioned = model('dim', { version: 2, latest_version: 2 });
+      const nodes = {
+        ...tables,
+        'model.shop.dim.v2': versioned,
+        a: test('event_id', "source('raw', 'events')", ['source.shop.raw.events', 'model.shop.orders'], 'model.shop.orders'),
+        b: test('customer_id', "ref('shop', 'customers')", both, 'model.shop.orders'),
+        c: test('dim_id', "ref('dim', v=2)", ['model.shop.dim.v2', 'model.shop.orders'], 'model.shop.orders'),
+      };
+      assert.deepStrictEqual(relationshipsOf(nodes, { 'source.shop.raw.events': source }), [
+        'orders(event_id) -> events(id) dbt-test',
+        'orders(customer_id) -> customers(id) dbt-test',
+        'orders(dim_id) -> dim(id) dbt-test',
+      ]);
+    });
+
+    it('skips tests of another kind or package, and ones it cannot resolve', () => {
+      const ok = test('customer_id', "ref('customers')", both, 'model.shop.orders');
+      const nodes = {
+        ...tables,
+        unique: { ...ok, test_metadata: { name: 'unique', kwargs: {} } },
+        utils: { ...ok, test_metadata: { ...ok.test_metadata, namespace: 'dbt_utils' } },
+        unknownParent: test('customer_id', "ref('nope')", both, 'model.shop.orders'),
+        templated: test('customer_id', "{{ var('x') }}", both, 'model.shop.orders'),
+        noColumn: { ...ok, column_name: null, test_metadata: { name: 'relationships', kwargs: { to: "ref('customers')", field: 'id' } } },
+        noDependencies: { ...ok, depends_on: undefined },
+      };
+      assert.deepStrictEqual(relationshipsOf(nodes), []);
+    });
+
+    const fk = (to: unknown, extra: Record<string, unknown> = {}) => ({ type: 'foreign_key', to, to_columns: ['id'], ...extra });
+
+    it('reads foreign_key constraints of a model and of its columns', () => {
+      const nodes = {
+        'model.shop.customers': model('customers'),
+        'model.shop.orders': model('orders', {
+          constraints: [fk("ref('customers')", { columns: ['customer_id'] }), { type: 'primary_key', columns: ['id'] }],
+          columns: { '"Parent Id"': { name: '"Parent Id"', constraints: [fk("ref('shop', 'orders')")] } },
+        }),
+      };
+      assert.deepStrictEqual(relationshipsOf(nodes), [
+        'orders(customer_id) -> customers(id) dbt-constraint',
+        'orders(Parent Id) -> orders(id) dbt-constraint',
+      ]);
+    });
+
+    it('reads the relation name dbt writes into `to` once it has compiled it', () => {
+      const nodes = {
+        'model.shop.customers': model('customers', { schema: 'main_staging' }),
+        'model.shop.orders': model('orders', {
+          constraints: [
+            fk('"dev"."main_staging"."customers"', { columns: ['a'] }),
+            fk('main_staging.customers', { columns: ['b'] }),
+            fk('"prod"."main_staging"."customers"', { columns: ['c'] }),
+          ],
+        }),
+      };
+      assert.deepStrictEqual(relationshipsOf(nodes), [
+        'orders(a) -> customers(id) dbt-constraint',
+        'orders(b) -> customers(id) dbt-constraint',
+      ]);
+    });
+
+    it('skips constraints it cannot read, without throwing', () => {
+      const nodes = {
+        'model.shop.customers': model('customers'),
+        'model.shop.orders': model('orders', {
+          constraints: [
+            null,
+            7,
+            fk(null, { columns: ['a'] }),
+            fk("ref('customers')"),
+            fk("ref('customers')", { columns: ['a', 'b'] }),
+            fk("ref('customers')", { columns: [1] }),
+            fk('""', { columns: ['a'] }),
+            { type: 'foreign_key', expression: 'customers (id)', columns: ['a'] },
+          ],
+          columns: { a: null, b: { constraints: 'x' } },
+        }),
+      };
+      assert.deepStrictEqual(relationshipsOf(nodes), []);
+    });
+
+    it('is what dbtRelationshipsFor answers for a file of the project', async () => {
+      const found = await dbtRelationshipsFor(path.join(projectDir, 'schemas.duckdb'), []);
+      assert.deepStrictEqual(found.map(show), ['orders(id) -> stg_orders(id) dbt-test']);
+      assert.deepStrictEqual(await dbtRelationshipsFor(path.join(os.tmpdir(), 'x.duckdb'), []), []);
+    });
+  });
+
   describe('loadDbtManifest', () => {
     let dir: string;
     beforeEach(() => {
@@ -291,6 +430,7 @@ describe('dbt', () => {
       assert.strictEqual(await columnDescriptionsFor(path.join(os.tmpdir(), 'scratch.duckdb'), marts, [projectDir]), undefined);
       // Case does not matter, as for DuckDB itself.
       assert.ok(await columnDescriptionsFor(path.join(projectDir, 'SCHEMAS.duckdb'), marts, []));
+      assert.ok(await columnDescriptionsFor(path.join(projectDir, 'schemas.dev.duckdb'), marts, []));
       assert.ok(await columnDescriptionsFor(path.join(projectDir, 'schemas.ddb'), marts, []));
     });
 

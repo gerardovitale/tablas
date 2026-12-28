@@ -36,6 +36,14 @@
       "original_file_path": "tests/singular.sql", "database": "schemas", "schema": "main_dbt_test__audit",
       "config": { "materialized": "test" }
     },
+    "test.shop.relationships_orders_id": {
+      "resource_type": "test", "name": "relationships_orders_id__id__ref_stg_orders_", "package_name": "shop",
+      "original_file_path": "models/schema.yml", "database": "schemas", "schema": "main_dbt_test__audit",
+      "test_metadata": { "name": "relationships", "kwargs": { "to": "ref('stg_orders')", "field": "id", "column_name": "id" } },
+      "column_name": "id", "attached_node": "model.shop.orders",
+      "depends_on": { "nodes": ["model.shop.stg_orders", "model.shop.orders"] },
+      "config": { "materialized": "test" }
+    },
     "model.other_pkg.orders": {
       "resource_type": "model", "name": "orders", "package_name": "other_pkg",
       "original_file_path": "models/marts/orders.sql",

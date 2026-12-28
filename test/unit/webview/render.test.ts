@@ -7988,6 +7988,28 @@ describe('webview main.js er diagram', () => {
     assert.strictEqual(doc(dom).querySelector('.erd-canvas'), null);
   });
 
+  it('draws what the database does not declare dotted, says what it is, and focuses across schemas', () => {
+    const dbt: ErdModel = {
+      schemas: ['main', 'staging'],
+      tables: [erdTable('orders', ['id', 'customer_id']), erdTable('staging.customers', ['id'], { schema: 'staging', table: 'customers' })],
+      edges: [{ from: 'orders', fromColumns: ['customer_id'], to: 'staging.customers', toColumns: ['id'], origin: 'dbt-test' }],
+    };
+    const { dom, postedMessages } = opened(dbt);
+    assert.strictEqual(doc(dom).querySelectorAll('.erd-edge.is-undeclared').length, 1);
+    const notes = Array.from(doc(dom).querySelectorAll('.erd-note')).map((n) => n.textContent);
+    assert.strictEqual(notes.length, 1, 'one note, not also "no foreign keys"');
+    assert.match(notes[0]!, /Dotted lines come from dbt/);
+    assert.deepStrictEqual(Array.from(doc(dom).querySelectorAll('.erd-relation')).map((b) => b.textContent), [
+      'orders(customer_id) → staging.customers(id) (dbt relationships test)',
+    ]);
+    assert.strictEqual(node(dom, 'staging.customers').querySelector('.erd-title')!.textContent, 'staging.customers');
+
+    key(dom, node(dom, 'staging.customers'), 'f');
+    answer(dom, postedMessages, dbt);
+    assert.strictEqual(doc(dom).querySelector<HTMLSelectElement>('select.erd-select')!.value, 'staging');
+    assert.strictEqual(node(dom, 'orders').querySelector('.erd-title')!.textContent, 'main.orders');
+  });
+
   it('offers a schema picker for several schemas and draws the chosen one', () => {
     const two: ErdModel = {
       schemas: ['main', 'hr'],

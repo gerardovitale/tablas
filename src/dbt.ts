@@ -146,7 +146,21 @@ export interface DbtRelation {
   columns: Record<string, string>;
 }
 
+/** Where a relationship dbt states, and the database does not declare, comes from. */
+export type DbtRelationshipOrigin = 'dbt-constraint' | 'dbt-test';
+
+/** `from`'s columns reference `to`'s, in order: a `relationships` test or a `foreign_key` constraint. */
+export interface DbtRelationship {
+  from: DbtRelation;
+  fromColumns: string[];
+  to: DbtRelation;
+  toColumns: string[];
+  origin: DbtRelationshipOrigin;
+}
+
 export interface DbtManifestIndex {
+  /** The foreign keys dbt states. */
+  relationships: DbtRelationship[];
   /** Every node by `original_file_path` (tests and analyses too, to say what a file is). */
   byFile: Map<string, DbtRelation[]>;
   /** Models, seeds, snapshots and sources by `relationKey`. */
@@ -205,12 +219,207 @@ function toRelation(raw: unknown): DbtRelation | undefined {
   };
 }
 
+/** A node with the facts only `ref()`/`source()` resolution needs. */
+interface ManifestNode {
+  relation: DbtRelation;
+  raw: Record<string, unknown>;
+}
+
+/** `"a ""b"""` -> `a "b"`; anything else as it is. dbt keeps the quotes a YAML column name was written with. */
+function unquoteIdentifier(name: string): string {
+  const trimmed = name.trim();
+  return trimmed.length > 1 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1).replace(/""/g, '"') : trimmed;
+}
+
+/** A non-empty list of column names, else `undefined`. */
+function columnList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) {
+    return undefined;
+  }
+  const columns = value.map((item) => asString(item));
+  return columns.every((c): c is string => c !== undefined) ? columns.map(unquoteIdentifier) : undefined;
+}
+
+interface RefTarget {
+  kind: 'ref' | 'source';
+  /** The package of a two-argument `ref`, or the source name of a `source`. */
+  scope?: string;
+  name: string;
+  version?: string;
+}
+
+/** Reads `ref('a')`, `ref('pkg', 'a')`, `ref('a', v=2)` or `source('s', 't')`. */
+function parseRefExpression(text: string): RefTarget | undefined {
+  const call = /^\s*(ref|source)\s*\(([^()]*)\)\s*$/.exec(text);
+  if (!call) {
+    return undefined;
+  }
+  const kind = call[1] as 'ref' | 'source';
+  const names: string[] = [];
+  let version: string | undefined;
+  for (const argument of call[2].split(',')) {
+    const keyword = /^\s*(?:v|version)\s*=\s*['"]?([\w.]+)['"]?\s*$/.exec(argument);
+    const literal = /^\s*(?:'([^']*)'|"([^"]*)")\s*$/.exec(argument);
+    if (keyword) {
+      version = keyword[1];
+    } else if (literal) {
+      names.push(literal[1] ?? literal[2]);
+    } else {
+      return undefined;
+    }
+  }
+  if (kind === 'source') {
+    return names.length === 2 ? { kind, scope: names[0], name: names[1] } : undefined;
+  }
+  if (names.length === 1) {
+    return { kind, name: names[0], version };
+  }
+  return names.length === 2 ? { kind, scope: names[0], name: names[1], version } : undefined;
+}
+
+function matchesRef(node: ManifestNode, target: RefTarget): boolean {
+  const { relation, raw } = node;
+  if (relation.name !== target.name) {
+    return false;
+  }
+  if (target.kind === 'source') {
+    return relation.resourceType === 'source' && asString(raw.source_name) === target.scope;
+  }
+  return (
+    relation.resourceType !== 'source' &&
+    (target.scope === undefined || relation.packageName === target.scope) &&
+    (target.version === undefined || String(raw.version) === target.version)
+  );
+}
+
+/** The one node `candidates` means, preferring `packageName` and then the latest version; `undefined` when ambiguous. */
+function onlyNode(candidates: ManifestNode[], packageName: string | undefined): ManifestNode | undefined {
+  let left = candidates;
+  for (const prefer of [
+    (n: ManifestNode) => n.relation.packageName === packageName,
+    (n: ManifestNode) => n.raw.version !== undefined && String(n.raw.version) === String(n.raw.latest_version),
+  ]) {
+    const narrowed = left.filter(prefer);
+    left = narrowed.length > 0 ? narrowed : left;
+  }
+  return left.length === 1 ? left[0] : undefined;
+}
+
+/** `"db"."schema"."table"` (or `schema.table`), as dbt writes a relation name once it has compiled it. */
+function parseRelationName(text: string): string[] | undefined {
+  const part = /\s*("(?:[^"]|"")*"|[^".\s()]+)\s*(\.|$)/y;
+  const parts: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = part.exec(text))) {
+    parts.push(unquoteIdentifier(match[1]));
+    if (match[2] === '') {
+      return parts.length === 2 || parts.length === 3 ? parts : undefined;
+    }
+  }
+  return undefined;
+}
+
+/** The parent of a `foreign_key` constraint of `child`: its `to` is a `ref`/`source`, or a compiled relation name. */
+function constraintParent(
+  to: string,
+  child: DbtRelation,
+  byName: ReadonlyMap<string, ManifestNode[]>,
+  index: DbtManifestIndex
+): DbtRelation | undefined {
+  const ref = parseRefExpression(to);
+  if (ref) {
+    return onlyNode((byName.get(ref.name) ?? []).filter((n) => matchesRef(n, ref)), child.packageName)?.relation;
+  }
+  const parts = parseRelationName(to);
+  if (!parts) {
+    return undefined;
+  }
+  const [schema, relation] = parts.slice(-2);
+  const database = parts.length === 3 ? parts[0] : undefined;
+  return relationForFile(index.byRelation.get(relationKey(schema, relation)), database, child.packageName);
+}
+
+function constraintRelationships(
+  child: ManifestNode,
+  byName: ReadonlyMap<string, ManifestNode[]>,
+  index: DbtManifestIndex
+): DbtRelationship[] {
+  const found: DbtRelationship[] = [];
+  const add = (raw: unknown, column?: string) => {
+    const constraint = asRecord(raw);
+    const to = asString(constraint?.to);
+    if (constraint?.type !== 'foreign_key' || !to) {
+      return;
+    }
+    const fromColumns = column === undefined ? columnList(constraint.columns) : [unquoteIdentifier(column)];
+    const toColumns = columnList(constraint.to_columns);
+    const parent = constraintParent(to, child.relation, byName, index);
+    if (parent && fromColumns && toColumns && fromColumns.length === toColumns.length) {
+      found.push({ from: child.relation, fromColumns, to: parent, toColumns, origin: 'dbt-constraint' });
+    }
+  };
+  if (Array.isArray(child.raw.constraints)) {
+    child.raw.constraints.forEach((constraint) => add(constraint));
+  }
+  for (const [key, column] of Object.entries(asRecord(child.raw.columns) ?? {})) {
+    const constraints = asRecord(column)?.constraints;
+    if (Array.isArray(constraints)) {
+      constraints.forEach((constraint) => add(constraint, asString(asRecord(column)?.name) ?? key));
+    }
+  }
+  return found;
+}
+
+/**
+ * The relationship a generic `relationships` test states. The parent is the test's own dependency
+ * that `to` names; the child is `attached_node`, else the other dependency (a test of a source has
+ * no attached node).
+ */
+function testRelationship(test: Record<string, unknown>, byId: ReadonlyMap<string, ManifestNode>): DbtRelationship | undefined {
+  const metadata = asRecord(test.test_metadata);
+  const namespace = asString(metadata?.namespace);
+  if (metadata?.name !== 'relationships' || (namespace !== undefined && namespace !== 'dbt')) {
+    return undefined;
+  }
+  const kwargs = asRecord(metadata.kwargs);
+  const column = asString(kwargs?.column_name) ?? asString(test.column_name);
+  const field = asString(kwargs?.field);
+  const target = parseRefExpression(asString(kwargs?.to) ?? '');
+  const dependencies = asRecord(test.depends_on)?.nodes;
+  if (!column || !field || !target || !Array.isArray(dependencies)) {
+    return undefined;
+  }
+  const depends = [...new Set(dependencies)].flatMap((id) => byId.get(String(id)) ?? []);
+  const attached = byId.get(asString(test.attached_node) ?? '');
+  let parents = depends.filter((node) => matchesRef(node, target));
+  if (parents.length > 1) {
+    parents = parents.filter((node) => node !== attached);
+  }
+  if (parents.length !== 1) {
+    return undefined;
+  }
+  const others = depends.filter((node) => node !== parents[0]);
+  // A table that references itself depends on one node only.
+  const child = attached ?? (others.length > 1 ? undefined : (others[0] ?? parents[0]));
+  return (
+    child && {
+      from: child.relation,
+      fromColumns: [unquoteIdentifier(column)],
+      to: parents[0].relation,
+      toColumns: [unquoteIdentifier(field)],
+      origin: 'dbt-test',
+    }
+  );
+}
+
 /** Indexes a parsed manifest.json. Tolerates anything: unknown shapes just yield an empty index. */
 export function indexManifest(manifest: unknown): DbtManifestIndex {
-  const index: DbtManifestIndex = { byFile: new Map(), byRelation: new Map() };
+  const index: DbtManifestIndex = { byFile: new Map(), byRelation: new Map(), relationships: [] };
   const root = asRecord(manifest);
+  const byId = new Map<string, ManifestNode>();
+  const tests: Record<string, unknown>[] = [];
   for (const section of [asRecord(root?.nodes), asRecord(root?.sources)]) {
-    for (const raw of Object.values(section ?? {})) {
+    for (const [id, raw] of Object.entries(section ?? {})) {
       const relation = toRelation(raw);
       if (!relation) {
         continue;
@@ -219,6 +428,25 @@ export function indexManifest(manifest: unknown): DbtManifestIndex {
       if (RELATION_TYPES.has(relation.resourceType) && relation.schema !== '') {
         push(index.byRelation, relationKey(relation.schema, relation.relation), relation);
       }
+      if (RELATION_TYPES.has(relation.resourceType)) {
+        byId.set(id, { relation, raw: asRecord(raw)! });
+      } else if (relation.resourceType === 'test') {
+        tests.push(asRecord(raw)!);
+      }
+    }
+  }
+  // Second pass: a relationship points at nodes that may come later in the file.
+  const byName = new Map<string, ManifestNode[]>();
+  for (const node of byId.values()) {
+    push(byName, node.relation.name, node);
+  }
+  for (const node of byId.values()) {
+    index.relationships.push(...constraintRelationships(node, byName, index));
+  }
+  for (const test of tests) {
+    const relationship = testRelationship(test, byId);
+    if (relationship) {
+      index.relationships.push(relationship);
     }
   }
   return index;
@@ -251,14 +479,34 @@ export function findNodeForFile(
 }
 
 /**
- * Which of the nodes sharing a relation name describes the table in the DuckDB
- * file called `fileStem` (extension removed). dbt-duckdb names the catalog it
- * writes to after the file, so a node whose `database` is another name was built
- * somewhere else: it is not this table. A node without a database matches any
- * file. The project's own package wins over an installed one.
+ * The catalog name DuckDB (and so dbt-duckdb) gives the database file at `dbFilePath`: the first
+ * dot-separated part of its name, leading dots aside (`jaffle.dev.duckdb` is `jaffle`).
  */
-function relationForFile(candidates: readonly DbtRelation[] | undefined, fileStem: string, projectName?: string): DbtRelation | undefined {
-  const here = (candidates ?? []).filter((c) => c.database === undefined || c.database.toLowerCase() === fileStem.toLowerCase());
+export function duckdbCatalogName(dbFilePath: string): string {
+  return path.basename(dbFilePath).replace(/^\.+/, '').split('.')[0];
+}
+
+/**
+ * Whether dbt built `relation` into the DuckDB file whose catalog is `catalog` (see
+ * `duckdbCatalogName`). A node without a database matches any file.
+ */
+export function builtInto(relation: DbtRelation, catalog: string): boolean {
+  return relation.database === undefined || relation.database.toLowerCase() === catalog.toLowerCase();
+}
+
+/**
+ * Which of the nodes sharing a relation name describes the table in the DuckDB
+ * file whose catalog is `catalog`. A node whose `database` is another name was
+ * built somewhere else: it is not this table. A node without a database matches
+ * any file, and no `catalog` matches any node. The project's own package wins
+ * over an installed one.
+ */
+function relationForFile(
+  candidates: readonly DbtRelation[] | undefined,
+  catalog: string | undefined,
+  projectName?: string
+): DbtRelation | undefined {
+  const here = (candidates ?? []).filter((c) => catalog === undefined || builtInto(c, catalog));
   return here.find((c) => projectName !== undefined && c.packageName === projectName) ?? here[0];
 }
 
@@ -337,9 +585,27 @@ export function findTableRef(tables: readonly TableRef[], target: TableTarget): 
   );
 }
 
+/** The dbt project and manifest of a DuckDB file: the project above it, else the workspace's only one. */
+async function dbtContextFor(
+  dbFilePath: string,
+  workspaceRoots: readonly string[]
+): Promise<{ project: DbtProjectInfo; index: DbtManifestIndex } | undefined> {
+  const root = findProjectRootCached(path.dirname(dbFilePath)) ?? (workspaceRoots.length === 1 ? workspaceRoots[0] : undefined);
+  if (!root) {
+    return undefined;
+  }
+  const project = await readProjectCached(root);
+  const loaded = await loadDbtManifest(manifestPath(project));
+  return 'error' in loaded ? undefined : { project, index: loaded.index };
+}
+
+/** Every relationship dbt states in the project of `dbFilePath`; empty when there is no project or manifest. */
+export async function dbtRelationshipsFor(dbFilePath: string, workspaceRoots: readonly string[]): Promise<readonly DbtRelationship[]> {
+  return (await dbtContextFor(dbFilePath, workspaceRoots))?.index.relationships ?? [];
+}
+
 /**
- * Column descriptions dbt has for `ref`, for a DuckDB file: from the dbt project
- * above the file, else the workspace's only project. `undefined` whenever any
+ * Column descriptions dbt has for `ref`, for a DuckDB file. `undefined` whenever any
  * step finds nothing -- no project, no manifest, table not in it, no descriptions.
  */
 export async function columnDescriptionsFor(
@@ -347,18 +613,14 @@ export async function columnDescriptionsFor(
   ref: TableRef,
   workspaceRoots: readonly string[]
 ): Promise<Record<string, string> | undefined> {
-  const root = findProjectRootCached(path.dirname(dbFilePath)) ?? (workspaceRoots.length === 1 ? workspaceRoots[0] : undefined);
-  if (!root) {
+  const context = await dbtContextFor(dbFilePath, workspaceRoots);
+  if (!context) {
     return undefined;
   }
-  const project = await readProjectCached(root);
-  const loaded = await loadDbtManifest(manifestPath(project));
-  if ('error' in loaded) {
-    return undefined;
-  }
+  const { project, index } = context;
   const hit = relationForFile(
-    loaded.index.byRelation.get(relationKey(ref.schema ?? MAIN_SCHEMA, ref.table ?? ref.name)),
-    path.basename(dbFilePath, path.extname(dbFilePath)),
+    index.byRelation.get(relationKey(ref.schema ?? MAIN_SCHEMA, ref.table ?? ref.name)),
+    duckdbCatalogName(dbFilePath),
     project.name
   );
   return hit && Object.keys(hit.columns).length > 0 ? hit.columns : undefined;

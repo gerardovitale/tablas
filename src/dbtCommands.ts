@@ -149,8 +149,8 @@ export async function previewDbtModel(provider: DuckdbEditorProvider, uri?: vsco
 }
 
 /**
- * The DuckDB file holding the model: `<database>.<ext>` (dbt-duckdb names the
- * catalog after the file; `.db`/`.sqlite*` count only with a DuckDB header, see
+ * The DuckDB file holding the model: `<database>.<ext>` or `<database>.*.<ext>`
+ * (dbt-duckdb names the catalog after the file, up to its first dot; `.db`/`.sqlite*` count only with a DuckDB header, see
  * `isDuckdbWarehouseFile`), else any DuckDB file in the workspace; one match is
  * used as is, several are offered (files inside the dbt project first).
  * `'none'` = no DuckDB file at all, `undefined` = the user dismissed the picker.
@@ -166,7 +166,11 @@ async function pickDuckdbFile(node: DbtRelation, projectRoot: string): Promise<v
   let found: vscode.Uri[] = [];
   // A glob made from a name with glob characters would match the wrong thing.
   if (node.database && /^[\w .-]+$/.test(node.database)) {
-    found = await duckdbFilesOnly(await vscode.workspace.findFiles(`**/${node.database}.${DUCKDB_FILE_GLOB}`, EXCLUDE, 20));
+    // `jaffle.duckdb` and `jaffle.dev.duckdb` both hold the catalog `jaffle`.
+    const named = await Promise.all(
+      [node.database, `${node.database}.*`].map((stem) => vscode.workspace.findFiles(`**/${stem}.${DUCKDB_FILE_GLOB}`, EXCLUDE, 20))
+    );
+    found = await duckdbFilesOnly(named.flat());
   }
   if (found.length === 0) {
     found = await duckdbFilesOnly(await vscode.workspace.findFiles(`**/*.${DUCKDB_FILE_GLOB}`, EXCLUDE, 200));

@@ -3598,7 +3598,7 @@
       class: 'toolbar-button erd-toggle',
       'aria-pressed': String(erd.open),
       'aria-controls': 'erd-area',
-      title: 'Show the entity-relationship diagram (declared foreign keys)',
+      title: 'Show the entity-relationship diagram',
     });
     button.textContent = 'Diagram';
     button.addEventListener('click', () => setErdOpen(!erd.open));
@@ -3819,8 +3819,13 @@
   /** Lines under the toolbar about what the picture leaves out or cannot show. @param {import('../../src/erdMessage').ErdPayload} data */
   function erdNotes(data) {
     const notes = [];
-    if (data.noForeignKeys && !data.tooLarge) {
+    if (data.undeclaredNote) {
+      notes.push(data.undeclaredNote);
+    } else if (data.noForeignKeys && !data.tooLarge) {
       notes.push('No foreign keys are declared in ' + (data.schemas.length > 1 ? 'this schema' : 'this file') + ', so the tables are drawn without relationships.');
+    }
+    if (data.outsideNote) {
+      notes.push(data.outsideNote);
     }
     if (data.truncated) {
       notes.push('The file has more tables or columns than the diagram keeps; some are left out.');
@@ -4005,7 +4010,7 @@
       const b = byName.get(edge.to);
       if (!a || !b) { continue; }
       const shape = erdEdgeShape(edge, a, b, cell, layout.headerLines);
-      const group = svgEl('g', { class: 'erd-edge' });
+      const group = svgEl('g', { class: edge.undeclared ? 'erd-edge is-undeclared' : 'erd-edge' });
       const title = svgEl('title');
       title.textContent = edge.label;
       group.appendChild(title);

@@ -69,14 +69,17 @@ Acceptance:
 
 ## ER diagram follow-ups
 
-### E-1 · Only declared foreign keys are drawn · P2 · M
-dbt-built DuckDB warehouses declare almost none, so their diagram is boxes only. Candidates, each drawn as a distinct (dotted) edge: dbt `relationships` tests and `foreign_key` constraints from the manifest (`src/dbt.ts` already indexes it), and an opt-in naming heuristic (`customer_id` to `customers.id` when that column is a key). Acceptance: a fixture dbt project with a `relationships` test gives an edge between its two models, and Copy as Mermaid says which edges are not declared keys.
-
 ### E-2 · No SVG/PNG export, no view-to-table lineage · P3 · M
 Copy as Mermaid is the only export. A save dialog for the SVG needs a host round trip (the webview cannot write files). Views are boxes without edges: neither engine gives their source tables without parsing the view's SQL.
 
 ### E-3 · Layout is recomputed for every focus/hops change, and box positions are not draggable · P3 · S
 Fine at the 150-table cap (dagre is fast there); dragging a box to tidy a layout would need positions kept per diagram in the webview.
+
+### E-4 · No relationships guessed from column names · P3 · M
+SQLite files and DuckDB files without declared keys or a dbt manifest show boxes only. An opt-in toggle in the diagram toolbar could link `customer_id` to `customers.id` when that column is a key, drawn and labelled as a guess (an `ErdEdge.origin` of its own). It can be wrong, so it is off by default.
+
+### E-5 · Some dbt relationships are not read · P3 · S
+A `foreign_key` constraint written only as `expression:` (no `to`/`to_columns`), and relationship tests of packages (`dbt_utils`, `dbt_expectations`), are skipped. A composite relationship can therefore only come from a model-level constraint.
 
 ## Live refresh (DuckDB)
 

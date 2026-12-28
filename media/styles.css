@@ -1778,6 +1778,11 @@ th.has-description .col-name::after {
   stroke-width: 1.25;
 }
 
+/* A relationship the database does not declare (from dbt): a dotted line, finer than a view's dashes. */
+.erd-edge.is-undeclared .erd-line {
+  stroke-dasharray: 2 3;
+}
+
 .erd-dot {
   fill: var(--vscode-editor-background);
   stroke: var(--vscode-editorLineNumber-foreground, var(--vscode-descriptionForeground));

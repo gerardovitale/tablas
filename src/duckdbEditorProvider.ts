@@ -45,7 +45,7 @@ import { emptyMultiTableData, trackShown, errorMessage, type MultiTableData, typ
 import { retryWhileChanging } from './reloadScheduler';
 import { databaseStamp, fileStamp, readLogFile } from './fileStamp';
 import { LiveRefresh, RefreshablePanels } from './liveRefresh';
-import { columnDescriptionsFor, findTableRef, type TableTarget } from './dbt';
+import { columnDescriptionsFor, dbtRelationshipsFor, duckdbCatalogName, findTableRef, type DbtRelationship, type TableTarget } from './dbt';
 import { watchSqlTheme } from './sqlThemeHost';
 import { getDbtProjectRoots } from './dbtCommands';
 import { initWebview } from './webviewHtml';
@@ -903,9 +903,24 @@ export class DuckdbEditorProvider
     }
   }
 
-  /** The ER diagram of the open database (declared foreign keys). Public so an integration test can call it without a webview. */
-  public handleGetErd(document: DuckdbDocument, message: GetErdMessage): Promise<ErdPayload> {
-    return duckdbErdPayload(message, document.handle);
+  /**
+   * The ER diagram of the open database: declared foreign keys, plus what dbt states for a file it
+   * built (read on each request, so a new manifest counts). Public so an integration test can call it
+   * without a webview.
+   */
+  public async handleGetErd(document: DuckdbDocument, message: GetErdMessage): Promise<ErdPayload> {
+    let dbt: { relationships: readonly DbtRelationship[]; catalog: string } | undefined;
+    if (document.uri.scheme === 'file') {
+      const { fsPath } = document.uri;
+      try {
+        const relationships = await dbtRelationshipsFor(fsPath, getDbtProjectRoots());
+        dbt = { relationships, catalog: duckdbCatalogName(fsPath) };
+      } catch {
+        // dbt is optional: the declared keys are still drawn.
+      }
+    }
+    // Read the handle last: a reload may have swapped it while the manifest was read.
+    return duckdbErdPayload(message, document.handle, dbt);
   }
 
   /**
