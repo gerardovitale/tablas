@@ -46,7 +46,7 @@ npx mocha --require ts-node/register test/unit/csvParser.test.ts   # one file, n
 
 - `.vscodeignore` uses vsce's flat rule: a file ships if it matches **any** `!` line. List exact files to re-include, never a broad `!pkg/**`. A new root-level file ships in the `.vsix` unless it is listed there, and the smoke test allows at most 25 files.
 - Only `sql.js` (its `.wasm`) and `@duckdb/node-bindings-*` (native) are esbuild `external`. Everything else is bundled.
-- `@duckdb/node-api` is pinned **exactly** (`2.0.1-r.1`; `-r.N` is its revision suffix, not a pre-release), and that pin sets the newest DuckDB file Tablas can read. To upgrade: `npm view @duckdb/node-api dist-tags`, bump the pin, run the full `npm test`.
+- `@duckdb/node-api` is pinned **exactly** (`2.0.1-r.2`; `-r.N` is its revision suffix, not a pre-release), and that pin sets the newest DuckDB file Tablas can read. To upgrade: `npm view @duckdb/node-api dist-tags`, bump the pin, run the full `npm test`.
 - Use `exceljs`, not SheetJS `xlsx` (npm's `xlsx` has unfixed CVEs).
 
 ## Workflow conventions

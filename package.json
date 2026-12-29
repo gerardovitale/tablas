@@ -213,7 +213,7 @@
   },
   "dependencies": {
     "@dagrejs/dagre": "^3.1.5",
-    "@duckdb/node-api": "2.0.1-r.1",
+    "@duckdb/node-api": "2.0.1-r.2",
     "exceljs": "^4.4.0",
     "papaparse": "^5.5.3",
     "sql.js": "^1.14.2"

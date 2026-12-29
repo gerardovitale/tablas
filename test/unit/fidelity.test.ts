@@ -1,6 +1,8 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
+import { DuckDBInstance } from '@duckdb/node-api';
 import { delimiterForFileName, guessCsvDelimiter, parseCsv } from '../../src/csvParser';
 import { parseDuckdb } from '../../src/duckdbParser';
 import { decodeTextBytes } from '../../src/textDecode';
@@ -119,6 +121,21 @@ describe('fidelity: every value shows as its source prints it', () => {
     const table = tableOf(await parseDuckdb(fixture('fidelity.duckdb')));
     assert.deepStrictEqual(table.headers, DUCKDB_HEADERS);
     assert.deepStrictEqual(table.rows, DUCKDB_ROWS);
+  });
+
+  it('DuckDB: a leading U+FEFF is part of the value, not a byte-order mark to drop', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'tablas-test-'));
+    const file = path.join(folder, 'feff.duckdb');
+    try {
+      const instance = await DuckDBInstance.create(file);
+      const connection = await instance.connect();
+      await connection.run("CREATE TABLE t AS SELECT chr(65279) || 'x' AS v");
+      connection.closeSync();
+      instance.closeSync();
+      assert.deepStrictEqual(tableOf(await parseDuckdb(fs.readFileSync(file))).rows, [['\uFEFFx']]);
+    } finally {
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   for (const name of ['fidelity.parquet', 'fidelity-gzip.parquet']) {
