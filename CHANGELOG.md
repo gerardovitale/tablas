@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
 ### Added
 - **SQLite files refresh.** A `.db`/`.sqlite` file now follows its writer as a DuckDB file does: when the file or its `-wal` changes, the table is read again, keeping the selected table, filters, sort and scroll, and there is a `↻` button and **Tablas: Refresh**. The SQL panel then runs on the new content. Above 256 MB (file plus `-wal`) it only says the file changed, and `↻` reads it. `tablas.autoRefresh` turns the automatic part off.
 - **ER diagram for SQLite and DuckDB files.** A **Diagram** button next to **SQL** swaps the grid for an entity-relationship diagram of the file: one box per table and view (key marks, column names and types), one line per declared foreign key with crow's-foot ends, a dashed box for a table a key names but the file lacks. Pan by dragging, zoom with Ctrl/Cmd+wheel, pinch or the buttons, **Fit** brings it all into view. Point at a table to dim everything not related to it; double-click or press Enter to open it in the grid; the target in its header (or **F**) shows only that table and the tables it is related to, 1, 2 or all steps away, which is how a schema with hundreds of tables stays readable (a schema over 150 tables starts from the table you were viewing). DuckDB files with several schemas get a schema picker. A **Relationships** list gives the same keys as text, and **Copy as Mermaid** puts an `erDiagram` block on the clipboard for a README or pull request. The diagram follows a refresh. A file with no relationship to draw shows its boxes and says so.
