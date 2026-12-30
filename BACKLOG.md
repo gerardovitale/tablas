@@ -5,7 +5,7 @@ Open follow-ups for Tablas that are not done yet. When an item ships, delete it 
 - **Priority:** P1 = blocks the first Marketplace release, or an advertised behavior is broken or can freeze the extension host; P2 = soon after release (scale, robustness, top features); P3 = cleanup and polish.
 - **Size:** S = under an hour, M = a few hours, L = a day or more.
 
-Current milestone: **0.5.0 is published** (2026-12-19; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3). `[Unreleased]` holds the ER diagram, the SQLite live refresh and some robustness fixes.
+Current milestone: **0.6.0 is published** (2026-12-30; 0.1.0 on 2026-11-21 for all 8 platform targets). Next: confirm it works as installed from the Marketplace on Windows (P-3).
 
 ## Release order
 
@@ -21,9 +21,13 @@ The real-window smoke test (V-1) passed on 2026-11-20 in the installed extension
 
 Acceptance:
 - On Windows and/or Linux (a machine, VM, dev container or Codespace), install **Tablas** from the Marketplace (or `code --install-extension gerardovitale.tablas`) and open a `.duckdb` file and a `.csv`. Note the VS Code version used, and confirm it is 1.90 or newer.
-- If a platform fails, fix it and publish 0.1.1 for all targets (a published target cannot be replaced).
+- Test the latest published version (0.6.0 or newer). If a platform fails, fix it and publish a patch version for all targets (a published target cannot be replaced).
 
 Progress: 2026-12-01, Windows with WSL2 (a WSL window, so the **linux-x64** build: `gerardovitale.tablas-0.1.0-linux-x64`, VS Code server 1.148.0): CSV, Parquet and DuckDB files open. Still to try: a native Windows window (win32-x64).
+
+### REL-1 · `release.sh --bump-duckdb` writes a wrong changelog line for a client revision · P3 · S
+
+The script takes the engine version by cutting `-r.N` from the pin, so moving `2.0.1-r.1` to `2.0.1-r.2` would add "The bundled DuckDB engine is now 2.0.1 (was 2.0.1)". For 0.6.0 the bump was made as its own commit instead. Acceptance: when only the revision changes, the line says the Node client was updated and names both pins.
 
 ## Column filtering follow-ups
 
